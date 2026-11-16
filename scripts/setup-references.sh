@@ -82,6 +82,9 @@ run clone specs/uefi-2.11 https://github.com/UEFI/UEFI-Specification-Release.git
 run download specs/intel-sdm.pdf https://cdrdv2.intel.com/v1/dl/getContent/671200
 # Intel 官网已下线，使用 MIT 6.828 的镜像。
 run download specs/intel-mp-1.4.pdf https://pdos.csail.mit.edu/6.828/2018/readings/ia32/MPspec.pdf
+# docs.amd.com 的 documentId 绑定修订版 (此为 24593 Rev 3.46)；新版可用
+# POST https://docs.amd.com/api/khub/documents/search '{"query":"24593"}' 查到。
+run download specs/amd-apm-vol2.pdf https://docs.amd.com/api/khub/documents/LNBl5evreogi0r25VIFF2g/content
 
 # 依赖上面的 PDF，必须最后执行。
 run pdf_to_txt specs-pdf-to-txt
