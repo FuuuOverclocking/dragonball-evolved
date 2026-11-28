@@ -516,6 +516,47 @@ fn console_unix_one_client_output_and_disconnect_reconnect() {
 }
 
 #[test]
+fn console_unix_write_shutdown_preserves_output_and_full_close_reconnects() {
+    let path = TempPath::new("sock");
+    let mut console =
+        Console::open(&ConsoleConfig::Unix(path.0.clone()), ConsoleRecord::default()).unwrap();
+    let mut client = UnixStream::connect(&path.0).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    console.poll_host().unwrap();
+
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    console.record.output.extend(b"console output");
+    console.poll_host().unwrap();
+    assert!(console.record.output.is_empty());
+    let mut data = [0; 14];
+    client.read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"console output");
+
+    // RX EOF persists across idle passes, but the same client must retain TX.
+    for _ in 0..3 {
+        console.poll_host().unwrap();
+    }
+    console.record.output.extend(b"later response");
+    console.poll_host().unwrap();
+    assert!(console.record.output.is_empty());
+    client.read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"later response");
+
+    // Full close must release the slot even without pending output to probe TX.
+    drop(client);
+    console.poll_host().unwrap();
+    let mut client = UnixStream::connect(&path.0).unwrap();
+    client.write_all(b"reconnected").unwrap();
+    console.poll_host().unwrap();
+    assert_eq!(
+        console.record.input.iter().copied().collect::<Vec<_>>(),
+        b"reconnected"
+    );
+    drop(console);
+    assert!(!path.0.exists());
+}
+
+#[test]
 fn recorded_allocations_replay_noncanonical_placements() {
     let mut device = standalone_console().allocation;
     device.bdf.device = 5;

@@ -48,12 +48,22 @@ pub(super) enum Host {
     },
     Unix {
         listener: UnixListener,
-        client: Option<UnixStream>,
+        client: Option<UnixClient>,
         path: PathBuf,
         identity: (u64, u64),
     },
     #[cfg(test)]
     Detached,
+}
+
+pub(super) struct UnixClient {
+    stream: UnixStream,
+    read: ReadState,
+}
+
+enum ReadState {
+    ReadOpen,
+    ReadClosed,
 }
 
 impl Drop for Host {
@@ -199,27 +209,41 @@ impl Console {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             stream.set_nonblocking(true)?;
-                            *client = Some(stream);
+                            *client = Some(UnixClient {
+                                stream,
+                                read: ReadState::ReadOpen,
+                            });
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(e) => return Err(e),
                     }
                 }
-                if let Some(stream) = client {
-                    let mut connected = true;
-                    if self.record.input.len() < BUFFER_LIMIT
-                        && ready(stream.as_raw_fd(), libc::POLLIN)?
+                if let Some(connection) = client {
+                    let mut events = 0;
+                    if matches!(connection.read, ReadState::ReadOpen)
+                        && self.record.input.len() < BUFFER_LIMIT
                     {
-                        connected = read_input(stream, &mut self.record.input)?;
+                        events |= libc::POLLIN;
                     }
-                    if connected
-                        && !self.record.output.is_empty()
-                        && ready(stream.as_raw_fd(), libc::POLLOUT)?
+                    if !self.record.output.is_empty() {
+                        events |= libc::POLLOUT;
+                    }
+                    // POLLHUP is reported even with no RX/TX interest, so a fully
+                    // closed client cannot prevent reconnection while TX is idle.
+                    let revents = poll_events(connection.stream.as_raw_fd(), events)?;
+                    if revents & libc::POLLIN != 0
+                        && !read_input(&mut connection.stream, &mut self.record.input)?
                     {
-                        connected = write_output(stream, &mut self.record.output)?;
+                        // RX EOF does not close TX: the peer may still read output.
+                        connection.read = ReadState::ReadClosed;
+                    }
+                    let mut connected = revents & (libc::POLLERR | libc::POLLHUP) == 0;
+                    if connected && revents & libc::POLLOUT != 0 {
+                        connected = write_output(&mut connection.stream, &mut self.record.output)?;
                     }
                     if !connected {
+                        // Retain unsent output for the next client.
                         *client = None;
                     }
                 }
@@ -232,6 +256,10 @@ impl Console {
 }
 
 fn ready(fd: RawFd, events: i16) -> io::Result<bool> {
+    Ok(poll_events(fd, events)? & (events | libc::POLLERR | libc::POLLHUP) != 0)
+}
+
+fn poll_events(fd: RawFd, events: i16) -> io::Result<i16> {
     let mut pollfd = libc::pollfd {
         fd,
         events,
@@ -242,11 +270,11 @@ fn ready(fd: RawFd, events: i16) -> io::Result<bool> {
     if result < 0 {
         let e = io::Error::last_os_error();
         if e.kind() == io::ErrorKind::Interrupted {
-            return Ok(false);
+            return Ok(0);
         }
         return Err(e);
     }
-    Ok(pollfd.revents & (events | libc::POLLERR | libc::POLLHUP) != 0)
+    Ok(pollfd.revents)
 }
 
 fn read_input(input: &mut impl Read, queue: &mut VecDeque<u8>) -> io::Result<bool> {
