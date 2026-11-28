@@ -69,6 +69,11 @@ impl Block {
         data
     }
 
+    /// Duplicate the opened backing inode rather than resolving its path again.
+    pub(crate) fn snapshot_file(&self) -> Result<File> {
+        Ok(self.file.try_clone()?)
+    }
+
     pub fn flush(&self) -> Result<()> {
         if !self.record.read_only {
             self.file.sync_data()?;

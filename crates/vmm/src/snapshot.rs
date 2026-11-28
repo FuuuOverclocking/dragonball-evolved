@@ -4,7 +4,7 @@
 //! these records; it never re-plans memory or reloads the kernel.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -67,7 +67,12 @@ pub enum DiskContent {
     /// copies this into a host-local working disk, preserving snapshot contents.
     Captured { file: PathBuf, len: u64 },
     /// Read-only content remains external; identity is checked on restore.
-    External { len: u64, modified_ns: i128 },
+    External {
+        len: u64,
+        modified_ns: i128,
+        dev: u64,
+        ino: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -131,6 +136,7 @@ pub fn validate_manifest(m: &Manifest, ram_file_len: u64) -> Result<()> {
         "unsupported snapshot version {}",
         m.version
     );
+    validate_irqchips(&m.pic_master, &m.pic_slave, &m.ioapic)?;
     let draft = crate::lifecycle::ConfigDraft {
         cpus: Some(m.spec.vcpus.get()),
         memory_mib: Some(
@@ -172,6 +178,27 @@ pub fn validate_manifest(m: &Manifest, ram_file_len: u64) -> Result<()> {
     Ok(())
 }
 
+/// Each field must target its own KVM chip, before any restore-side ioctl.
+fn validate_irqchips(
+    pic_master: &kvm_irqchip,
+    pic_slave: &kvm_irqchip,
+    ioapic: &kvm_irqchip,
+) -> Result<()> {
+    ensure!(
+        pic_master.chip_id == KVM_IRQCHIP_PIC_MASTER,
+        "invalid PIC master chip ID"
+    );
+    ensure!(
+        pic_slave.chip_id == KVM_IRQCHIP_PIC_SLAVE,
+        "invalid PIC slave chip ID"
+    );
+    ensure!(
+        ioapic.chip_id == KVM_IRQCHIP_IOAPIC,
+        "invalid IOAPIC chip ID"
+    );
+    Ok(())
+}
+
 fn feature_subset(recorded: &[kvm_cpuid_entry2], host: &[kvm_cpuid_entry2]) -> Result<()> {
     for leaf in [(0, 0), (1, 0), (7, 0), (0xd, 1), (0x8000_0001, 0)] {
         let recorded = recorded.iter().find(|e| (e.function, e.index) == leaf);
@@ -184,13 +211,20 @@ fn feature_subset(recorded: &[kvm_cpuid_entry2], host: &[kvm_cpuid_entry2]) -> R
                 "CPU vendor mismatch"
             ),
             (Some(r), Some(h)) => {
-                let ecx_mask = if leaf.0 == 1 { !(1 << 31) } else { u32::MAX };
+                // Only feature bitmaps participate. D.1 EBX is a byte count;
+                // D.1 EAX contains features and ECX/EDX contain the XSS bitmap.
+                let (eax_mask, ebx_mask, ecx_mask, edx_mask) = match leaf.0 {
+                    1 => (0, 0, !(1 << 31), u32::MAX),
+                    7 => (0, u32::MAX, u32::MAX, u32::MAX),
+                    0xd => (u32::MAX, 0, u32::MAX, u32::MAX),
+                    0x8000_0001 => (0, 0, u32::MAX, u32::MAX),
+                    _ => unreachable!(),
+                };
                 ensure!(
-                    r.ecx & ecx_mask & !h.ecx == 0 && r.edx & !h.edx == 0,
-                    "host lacks CPUID features in leaf {leaf:x?}"
-                );
-                ensure!(
-                    leaf.0 == 1 || r.ebx & !h.ebx == 0,
+                    r.eax & eax_mask & !h.eax == 0
+                        && r.ebx & ebx_mask & !h.ebx == 0
+                        && r.ecx & ecx_mask & !h.ecx == 0
+                        && r.edx & edx_mask & !h.edx == 0,
                     "host lacks CPUID features in leaf {leaf:x?}"
                 );
             }
@@ -313,6 +347,42 @@ fn new_file(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
+fn external_disk(meta: &fs::Metadata) -> DiskContent {
+    DiskContent::External {
+        len: meta.len(),
+        modified_ns: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+fn validate_external_disk(path: &Path, content: &DiskContent) -> Result<()> {
+    ensure!(
+        *content == external_disk(&fs::metadata(path)?),
+        "read-only disk changed"
+    );
+    Ok(())
+}
+
+/// Capture only the inode owned by the paused backend. A cloned File shares
+/// its cursor, so reset it for every save; backend requests use positional I/O.
+fn capture_disk(mut input: File, destination: &Path) -> Result<u64> {
+    input.sync_all()?;
+    let meta = input.metadata()?;
+    input.seek(SeekFrom::Start(0))?;
+    let mut output = new_file(destination)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    let after = input.metadata()?;
+    ensure!(
+        output.metadata()?.len() == meta.len()
+            && after.len() == meta.len()
+            && (after.mtime(), after.mtime_nsec()) == (meta.mtime(), meta.mtime_nsec()),
+        "disk changed while captured"
+    );
+    Ok(meta.len())
+}
+
 pub fn save(vm: &Vm<state::Paused>, config: &SnapshotConfig, ctx: &ProcessContext) -> Result<()> {
     ensure!(
         fs::symlink_metadata(&config.path).is_err(),
@@ -353,37 +423,18 @@ pub fn save(vm: &Vm<state::Paused>, config: &SnapshotConfig, ctx: &ProcessContex
         ram_file.sync_all()?;
         let mut disks = Vec::new();
         for (index, disk) in vm.spec.disks.iter().enumerate() {
-            let meta =
-                fs::metadata(&disk.path).with_context(|| format!("disk {} metadata", disk.id))?;
+            let input = vm.devices.snapshot_file(&disk.id)?;
             if disk.read_only {
-                disks.push(DiskContent::External {
-                    len: meta.len(),
-                    modified_ns: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
-                });
+                disks.push(external_disk(
+                    &input
+                        .metadata()
+                        .with_context(|| format!("disk {} metadata", disk.id))?,
+                ));
             } else {
                 let name = PathBuf::from(format!("disk-{index}.raw"));
-                // Device pause drains requests. Flush the backing inode too,
-                // even if the guest never issued a virtio FLUSH request.
-                OpenOptions::new()
-                    .write(true)
-                    .open(&disk.path)?
-                    .sync_all()?;
-                let mut input = File::open(&disk.path)?;
-                let mut output = new_file(&temp.join(&name))?;
-                std::io::copy(&mut input, &mut output)?;
-                output.sync_all()?;
-                let after = fs::metadata(&disk.path)?;
-                ensure!(
-                    output.metadata()?.len() == meta.len()
-                        && after.len() == meta.len()
-                        && (after.mtime(), after.mtime_nsec()) == (meta.mtime(), meta.mtime_nsec()),
-                    "disk {} changed while captured",
-                    disk.id
-                );
-                disks.push(DiskContent::Captured {
-                    file: name,
-                    len: meta.len(),
-                });
+                let len = capture_disk(input, &temp.join(&name))
+                    .with_context(|| format!("capture disk {}", disk.id))?;
+                disks.push(DiskContent::Captured { file: name, len });
             }
         }
         let (host, _) = host(ctx)?;
@@ -453,14 +504,9 @@ pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state
                 ensure!(copied == *len, "captured disk changed during restore");
                 output.sync_all()?;
             }
-            DiskContent::External { len, modified_ns } => {
-                let meta = fs::metadata(&disk.path)?;
-                let now = meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128;
-                ensure!(
-                    meta.len() == *len && now == *modified_ns,
-                    "read-only disk {} changed",
-                    disk.id
-                );
+            DiskContent::External { .. } => {
+                validate_external_disk(&disk.path, content)
+                    .with_context(|| format!("read-only disk {}", disk.id))?;
             }
         }
     }
@@ -629,6 +675,167 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(fs::read(destination.join("manifest"))?, b"complete");
         Ok(())
+    }
+
+    fn replace_disk(path: &Path, contents: &[u8]) -> Result<()> {
+        let replacement = path.with_extension("replacement");
+        let modified = fs::metadata(path)?.modified()?;
+        let mut file = new_file(&replacement)?;
+        file.write_all(contents)?;
+        file.set_times(fs::FileTimes::new().set_modified(modified))?;
+        fs::rename(replacement, path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn disk_capture_keeps_opened_inode_after_atomic_path_replacement() -> Result<()> {
+        let owner = RestoredDisks::new()?;
+        let path = owner.directory.join("disk.raw");
+        new_file(&path)?.write_all(b"old-disk")?;
+        let opened = File::open(&path)?;
+        let original = external_disk(&opened.metadata()?);
+        replace_disk(&path, b"new-disk")?;
+        assert_eq!(external_disk(&opened.metadata()?), original);
+        assert_eq!(fs::read(&path)?, b"new-disk");
+        for index in 0..2 {
+            let destination = owner.directory.join(format!("captured-{index}.raw"));
+            assert_eq!(capture_disk(opened.try_clone()?, &destination)?, 8);
+            assert_eq!(fs::read(destination)?, b"old-disk");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_disk_replacement_is_rejected_even_with_matching_size_and_mtime() -> Result<()> {
+        let owner = RestoredDisks::new()?;
+        let path = owner.directory.join("disk.raw");
+        new_file(&path)?.write_all(b"old-disk")?;
+        let opened = File::open(&path)?;
+        let before = opened.metadata()?;
+        let content = external_disk(&before);
+        validate_external_disk(&path, &content)?;
+        replace_disk(&path, b"new-disk")?;
+        let after = fs::metadata(&path)?;
+        assert_eq!(before.len(), after.len());
+        assert_eq!(
+            (before.mtime(), before.mtime_nsec()),
+            (after.mtime(), after.mtime_nsec())
+        );
+        assert_ne!(before.ino(), after.ino());
+        // Save observes the old inode even if replacement happened before save.
+        assert_eq!(external_disk(&opened.metadata()?), content);
+        assert!(validate_external_disk(&path, &content).is_err());
+        let encoded = serde_json::to_vec(&content)?;
+        assert_eq!(serde_json::from_slice::<DiskContent>(&encoded)?, content);
+        assert!(
+            serde_json::from_value::<DiskContent>(serde_json::json!({
+                "External": { "len": 8, "modified_ns": 0 }
+            }))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn irqchip_identity_validation_rejects_swapped_and_invalid_fields_without_kvm() {
+        let chips = [
+            KVM_IRQCHIP_PIC_MASTER,
+            KVM_IRQCHIP_PIC_SLAVE,
+            KVM_IRQCHIP_IOAPIC,
+        ]
+        .map(|chip_id| kvm_irqchip {
+            chip_id,
+            ..Default::default()
+        });
+        assert!(validate_irqchips(&chips[0], &chips[1], &chips[2]).is_ok());
+        for (first, second) in [(0, 1), (0, 2), (1, 2)] {
+            let mut swapped = chips;
+            swapped.swap(first, second);
+            assert!(validate_irqchips(&swapped[0], &swapped[1], &swapped[2]).is_err());
+        }
+        for index in 0..3 {
+            let mut bad = chips;
+            bad[index].chip_id = u32::MAX;
+            assert!(validate_irqchips(&bad[0], &bad[1], &bad[2]).is_err());
+        }
+        assert!(validate_irqchips(&chips[0], &chips[0], &chips[0]).is_err());
+    }
+
+    #[test]
+    fn cpuid_xsave_size_is_not_a_feature_bitmap() {
+        let guest = kvm_cpuid_entry2 {
+            function: 0xd,
+            index: 1,
+            eax: 1,
+            ebx: 832,
+            ecx: 1,
+            edx: 1,
+            ..Default::default()
+        };
+        let host = kvm_cpuid_entry2 {
+            eax: 3,
+            ebx: 2432,
+            ecx: 3,
+            edx: 3,
+            ..guest
+        };
+        assert!(feature_subset(&[guest], &[host]).is_ok());
+    }
+
+    #[test]
+    fn cpuid_feature_bitmap_registers_reject_unsupported_bits() {
+        for (function, index, registers) in [
+            (1, 0, &[2, 3][..]),
+            (7, 0, &[1, 2, 3][..]),
+            (0xd, 1, &[0, 2, 3][..]),
+            (0x8000_0001, 0, &[2, 3][..]),
+        ] {
+            for &register in registers {
+                let guest = kvm_cpuid_entry2 {
+                    function,
+                    index,
+                    eax: u32::from(register == 0),
+                    ebx: u32::from(register == 1),
+                    ecx: u32::from(register == 2),
+                    edx: u32::from(register == 3),
+                    ..Default::default()
+                };
+                let host = kvm_cpuid_entry2 {
+                    function,
+                    index,
+                    ..Default::default()
+                };
+                assert!(feature_subset(&[guest], &[guest]).is_ok());
+                assert!(feature_subset(&[guest], &[host]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn cpuid_numeric_fields_and_hypervisor_bit_are_not_host_features() {
+        for function in [1, 7, 0x8000_0001] {
+            let guest = kvm_cpuid_entry2 {
+                function,
+                eax: 1,
+                ebx: u32::from(function != 7),
+                ecx: if function == 1 { 1 << 31 } else { 0 },
+                ..Default::default()
+            };
+            let host = kvm_cpuid_entry2 {
+                function,
+                ..Default::default()
+            };
+            assert!(feature_subset(&[guest], &[host]).is_ok());
+        }
+        let vendor = kvm_cpuid_entry2 {
+            ebx: u32::from_le_bytes(*b"Genu"),
+            edx: u32::from_le_bytes(*b"ineI"),
+            ecx: u32::from_le_bytes(*b"ntel"),
+            ..Default::default()
+        };
+        assert!(feature_subset(&[vendor], &[vendor]).is_ok());
+        let other = kvm_cpuid_entry2 { ebx: 0, ..vendor };
+        assert!(feature_subset(&[vendor], &[other]).is_err());
     }
 
     #[test]

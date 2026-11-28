@@ -740,6 +740,66 @@ fn irq_shared_wire_ack_does_not_clear_another_source() {
 }
 
 #[test]
+fn snapshot_backing_file_requires_pause_and_tracks_identity_after_reordered_replay() -> Result<()> {
+    let console_path = TempPath::new("sock");
+    let (first_path, first) = disk(false);
+    let (second_path, second) = disk(true);
+    let second_file = OpenOptions::new().write(true).open(&second_path.0)?;
+    second_file.write_all_at(&[0x22; 512], 0)?;
+    drop((first, second));
+    let mut spec = spec(&console_path);
+    spec.disks = vec![
+        DiskConfig {
+            id: "first".into(),
+            path: first_path.0.clone(),
+            read_only: false,
+            root: false,
+        },
+        DiskConfig {
+            id: "second".into(),
+            path: second_path.0.clone(),
+            read_only: true,
+            root: false,
+        },
+    ];
+    let vm = Kvm::new()?.create_vm()?;
+    vm.create_irq_chip()?;
+    let (map, memory) = realized_memory(&vm, &spec);
+    let mut devices = Devices::new(&spec, &vm, memory.view(), &map)?;
+    assert!(devices.snapshot_file("first").is_err());
+    devices.pause()?;
+    let mut record = devices.record()?;
+    record.devices.reverse();
+    drop(devices);
+    let mut restored = Devices::restore(&record, &spec, &vm, memory.view(), &map)?;
+    assert_eq!(
+        restored.allocations()[0].id,
+        DeviceId::Block("second".into())
+    );
+    let replacement = TempPath::new("replacement.raw");
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&replacement.0)?;
+    file.set_len(4096)?;
+    file.write_all_at(&[0x99; 512], 0)?;
+    std::fs::rename(&replacement.0, &first_path.0)?;
+    let mut first_copy = restored.snapshot_file("first")?;
+    let mut data = [0; 512];
+    first_copy.read_exact(&mut data)?;
+    assert_eq!(data, [0x5a; 512]);
+    restored.snapshot_file("second")?.read_exact(&mut data)?;
+    assert_eq!(data, [0x22; 512]);
+    File::open(&first_path.0)?.read_exact(&mut data)?;
+    assert_eq!(data, [0x99; 512]);
+    assert!(restored.snapshot_file("missing").is_err());
+    restored.resume()?;
+    assert!(restored.snapshot_file("first").is_err());
+    restored.pause()?;
+    Ok(())
+}
+
+#[test]
 fn worker_block_read_used_irq_bar_overlap_and_device_fault_reset() {
     let path = TempPath::new("sock");
     let (disk_path, block) = disk(false);

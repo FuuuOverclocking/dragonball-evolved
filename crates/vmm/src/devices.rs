@@ -675,6 +675,27 @@ impl Devices {
         *lock(&worker.control.state).unwrap() = RunState::Paused;
     }
 
+    /// Caller must have parked vCPUs. Only paused devices can lend a backing-file
+    /// capability; disk identity is independent of route or allocation order.
+    pub(crate) fn snapshot_file(&self, id: &str) -> Result<std::fs::File> {
+        for worker in &self.workers {
+            ensure!(
+                *lock(&worker.control.state)? == RunState::Paused,
+                "pause devices before capturing disks"
+            );
+        }
+        for route in &self.bus.routes {
+            let device = lock(&route.device)?;
+            if matches!(&device.allocation.id, DeviceId::Block(disk_id) if disk_id == id) {
+                let Backend::Block(block) = &device.backend else {
+                    anyhow::bail!("block/backend identity mismatch");
+                };
+                return block.snapshot_file();
+            }
+        }
+        anyhow::bail!("disk {id} backing file missing")
+    }
+
     /// Caller must have parked vCPUs before pausing devices. Refuses a live-worker
     /// record so no request is serialized halfway through backend I/O or used publication.
     pub fn record(&self) -> Result<DevicesRecord> {
