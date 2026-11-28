@@ -233,6 +233,23 @@ fn feature_subset(recorded: &[kvm_cpuid_entry2], host: &[kvm_cpuid_entry2]) -> R
     Ok(())
 }
 
+/// Supported CPUID carries the CPU identity of the calling host thread.
+/// Ignore only those identity bits, retaining model, features and layout.
+/// This pure, idempotent projection must never be applied to guest CPUID.
+fn canonical_host_cpuid_entry(mut entry: kvm_cpuid_entry2) -> kvm_cpuid_entry2 {
+    match (entry.function, entry.index) {
+        (1, 0) => entry.ebx &= 0x00ff_ffff,
+        (0xb | 0x1f, _) => entry.edx = 0,
+        (0x8000_001e, 0) => {
+            entry.eax = 0;
+            entry.ebx &= 0xffff_ff00;
+            entry.ecx &= 0xffff_ff00;
+        }
+        _ => {}
+    }
+    entry
+}
+
 /// Pure host compatibility law: a snapshot is admitted only if every saved
 /// guest-visible capability is available and save-time state sizes match.
 pub fn validate_host(m: &Manifest, host: &HostRecord) -> Result<()> {
@@ -253,10 +270,14 @@ pub fn validate_host(m: &Manifest, host: &HostRecord) -> Result<()> {
         "MSR index set mismatch"
     );
     // Baseline snapshots are deliberately host-local. Exact supported CPUID
-    // equality checks XSAVE component offsets, model, cache topology and all
-    // feature leaves, not merely a hand-picked subset of feature bits.
+    // equality, apart from host CPU identity, checks XSAVE component offsets,
+    // model, cache topology and all feature leaves in their recorded order.
     ensure!(
-        host.cpuid == m.host.cpuid,
+        host.cpuid
+            .iter()
+            .copied()
+            .map(canonical_host_cpuid_entry)
+            .eq(m.host.cpuid.iter().copied().map(canonical_host_cpuid_entry)),
         "host CPUID model/layout mismatch"
     );
     for record in &m.vcpus {
@@ -811,6 +832,141 @@ mod tests {
         }
     }
 
+    fn cpuid_host(cpuid: Vec<kvm_cpuid_entry2>) -> HostRecord {
+        HostRecord {
+            phys_bits: 48,
+            max_vcpus: 254,
+            xsave_bytes: 4096,
+            msr_indices: vec![0x10],
+            cpuid,
+        }
+    }
+
+    fn cpuid_manifest(cpuid: Vec<kvm_cpuid_entry2>) -> Manifest {
+        Manifest {
+            version: FORMAT_VERSION,
+            spec: crate::lifecycle::ConfigDraft {
+                boot: Some(api::boot::BootConfig {
+                    kernel: "/kernel".into(),
+                    cmdline: None,
+                    initrd: None,
+                }),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap(),
+            phys_bits: 48,
+            windows: vec![],
+            grants: vec![],
+            ram: vec![],
+            devices: DevicesRecord {
+                version: 1,
+                platform: Default::default(),
+                platform_state: Default::default(),
+                pm: Default::default(),
+                devices: vec![],
+            },
+            disks: vec![],
+            vcpus: vec![],
+            pic_master: Default::default(),
+            pic_slave: Default::default(),
+            ioapic: Default::default(),
+            pit: Default::default(),
+            clock: Default::default(),
+            host: cpuid_host(cpuid),
+        }
+    }
+
+    fn cpuid_entry(function: u32, index: u32) -> kvm_cpuid_entry2 {
+        kvm_cpuid_entry2 {
+            function,
+            index,
+            flags: 1,
+            eax: 0x1234_5678,
+            ebx: 0xabcd_ef01,
+            ecx: 0x2345_6789,
+            edx: 0x3456_789a,
+            padding: [1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn host_cpuid_accepts_cpu_identity_changes_without_mutating_records() {
+        let recorded = vec![
+            cpuid_entry(1, 0),
+            cpuid_entry(0xb, 0),
+            cpuid_entry(0xb, 1),
+            cpuid_entry(0x1f, 0),
+            cpuid_entry(0x1f, 1),
+            cpuid_entry(0x8000_001e, 0),
+        ];
+        let mut current = recorded.clone();
+        current[0].ebx ^= 0xff00_0000;
+        for entry in &mut current[1..5] {
+            entry.edx ^= u32::MAX;
+        }
+        current[5].eax ^= u32::MAX;
+        current[5].ebx ^= 0xff;
+        current[5].ecx ^= 0xff;
+        assert_ne!(recorded, current);
+        let manifest = cpuid_manifest(recorded.clone());
+        let host = cpuid_host(current.clone());
+        assert!(validate_host(&manifest, &host).is_ok());
+        assert_eq!(manifest.host.cpuid, recorded);
+        assert_eq!(host.cpuid, current);
+    }
+
+    #[test]
+    fn host_cpuid_checks_every_bit_except_cpu_identity() {
+        // Allowed differences by EAX/EBX/ECX/EDX. Include unrelated leaves
+        // and nonzero indices to ensure the identity masks stay leaf-local.
+        for (function, index, identity_masks) in [
+            (0, 0, [0; 4]),
+            (1, 0, [0, 0xff00_0000, 0, 0]),
+            (1, 1, [0; 4]),
+            (4, 0, [0; 4]),
+            (7, 0, [0; 4]),
+            (7, 1, [0; 4]),
+            (0xb, 0, [0, 0, 0, u32::MAX]),
+            (0xb, 1, [0, 0, 0, u32::MAX]),
+            (0x1f, 0, [0, 0, 0, u32::MAX]),
+            (0x1f, 1, [0, 0, 0, u32::MAX]),
+            (0xd, 0, [0; 4]),
+            (0xd, 1, [0; 4]),
+            (0xd, 2, [0; 4]),
+            (0x8000_0000, 0, [0; 4]),
+            (0x8000_0001, 0, [0; 4]),
+            (0x8000_001d, 0, [0; 4]),
+            (0x8000_001e, 0, [u32::MAX, 0xff, 0xff, 0]),
+            (0x8000_001e, 1, [0; 4]),
+        ] {
+            let recorded = cpuid_entry(function, index);
+            let manifest = cpuid_manifest(vec![recorded]);
+            for (register, identity_mask) in identity_masks.into_iter().enumerate() {
+                for bit in 0..32 {
+                    let mask = 1 << bit;
+                    let mut current = recorded;
+                    match register {
+                        0 => current.eax ^= mask,
+                        1 => current.ebx ^= mask,
+                        2 => current.ecx ^= mask,
+                        3 => current.edx ^= mask,
+                        _ => unreachable!(),
+                    }
+                    let result = validate_host(&manifest, &cpuid_host(vec![current]));
+                    assert_eq!(
+                        result.is_ok(),
+                        identity_mask & mask != 0,
+                        "leaf {function:#x}, index {index}, register {register}, bit {bit}"
+                    );
+                    if let Err(error) = result {
+                        assert_eq!(error.to_string(), "host CPUID model/layout mismatch");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn cpuid_numeric_fields_and_hypervisor_bit_are_not_host_features() {
         for function in [1, 7, 0x8000_0001] {
@@ -836,6 +992,88 @@ mod tests {
         assert!(feature_subset(&[vendor], &[vendor]).is_ok());
         let other = kvm_cpuid_entry2 { ebx: 0, ..vendor };
         assert!(feature_subset(&[vendor], &[other]).is_err());
+    }
+
+    #[test]
+    fn host_cpuid_canonicalization_is_idempotent() {
+        for function in [0, 1, 4, 7, 0xb, 0x1f, 0xd, 0x8000_001e] {
+            for index in [0, 1] {
+                let canonical = canonical_host_cpuid_entry(cpuid_entry(function, index));
+                assert_eq!(canonical_host_cpuid_entry(canonical), canonical);
+            }
+        }
+    }
+
+    #[test]
+    fn host_cpuid_preserves_entry_count_and_order_contract() {
+        let recorded = vec![cpuid_entry(1, 0), cpuid_entry(0, 0)];
+        let manifest = cpuid_manifest(recorded.clone());
+        assert!(validate_host(&manifest, &cpuid_host(recorded.clone())).is_ok());
+        let mut reordered = recorded.clone();
+        reordered.swap(0, 1);
+        let mut extra = recorded.clone();
+        extra.push(recorded[0]);
+        for current in [vec![], recorded[..1].to_vec(), reordered, extra] {
+            assert_eq!(
+                validate_host(&manifest, &cpuid_host(current))
+                    .unwrap_err()
+                    .to_string(),
+                "host CPUID model/layout mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn host_cpuid_rejects_entry_metadata_changes() {
+        for function in [1, 0xb, 0x1f, 0x8000_001e] {
+            let recorded = cpuid_entry(function, 0);
+            let manifest = cpuid_manifest(vec![recorded]);
+            for field in 0..6 {
+                let mut current = recorded;
+                match field {
+                    0 => current.function ^= 1,
+                    1 => current.index ^= 1,
+                    2 => current.flags ^= 1,
+                    3..=5 => current.padding[field - 3] ^= 1,
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    validate_host(&manifest, &cpuid_host(vec![current]))
+                        .unwrap_err()
+                        .to_string(),
+                    "host CPUID model/layout mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_cpuid_comparison_never_canonicalizes_guest_cpuid() {
+        let recorded = vec![cpuid_entry(1, 0), cpuid_entry(0xb, 0)];
+        let mut manifest = cpuid_manifest(recorded.clone());
+        let mut guest_cpuid = recorded.clone();
+        guest_cpuid[0].ebx = 0x0720_0800;
+        guest_cpuid[1].edx = 7;
+        manifest.vcpus.push(VcpuRecord {
+            id: VcpuId(7),
+            cpuid: guest_cpuid.clone(),
+            regs: Default::default(),
+            sregs: Default::default(),
+            fpu: kvm_bindings::kvm_fpu::default().into(),
+            xsave: vec![],
+            xcrs: None,
+            msrs: vec![],
+            lapic: Default::default(),
+            mp: Default::default(),
+            events: Default::default(),
+            debug: Default::default(),
+            tsc_khz: 0,
+        });
+        let mut current = recorded;
+        current[0].ebx ^= 0xff00_0000;
+        current[1].edx ^= u32::MAX;
+        assert!(validate_host(&manifest, &cpuid_host(current)).is_ok());
+        assert_eq!(manifest.vcpus[0].cpuid, guest_cpuid);
     }
 
     #[test]
