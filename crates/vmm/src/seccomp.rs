@@ -333,8 +333,19 @@ fn program() -> Vec<sock_filter> {
         rule(&mut program, syscall, vec![ret(libc::SECCOMP_RET_ALLOW)]);
     }
 
-    let mut ioctl = Vec::new();
-    load_u32_argument(&mut ioctl, 1);
+    // musl takes a signed int request, unlike glibc's unsigned long. Accept
+    // zero extension, or sign extension only when the low word is negative.
+    // Both paths reload the low word for the unchanged exact request allowlist.
+    let mut ioctl = vec![
+        load(argument_offset(1) + 4),
+        instruction(EQUAL, 5, 0, 0),
+        instruction(EQUAL, 1, 0, u32::MAX),
+        ret(DENY),
+        load(argument_offset(1)),
+        instruction(BITS_SET, 1, 0, 1 << 31),
+        ret(DENY),
+        load(argument_offset(1)),
+    ];
     allow_values(&mut ioctl, IOCTLS);
     rule(&mut program, libc::SYS_ioctl, ioctl);
 
@@ -532,7 +543,16 @@ mod tests {
 
     #[test]
     fn architecture_guard_and_default_denial() {
-        assert!(program().len() < 4096);
+        let instructions = program();
+        assert!(instructions.len() < 4096);
+        // Bounded forward successors imply termination on every program path.
+        for (pc, instruction) in instructions.iter().enumerate() {
+            if instruction.code != RETURN {
+                for jump in [instruction.jt, instruction.jf] {
+                    assert!(pc + 1 + usize::from(jump) < instructions.len());
+                }
+            }
+        }
         assert_eq!(
             SYSCALLS.len(),
             SYSCALLS.iter().collect::<BTreeSet<_>>().len()
@@ -586,15 +606,27 @@ mod tests {
         assert_eq!(kvm_read::<kvm_irqchip>(0x63), 0x8208_ae63);
         for &request in IOCTLS {
             for fd in [0, 3, 29, 1001] {
-                assert_eq!(
-                    action(libc::SYS_ioctl, [fd, request as u64, 0, 0, 0, 0]),
-                    libc::SECCOMP_RET_ALLOW
-                );
+                for extended in [request as u64, request as i32 as i64 as u64] {
+                    assert_eq!(
+                        action(libc::SYS_ioctl, [fd, extended, 0, 0, 0, 0]),
+                        libc::SECCOMP_RET_ALLOW,
+                        "request {extended:#018x} on fd {fd}"
+                    );
+                }
             }
             assert_eq!(
                 action(libc::SYS_ioctl, [3, (1 << 32) | request as u64, 0, 0, 0, 0]),
                 DENY
             );
+            if request & (1 << 31) == 0 {
+                assert_eq!(
+                    action(
+                        libc::SYS_ioctl,
+                        [3, 0xffff_ffff_0000_0000 | request as u64, 0, 0, 0, 0]
+                    ),
+                    DENY
+                );
+            }
         }
         for request in [
             0,
@@ -605,10 +637,12 @@ mod tests {
             kvm_io(0x82),
             kvm_read_write::<libc::c_ulong>(0xba),
         ] {
-            assert_eq!(
-                action(libc::SYS_ioctl, [3, request as u64, 0, 0, 0, 0]),
-                DENY
-            );
+            for high in [0, 1 << 32, 0xffff_ffff_0000_0000] {
+                assert_eq!(
+                    action(libc::SYS_ioctl, [3, high | request as u64, 0, 0, 0, 0]),
+                    DENY
+                );
+            }
         }
     }
 
@@ -629,6 +663,7 @@ mod tests {
             THREAD_ALLOWED as u64 | libc::CLONE_NEWUSER as u64,
             THREAD_ALLOWED as u64 | libc::CLONE_PTRACE as u64,
             THREAD_ALLOWED as u64 | (1 << 32),
+            THREAD_ALLOWED as u64 | 0xffff_ffff_0000_0000,
         ] {
             assert_eq!(action(libc::SYS_clone, [flags, 0, 0, 0, 0, 0]), DENY);
         }
@@ -653,6 +688,13 @@ mod tests {
                 [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 1, 0, 0, 0],
             ] {
                 assert_eq!(action(syscall, args), DENY);
+            }
+            for index in 0..3 {
+                for high in [1 << 32, 0xffff_ffff_0000_0000] {
+                    let mut args = [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0];
+                    args[index] |= high;
+                    assert_eq!(action(syscall, args), DENY);
+                }
             }
         }
         assert_eq!(
@@ -868,7 +910,11 @@ mod tests {
             [libc::PTRACE_PEEKDATA as u64, u64::MAX, 0, 0, 0, 0],
             libc::EPERM,
         );
-        expect_errno(libc::SYS_ioctl, [0, libc::TIOCSTI, 0, 0, 0, 0], libc::EPERM);
+        expect_errno(
+            libc::SYS_ioctl,
+            [0, libc::TIOCSTI as u64, 0, 0, 0, 0],
+            libc::EPERM,
+        );
         expect_errno(
             libc::SYS_ioctl,
             [0, kvm_io(0xfe) as u64, 0, 0, 0, 0],
@@ -884,11 +930,13 @@ mod tests {
         // return EBADF rather than the filter's EPERM. This exercises every
         // allowlist request against the real installed program.
         for &request in IOCTLS {
-            expect_errno(
-                libc::SYS_ioctl,
-                [u64::MAX, request as u64, 0, 0, 0, 0],
-                libc::EBADF,
-            );
+            for extended in [request as u64, request as i32 as i64 as u64] {
+                expect_errno(
+                    libc::SYS_ioctl,
+                    [u64::MAX, extended, 0, 0, 0, 0],
+                    libc::EBADF,
+                );
+            }
         }
         std::thread::Builder::new()
             .name("seccomp-worker".into())
@@ -1067,7 +1115,7 @@ mod tests {
         assert_eq!(result, 0);
         expect_errno(
             libc::SYS_ioctl,
-            [slave.as_raw_fd() as u64, libc::TIOCSTI, 0, 0, 0, 0],
+            [slave.as_raw_fd() as u64, libc::TIOCSTI as u64, 0, 0, 0, 0],
             libc::EPERM,
         );
     }
@@ -1079,7 +1127,26 @@ mod tests {
         let kvm = Kvm::new().unwrap();
         assert!(kvm.as_raw_fd() > files.last().unwrap().as_raw_fd());
         assert_eq!(kvm.get_api_version(), KVM_API_VERSION as i32);
-        let cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES).unwrap();
+        let mut cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES).unwrap();
+        let request = kvm_read_write::<kvm_cpuid2>(0x05) as i32 as i64 as libc::c_ulong;
+        assert_eq!(request, 0xffff_ffff_c008_ae05);
+        // SAFETY: the FAM buffer is live and allocated for at least nent entries.
+        // syscall preserves the full signed request, unlike libc::ioctl's ABI.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_ioctl,
+                kvm.as_raw_fd(),
+                request,
+                cpuid.as_mut_fam_struct_ptr(),
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "sign-extended KVM_GET_SUPPORTED_CPUID: {}",
+            io::Error::last_os_error()
+        );
+        assert!(!cpuid.as_slice().is_empty());
         assert!(!kvm.get_msr_index_list().unwrap().as_slice().is_empty());
         let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0x1000), 4096)]).unwrap();
         let vm = kvm.create_vm().unwrap();
