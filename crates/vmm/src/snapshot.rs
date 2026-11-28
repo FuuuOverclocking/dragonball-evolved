@@ -98,6 +98,32 @@ pub struct Manifest {
     pub host: HostRecord,
 }
 
+/// Recorded IDs are identities, not positions or bounds derived from the count.
+/// The BSP is first; remaining IDs are unique and ascending in the xAPIC range.
+fn validate_vcpu_ids(
+    mut ids: impl ExactSizeIterator<Item = VcpuId>,
+    recorded_count: usize,
+) -> Result<()> {
+    ensure!(ids.len() == recorded_count, "vCPU record count mismatch");
+    ensure!(
+        ids.next() == Some(VcpuId(0)),
+        "vCPU records must start with the BSP"
+    );
+    let mut previous = VcpuId(0);
+    for id in ids {
+        ensure!(
+            id.0 < crate::acpi::MAX_VCPUS,
+            "unsupported snapshot APIC id"
+        );
+        ensure!(
+            id.0 > previous.0,
+            "vCPU records must have strictly ascending unique IDs"
+        );
+        previous = id;
+    }
+    Ok(())
+}
+
 /// Pure structural validation independent from the current host.
 pub fn validate_manifest(m: &Manifest, ram_file_len: u64) -> Result<()> {
     ensure!(
@@ -118,16 +144,10 @@ pub fn validate_manifest(m: &Manifest, ram_file_len: u64) -> Result<()> {
     draft
         .validate()
         .map_err(|errors| anyhow!("invalid recorded VM specification: {errors:?}"))?;
-    ensure!(
-        m.vcpus.len() == m.spec.vcpus.get() as usize,
-        "vCPU record count mismatch"
-    );
-    for (index, record) in m.vcpus.iter().enumerate() {
-        ensure!(
-            record.id == VcpuId(index as u32),
-            "vCPU records must be dense and ordered"
-        );
-    }
+    validate_vcpu_ids(
+        m.vcpus.iter().map(|record| record.id),
+        m.spec.vcpus.get() as usize,
+    )?;
     let mut offset = 0u64;
     for extent in &m.ram {
         ensure!(
@@ -535,6 +555,62 @@ pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_vcpu_ids_are_valid() {
+        for count in [1, 2, crate::acpi::MAX_VCPUS] {
+            assert!(validate_vcpu_ids((0..count).map(VcpuId), count as usize).is_ok());
+        }
+    }
+
+    #[test]
+    fn sparse_vcpu_ids_are_valid() {
+        assert!(validate_vcpu_ids([0, 3].into_iter().map(VcpuId), 2).is_ok());
+    }
+
+    #[test]
+    fn highest_legal_vcpu_id_is_valid_without_renumbering() {
+        assert!(
+            validate_vcpu_ids([0, crate::acpi::MAX_VCPUS - 1].into_iter().map(VcpuId), 2).is_ok()
+        );
+    }
+
+    #[test]
+    fn vcpu_record_count_must_match_metadata() {
+        for count in [1, 3] {
+            assert!(validate_vcpu_ids([0, 3].into_iter().map(VcpuId), count).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_vcpu_ids_are_rejected() {
+        assert!(validate_vcpu_ids([].into_iter(), 0).is_err());
+        assert!(validate_vcpu_ids([].into_iter(), 1).is_err());
+    }
+
+    #[test]
+    fn missing_bsp_is_rejected() {
+        assert!(validate_vcpu_ids([1, 3].into_iter().map(VcpuId), 2).is_err());
+    }
+
+    #[test]
+    fn unsorted_vcpu_ids_are_rejected() {
+        assert!(validate_vcpu_ids([0, 3, 1].into_iter().map(VcpuId), 3).is_err());
+        assert!(validate_vcpu_ids([3, 0].into_iter().map(VcpuId), 2).is_err());
+    }
+
+    #[test]
+    fn duplicate_vcpu_ids_are_rejected() {
+        assert!(validate_vcpu_ids([0, 0].into_iter().map(VcpuId), 2).is_err());
+        assert!(validate_vcpu_ids([0, 3, 3].into_iter().map(VcpuId), 3).is_err());
+    }
+
+    #[test]
+    fn out_of_range_vcpu_ids_are_rejected() {
+        for id in [crate::acpi::MAX_VCPUS, crate::acpi::MAX_VCPUS + 1, u32::MAX] {
+            assert!(validate_vcpu_ids([0, id].into_iter().map(VcpuId), 2).is_err());
+        }
+    }
 
     #[test]
     fn publication_never_replaces_an_existing_directory() -> Result<()> {

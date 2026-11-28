@@ -257,7 +257,10 @@ impl VcpuRecord {
     }
 
     pub fn validate(&self, caps: &StateCapabilities) -> Result<()> {
-        ensure!(self.id.0 < 255, "unsupported snapshot APIC id");
+        ensure!(
+            self.id.0 < crate::acpi::MAX_VCPUS,
+            "unsupported snapshot APIC id"
+        );
         ensure!(
             !self.cpuid.is_empty() && self.cpuid.len() <= KVM_MAX_CPUID_ENTRIES,
             "invalid CPUID count"
@@ -585,6 +588,40 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    #[test]
+    fn snapshot_apic_id_respects_platform_range() {
+        let caps = StateCapabilities {
+            msr_indices: Vec::new(),
+            xsave_bytes: std::mem::size_of::<kvm_xsave>(),
+            xsave2: false,
+            xcrs: false,
+            tsc_control: false,
+        };
+        let mut record = VcpuRecord {
+            id: VcpuId(0),
+            cpuid: vec![kvm_cpuid_entry2::default()],
+            regs: kvm_regs::default(),
+            sregs: kvm_sregs::default(),
+            fpu: kvm_fpu::default().into(),
+            xsave: vec![0; caps.xsave_bytes / 4],
+            xcrs: None,
+            msrs: Vec::new(),
+            lapic: kvm_lapic_state::default(),
+            mp: kvm_mp_state::default(),
+            events: kvm_vcpu_events::default(),
+            debug: kvm_debugregs::default(),
+            tsc_khz: 1,
+        };
+        for id in [0, 3, crate::acpi::MAX_VCPUS - 1] {
+            record.id = VcpuId(id);
+            assert!(record.validate(&caps).is_ok());
+        }
+        for id in [crate::acpi::MAX_VCPUS, crate::acpi::MAX_VCPUS + 1, u32::MAX] {
+            record.id = VcpuId(id);
+            assert!(record.validate(&caps).is_err());
+        }
+    }
 
     #[test]
     fn kvm_kick_drains_io_and_snapshot_roundtrip() -> Result<()> {
