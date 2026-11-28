@@ -94,7 +94,9 @@ struct Shared {
 /// including partially constructed VM teardown and unwinding of the VMM loop.
 pub struct VcpuHandle {
     thread: Option<JoinHandle<()>>,
-    tid: libc::pthread_t,
+    // musl pthread_t is a non-Send pointer. This opaque token is never dereferenced;
+    // the owned join handle keeps its signal identity valid until joining.
+    tid: usize,
     shared: Arc<Shared>,
 }
 
@@ -351,13 +353,13 @@ impl VcpuHandle {
         let thread = thread::Builder::new()
             .name(format!("vcpu-{}", id.0))
             .spawn(move || {
-                let initialized = (|| -> Result<libc::pthread_t> {
+                let initialized = (|| -> Result<usize> {
                     signal_mask(libc::SIG_BLOCK)?;
                     let ptr =
                         std::ptr::addr_of_mut!(fd.get_kvm_run().immediate_exit).cast::<AtomicU8>();
                     KICK_BYTE.with(|byte| byte.set(ptr));
                     signal_mask(libc::SIG_UNBLOCK)?;
-                    Ok(unsafe { libc::pthread_self() })
+                    Ok(unsafe { libc::pthread_self() } as usize)
                 })();
                 let ready = initialized.is_ok();
                 let _ = ready_tx.send(initialized);
@@ -423,7 +425,7 @@ impl VcpuHandle {
         // The handler sets immediate_exit even if the signal arrives *before*
         // KVM_RUN. ESRCH is harmless: the thread reports Exited on return.
         unsafe {
-            libc::pthread_kill(self.tid, kick_signal());
+            libc::pthread_kill(self.tid as libc::pthread_t, kick_signal());
         }
     }
     pub fn run(&self) {

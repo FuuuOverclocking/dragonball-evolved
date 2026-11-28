@@ -284,8 +284,7 @@ impl IrqLines {
         level.level = u32::from(active);
         // KVM_IRQ_LINE = _IOW(KVMIO, 0x61, struct kvm_irq_level).
         // SAFETY: vm is an owned duplicate of a VmFd; level has the ABI size.
-        let result =
-            unsafe { libc::ioctl(self.vm.as_raw_fd(), 0x4008_ae61 as libc::c_ulong, &level) };
+        let result = unsafe { libc::ioctl(self.vm.as_raw_fd(), 0x4008_ae61 as _, &level) };
         if result < 0 {
             return Err(io::Error::last_os_error().into());
         }
