@@ -6,15 +6,17 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-api = { workspace = true, features = ["request"] }
+api = { workspace = true, features = ["request", "serde"] }
 displaydoc.workspace = true
-kvm-bindings.workspace = true
+kvm-bindings = { workspace = true, features = ["serde"] }
 kvm-ioctls.workspace = true
 libc.workspace = true
 linux-loader.workspace = true
 logger.workspace = true
 oneshot.workspace = true
 rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 virtio-queue.workspace = true
