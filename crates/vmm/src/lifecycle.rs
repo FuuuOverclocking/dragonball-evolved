@@ -89,7 +89,7 @@ impl ConfigDraft {
         if cpus == 0 {
             problems.push(ConfigProblem::ZeroCpus);
         }
-        if cpus > 255 {
+        if cpus > crate::acpi::MAX_VCPUS {
             problems.push(ConfigProblem::TooManyCpus(cpus));
         }
         if self.memory_mib.unwrap_or(128) == 0 {
@@ -130,7 +130,9 @@ impl ConfigDraft {
                 .split_whitespace()
                 .any(|arg| arg.starts_with("root="))
         {
-            let cmdline = boot.cmdline.get_or_insert_with(String::new);
+            let cmdline = boot
+                .cmdline
+                .get_or_insert_with(|| crate::boot::DEFAULT_CMDLINE.to_owned());
             if !cmdline.is_empty() {
                 cmdline.push(' ');
             }
@@ -253,54 +255,31 @@ pub(crate) fn spawn_vcpus(
     for (id, fd) in fds {
         let bus = devices.io_bus();
         let worker = VcpuHandle::spawn(id, fd, caps.clone(), tx.clone(), move |exit| {
-            let stop = match exit {
-                IoExit::PioRead(port, data) => {
-                    // PM register reads (notably the timer) belong to the
-                    // platform bus. Only the reset register is write-only.
-                    if port == 0xcf9 {
-                        data.fill(0);
-                    } else {
-                        bus.pio_read(port, data)?;
-                    }
-                    None
-                }
-                IoExit::PioWrite(port, data) => {
-                    if port == 0xcf9 && data.first().is_some_and(|value| value & 4 != 0) {
-                        Some(StopReason::GuestReset)
-                    } else if port == 0x604 && data.len() >= 2 {
-                        let value = u16::from_le_bytes([data[0], data[1]]);
-                        if value & (1 << 13) != 0 && ((value >> 10) & 7) == 5 {
-                            Some(StopReason::GuestPowerOff)
-                        } else {
-                            None
-                        }
-                    } else if matches!(port, 0x600..=0x60b | 0xcf9) {
-                        None
-                    } else {
-                        bus.pio_write(port, data)?;
-                        None
-                    }
-                }
-                IoExit::MmioRead(addr, data) => {
-                    bus.mmio_read(addr, data)?;
-                    None
-                }
-                IoExit::MmioWrite(addr, data) => {
-                    bus.mmio_write(addr, data)?;
-                    None
-                }
-            };
-            Ok(stop)
+            dispatch_io(&bus, exit)
         })?;
         vcpus.handles.insert(id, worker);
     }
     Ok(vcpus)
 }
 
+fn dispatch_io(bus: &crate::devices::IoBus, exit: IoExit<'_>) -> Result<Option<StopReason>> {
+    match exit {
+        IoExit::PioRead(port, data) => bus.pio_read(port, data)?,
+        IoExit::PioWrite(port, data) => bus.pio_write(port, data)?,
+        IoExit::MmioRead(address, data) => bus.mmio_read(address, data)?,
+        IoExit::MmioWrite(address, data) => bus.mmio_write(address, data)?,
+    }
+    Ok(bus.take_effect()?.map(|effect| match effect {
+        crate::devices::BusEffect::Reset => StopReason::GuestReset,
+        crate::devices::BusEffect::PowerOff => StopReason::GuestPowerOff,
+    }))
+}
+
 /// Startup has no published Machine until every fallible step succeeds.
 pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> Result<Vm<state::Built>> {
     ensure!(
-        spec.vcpus.get() <= 255 && spec.vcpus.get() as usize <= ctx.kvm_ctx.fd.get_max_vcpus(),
+        spec.vcpus.get() <= crate::acpi::MAX_VCPUS
+            && spec.vcpus.get() as usize <= ctx.kvm_ctx.fd.get_max_vcpus(),
         "unsupported vCPU count"
     );
     let map = AddressMap::plan(&MapRequest { boot_ram: spec.ram }, physical_bits(ctx)?)
@@ -389,8 +368,8 @@ impl Vm<state::Pausing> {
     pub fn settle(self, _proof: AllParked) -> Vm<state::Paused> {
         self.cast()
     }
-    // Device pause is fallible and must settle before publishing Paused. It is
-    // deliberately kept separate from the original infallible settle signature.
+    // Device pause always establishes quiescence, even when backend flush or
+    // validation fails. Paused is safe to publish; snapshot must retry flush.
     fn freeze_devices(&mut self) -> Result<()> {
         self.devices.pause()
     }
@@ -614,16 +593,9 @@ impl Machine {
             Self::Paused(mut vm) => match rules::paused(&op) {
                 rules::FromPaused::Resume => match vm.thaw_devices() {
                     Ok(()) => (Self::Running(vm.resume()), Ok(())),
-                    Err(error) => (
-                        begin_stop(
-                            vm,
-                            StopReason::VcpuFault {
-                                vcpu: VcpuId(0),
-                                fault: VcpuFault::ThreadGone,
-                            },
-                        ),
-                        operation_error(error),
-                    ),
+                    // Device resume preflights every worker before opening any
+                    // admission. A local failure leaves both devices and vCPUs parked.
+                    Err(error) => (Self::Paused(vm), operation_error(error)),
                 },
                 rules::FromPaused::Save(config) => {
                     let result = vm
@@ -677,13 +649,9 @@ impl Machine {
                                 Err(ApiError::msg(format!("device freeze failed: {error:#}"))),
                             ));
                         }
-                        begin_stop(
-                            vm,
-                            StopReason::VcpuFault {
-                                vcpu: id,
-                                fault: VcpuFault::ThreadGone,
-                            },
-                        )
+                        // pause closes all admission and drains every worker even
+                        // on failure. Flush errors affect snapshot I/O, not quiescence.
+                        Self::Paused(vm.settle(proof))
                     }
                 },
                 PauseVerdict::Stop(reason) => {
@@ -773,6 +741,22 @@ mod tests {
         );
     }
     #[test]
+    fn cpu_limit_matches_acpi_apic_id_boundary() {
+        let mut draft = ConfigDraft {
+            cpus: Some(254),
+            boot: Some(boot()),
+            ..Default::default()
+        };
+        assert_eq!(crate::acpi::MAX_VCPUS, 254);
+        assert_eq!(draft.validate().unwrap().vcpus.get(), 254);
+        draft.cpus = Some(255);
+        assert_eq!(
+            draft.validate().unwrap_err(),
+            vec![ConfigProblem::TooManyCpus(255)]
+        );
+    }
+
+    #[test]
     fn root_cmdline_is_added_once_and_recorded_order_puts_root_first() {
         let mut draft = ConfigDraft {
             boot: Some(boot()),
@@ -781,8 +765,22 @@ mod tests {
         };
         assert!(draft.problems().is_empty());
         let (prepared, disks) = draft.boot_and_disks();
-        assert_eq!(prepared.cmdline.as_deref(), Some("root=/dev/vda"));
+        assert_eq!(
+            prepared.cmdline.as_deref(),
+            Some("console=hvc0 root=/dev/vda")
+        );
         assert_eq!(disks[0].id, "root");
+        assert_eq!(disks[1].id, "data");
+        draft.boot.as_mut().unwrap().cmdline = Some(String::new());
+        assert_eq!(
+            draft.boot_and_disks().0.cmdline.as_deref(),
+            Some("root=/dev/vda")
+        );
+        draft.boot.as_mut().unwrap().cmdline = Some("quiet".into());
+        assert_eq!(
+            draft.boot_and_disks().0.cmdline.as_deref(),
+            Some("quiet root=/dev/vda")
+        );
         draft.boot.as_mut().unwrap().cmdline = Some("console=hvc0 root=UUID=123".into());
         assert_eq!(
             draft.boot_and_disks().0.cmdline.as_deref(),
@@ -798,5 +796,180 @@ mod tests {
             .cmdline,
             None
         );
+    }
+
+    struct TestFiles {
+        console: std::path::PathBuf,
+        disk: std::path::PathBuf,
+    }
+    impl Drop for TestFiles {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.console);
+            let _ = std::fs::remove_file(&self.disk);
+        }
+    }
+
+    fn parked_fixture() -> (ProcessContext, Vm<state::Pausing>, TestFiles) {
+        use crate::memory::GpaLedger;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "dragonball-lifecycle-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let files = TestFiles {
+            console: base.with_extension("sock"),
+            disk: base.with_extension("raw"),
+        };
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&files.disk)
+            .unwrap()
+            .set_len(4096)
+            .unwrap();
+        let ctx = ProcessContext {
+            id: "device-failure-test".into(),
+            version: "test".into(),
+            kvm_ctx: crate::KvmContext {
+                fd: kvm_ioctls::Kvm::new().unwrap(),
+            },
+            update_logger: |_| Ok(()),
+        };
+        let spec = VmSpec {
+            vcpus: NonZeroU32::new(2).unwrap(),
+            ram: RamSize::from_mib(16).unwrap(),
+            console: ConsoleConfig::Unix(files.console.clone()),
+            boot: boot(),
+            disks: vec![DiskConfig {
+                path: files.disk.clone(),
+                ..disk("root", true)
+            }],
+        };
+        let vm_fd = create_vm(&ctx).unwrap();
+        let map = AddressMap::plan(
+            &MapRequest { boot_ram: spec.ram },
+            physical_bits(&ctx).unwrap(),
+        )
+        .unwrap();
+        let layout = MemoryLayout::boot(&map);
+        let memory = GuestMemory::realize(
+            &vm_fd,
+            map.clone(),
+            GpaLedger::default(),
+            &layout,
+            &Backing::AnonymousPrivate,
+        )
+        .unwrap();
+        let devices = Devices::new(&spec, &vm_fd, memory.view(), &map).unwrap();
+        let mut fds = Vec::new();
+        for id in 0..2 {
+            let fd = vm_fd.create_vcpu(u64::from(id)).unwrap();
+            crate::boot::configure_vcpu(&fd, id, &ctx.kvm_ctx, 0x10_0000, 0x6000).unwrap();
+            fds.push((VcpuId(id), fd));
+        }
+        let caps = StateCapabilities::discover(&ctx.kvm_ctx.fd).unwrap();
+        let vcpus = spawn_vcpus(fds, &devices, &caps).unwrap();
+        // These real workers are initially parked and never execute the dummy entry.
+        assert_eq!(vcpus.records().unwrap().len(), 2);
+        let vm = Vm {
+            vcpus,
+            devices,
+            vm_fd,
+            memory,
+            spec,
+            restored_disks: None,
+            _state: PhantomData,
+        };
+        (ctx, vm, files)
+    }
+
+    #[test]
+    fn freeze_flush_failure_replies_error_but_retains_a_quiescent_paused_vm() {
+        let (_ctx, mut vm, _files) = parked_fixture();
+        vm.devices.flush_failure = Some(crate::devices::DeviceId::Block("root".into()));
+        let tally = PauseTally::new(vm.vcpus.ids());
+        let machine = Machine::Pausing {
+            vm,
+            tally,
+            waiters: vec![RequestId(1), RequestId(2)],
+        };
+        let (machine, replies) = machine.report(VcpuId(0), VcpuReport::Parked);
+        assert_eq!(machine.phase(), Phase::Pausing);
+        assert!(replies.is_empty());
+        let (machine, replies) = machine.report(VcpuId(1), VcpuReport::Parked);
+        assert_eq!(machine.phase(), Phase::Paused);
+        assert_eq!(replies.len(), 2);
+        assert!(replies.iter().all(|(_, reply)| reply.is_err()));
+        let Machine::Paused(mut vm) = machine else {
+            unreachable!()
+        };
+        assert_eq!(vm.vcpus.records().unwrap().len(), 2);
+        assert!(vm.devices.record().is_err());
+        vm.devices.flush_failure = None;
+        assert!(
+            vm.devices.record().is_ok(),
+            "quiescence survives a failed flush"
+        );
+    }
+
+    #[test]
+    fn thaw_failure_keeps_all_devices_and_vcpus_paused_without_fabricating_faults() {
+        let (ctx, mut vm, _files) = parked_fixture();
+        vm.devices.pause().unwrap();
+        let saved = vm.devices.record().unwrap();
+        // Fail the last worker, after the console has passed preflight.
+        vm.devices.exit_worker_for_test(1);
+        let machine = Machine::Paused(vm.cast::<state::Paused>());
+        let (machine, replies) = machine.step(Input::Op(RequestId(1), Op::Resume), &ctx);
+        assert_eq!(machine.phase(), Phase::Paused);
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].1.is_err());
+        let Machine::Paused(vm) = machine else {
+            unreachable!()
+        };
+        assert_eq!(vm.vcpus.records().unwrap().len(), 2);
+        assert_eq!(vm.devices.record().unwrap(), saved);
+    }
+
+    #[test]
+    fn lifecycle_io_delegates_pm_and_consumes_keyboard_cf9_and_s5_effects() {
+        let (_ctx, mut vm, _files) = parked_fixture();
+        vm.devices.pause().unwrap();
+        let bus = vm.devices.io_bus();
+        assert_eq!(
+            dispatch_io(&bus, IoExit::PioWrite(0x602, &[0x34, 0x12])).unwrap(),
+            None
+        );
+        let mut events = [0; 4];
+        assert_eq!(
+            dispatch_io(&bus, IoExit::PioRead(0x600, &mut events)).unwrap(),
+            None
+        );
+        assert_eq!(events, [0, 0, 0x34, 0x12]);
+        let mut timer = [0; 4];
+        dispatch_io(&bus, IoExit::PioRead(0x608, &mut timer)).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(timer),
+            vm.devices.record().unwrap().pm.ticks
+        );
+        assert_eq!(
+            dispatch_io(&bus, IoExit::PioWrite(0x64, &[0xfe])).unwrap(),
+            Some(StopReason::GuestReset)
+        );
+        assert_eq!(
+            dispatch_io(&bus, IoExit::PioWrite(0xcf9, &[6])).unwrap(),
+            Some(StopReason::GuestReset)
+        );
+        let mut reset = [0];
+        dispatch_io(&bus, IoExit::PioRead(0xcf9, &mut reset)).unwrap();
+        assert_eq!(reset, [6]);
+        assert_eq!(
+            dispatch_io(&bus, IoExit::PioWrite(0x605, &[0x34])).unwrap(),
+            Some(StopReason::GuestPowerOff)
+        );
+        assert_eq!(vm.devices.record().unwrap().pm.control, 0x3401);
+        assert_eq!(bus.take_effect().unwrap(), None);
     }
 }

@@ -486,7 +486,10 @@ fn console_unix_one_client_output_and_disconnect_reconnect() {
         .unwrap();
     client.write_all(b"input").unwrap();
     console.record.output.extend(b"output");
-    console.poll_host().unwrap();
+    wait_until(|| {
+        console.poll_host().unwrap();
+        console.record.input.len() == 5
+    });
     assert_eq!(
         console.record.input.iter().copied().collect::<Vec<_>>(),
         b"input"
@@ -498,15 +501,15 @@ fn console_unix_one_client_output_and_disconnect_reconnect() {
     console.poll_host().unwrap();
     let mut client = UnixStream::connect(&path.0).unwrap();
     client.write_all(b"again").unwrap();
-    console.poll_host().unwrap();
-    assert!(
-        console
-            .record
-            .input
-            .iter()
-            .copied()
-            .collect::<Vec<_>>()
-            .ends_with(b"again")
+    // A nonblocking pass may only observe the old client's EOF. Accept/read
+    // the replacement on subsequent bounded passes, as the real worker does.
+    wait_until(|| {
+        console.poll_host().unwrap();
+        console.record.input.len() == 10
+    });
+    assert_eq!(
+        console.record.input.iter().copied().collect::<Vec<_>>(),
+        b"inputagain"
     );
     drop(console);
     assert!(!path.0.exists());
@@ -626,12 +629,38 @@ fn bus_ecam_legacy_bar_conflicts_and_platform_effects() {
         devices.record().unwrap().devices[0].pci.bar,
         PCI32_START + 0x8000
     );
+    let frozen = devices.record().unwrap();
+    assert_eq!(frozen.version, 2);
+    assert_eq!(frozen.platform.pm_event_port, 0x600);
+    assert_eq!(frozen.platform.pm_control_port, 0x604);
+    assert_eq!(frozen.platform.pm_timer_port, 0x608);
+    bus.pio_read(0x608, &mut data).unwrap();
+    assert_eq!(u32::from_le_bytes(data), frozen.pm.ticks);
+    bus.pio_write(0x608, &[0xff; 4]).unwrap();
+    assert_eq!(devices.record().unwrap().pm, frozen.pm);
+    bus.pio_write(0x600, &[0xff; 4]).unwrap();
+    bus.pio_read(0x600, &mut data).unwrap();
+    assert_eq!(data, [0, 0, 0xff, 0xff]);
+    bus.pio_write(0x604, &[0]).unwrap();
+    let mut control = [0; 2];
+    bus.pio_read(0x604, &mut control).unwrap();
+    assert_eq!(control, [1, 0]);
     bus.pio_write(0xcf9, &[6]).unwrap();
+    let mut reset = [0];
+    bus.pio_read(0xcf9, &mut reset).unwrap();
+    assert_eq!(reset, [6]);
+    assert_eq!(devices.record().unwrap().platform_state.reset_control, 6);
     assert_eq!(bus.take_effect().unwrap(), Some(BusEffect::Reset));
     bus.pio_write(0x64, &[0xfe]).unwrap();
     assert_eq!(bus.take_effect().unwrap(), Some(BusEffect::Reset));
-    bus.pio_write(0x604, &((5u16 << 10) | (1 << 13)).to_le_bytes())
-        .unwrap();
+    // A high-byte S5 write is just as effective as a word write.
+    bus.pio_write(0x605, &[0x34]).unwrap();
+    bus.pio_write(0xcf9, &[6]).unwrap();
+    assert_eq!(devices.record().unwrap().pm.control, 0x3401);
+    assert_eq!(
+        devices.record().unwrap().platform_state.pending_effect,
+        Some(BusEffect::PowerOff)
+    );
     assert_eq!(bus.take_effect().unwrap(), Some(BusEffect::PowerOff));
     assert_eq!(bus.take_effect().unwrap(), None);
     bus.mmio_read(config_address(2), &mut data).unwrap();
@@ -860,10 +889,10 @@ fn restore_rejects_backend_identity_and_resource_corruption() {
     devices.pause().unwrap();
     let original = devices.record().unwrap();
     drop(devices);
-    for case in 0..7 {
+    for case in 0..11 {
         let mut bad = original.clone();
         match case {
-            0 => bad.version = 2,
+            0 => bad.version = original.version + 1,
             1 => bad.devices[1].allocation.bar.base = bad.devices[0].allocation.bar.base,
             2 => bad.devices[1].pci.bar = bad.devices[0].pci.bar,
             3 => bad.devices[1].allocation.gsi = Gsi(23),
@@ -878,6 +907,10 @@ fn restore_rejects_backend_identity_and_resource_corruption() {
                     b.read_only = true;
                 }
             }
+            7 => bad.platform.pm_event_port += 4,
+            8 => bad.platform.pm_timer_port += 4,
+            9 => bad.pm.control = 0,
+            10 => bad.pm.tick_remainder = 1_000_000_000,
             _ => unreachable!(),
         }
         assert!(Devices::restore(&bad, &spec, &vm, memory.view(), &map).is_err());
@@ -886,6 +919,113 @@ fn restore_rejects_backend_identity_and_resource_corruption() {
     // A previous failed replay must not leak a worker, socket, or shared interrupt line.
     let restored = Devices::restore(&original, &spec, &vm, memory.view(), &map).unwrap();
     assert_eq!(restored.record().unwrap(), original);
+}
+
+#[test]
+fn flush_failure_still_quiesces_every_worker_and_late_resume_failure_is_atomic() {
+    let path = TempPath::new("sock");
+    let (disk_path, block) = disk(false);
+    drop(block);
+    let mut spec = spec(&path);
+    spec.disks.push(DiskConfig {
+        id: "test-disk".into(),
+        path: disk_path.0.clone(),
+        read_only: false,
+        root: false,
+    });
+    let vm = Kvm::new().unwrap().create_vm().unwrap();
+    vm.create_irq_chip().unwrap();
+    let (map, memory) = realized_memory(&vm, &spec);
+    let mut devices = Devices::new(&spec, &vm, memory.view(), &map).unwrap();
+    devices.flush_failure = Some(DeviceId::Block("test-disk".into()));
+    assert!(
+        devices
+            .pause()
+            .unwrap_err()
+            .to_string()
+            .contains("flush failure")
+    );
+    for worker in &devices.workers {
+        assert_eq!(*lock(&worker.control.state).unwrap(), RunState::Paused);
+        drop(lock(&worker.device).unwrap());
+    }
+    let frozen = lock(&devices.bus.pm).unwrap().paused_record().unwrap();
+    assert!(
+        devices.record().is_err(),
+        "snapshot must retry the failed flush"
+    );
+
+    let bus = devices.io_bus();
+    let view = memory.view();
+    let ram = view.memory();
+    let q = ring();
+    descriptor(&ram, q.desc, 0, 0x5000, 32, 2, 0);
+    publish(&ram, &q, 0);
+    activate(&bus, 1, PCI32_START, &q, 0);
+    let mut client = UnixStream::connect(&path.0).unwrap();
+    client.write_all(b"must stay paused").unwrap();
+    devices.flush_failure = None;
+    let recorded = devices.record().unwrap();
+    assert_eq!(recorded.pm, frozen);
+    assert_eq!(recorded.devices[0].pci.queues[0].next_used, 0);
+    assert_eq!(word(&ram, q.used + 2), 0);
+
+    // The last worker fails preflight after the console has already passed.
+    // The console must not consume input/DMA, and the timer must not thaw.
+    devices.exit_worker_for_test(1);
+    assert!(
+        devices
+            .resume()
+            .unwrap_err()
+            .to_string()
+            .contains("worker has exited")
+    );
+    for worker in &devices.workers {
+        assert_eq!(*lock(&worker.control.state).unwrap(), RunState::Paused);
+    }
+    assert_eq!(devices.record().unwrap(), recorded);
+    assert_eq!(word(&ram, q.used + 2), 0);
+}
+
+#[test]
+fn poisoned_first_worker_does_not_bypass_later_worker_barriers() {
+    let path = TempPath::new("sock");
+    let (disk_path, block) = disk(false);
+    drop(block);
+    let mut spec = spec(&path);
+    spec.disks.push(DiskConfig {
+        id: "test-disk".into(),
+        path: disk_path.0.clone(),
+        read_only: false,
+        root: false,
+    });
+    let vm = Kvm::new().unwrap().create_vm().unwrap();
+    vm.create_irq_chip().unwrap();
+    let (map, memory) = realized_memory(&vm, &spec);
+    let mut devices = Devices::new(&spec, &vm, memory.view(), &map).unwrap();
+    let device = devices.workers[0].device.clone();
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _guard = device.lock().unwrap();
+            panic!("injected device poison");
+        })
+        .is_err()
+    );
+    assert!(devices.pause().is_err());
+    for worker in &devices.workers {
+        assert_eq!(*lock(&worker.control.state).unwrap(), RunState::Paused);
+        drop(worker.device.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    assert!(lock(&devices.bus.pm).unwrap().paused_record().is_ok());
+    assert!(
+        devices.record().is_err(),
+        "poisoned state must not be serialized"
+    );
+    assert!(devices.resume().is_err());
+    assert_eq!(
+        *lock(&devices.workers[1].control.state).unwrap(),
+        RunState::Paused
+    );
 }
 
 #[test]

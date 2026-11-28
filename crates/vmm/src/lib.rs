@@ -1,3 +1,4 @@
+mod acpi;
 mod boot;
 mod devices;
 mod kvm_context;

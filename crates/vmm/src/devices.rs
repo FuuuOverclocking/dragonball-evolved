@@ -5,6 +5,7 @@
 mod block;
 mod console;
 mod pci;
+mod pm;
 mod queue;
 #[cfg(test)]
 mod tests;
@@ -14,7 +15,7 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use kvm_ioctls::VmFd;
@@ -26,11 +27,13 @@ use crate::memory::{AddressMap, MemoryView, WindowKind};
 pub use block::BlockRecord;
 pub use console::ConsoleRecord;
 pub use pci::PciRecord;
+pub use pm::PmRecord;
 pub use queue::QueueRecord;
 
 use block::Block;
 use console::Console;
 use pci::{BAR_SIZE, Backend, PciDevice};
+use pm::Pm;
 
 pub const PCI32_START: u64 = 0xc000_0000;
 pub const PCI32_END: u64 = 0xe000_0000;
@@ -75,7 +78,9 @@ pub struct PlatformRecord {
     pub pci32: BarGrant,
     pub config_address_port: u16,
     pub config_data_port: u16,
+    pub pm_event_port: u16,
     pub pm_control_port: u16,
+    pub pm_timer_port: u16,
     pub keyboard_data_port: u16,
     pub keyboard_command_port: u16,
     // Architectural alias: single-byte CF9 reset shares a byte of the CF8 latch.
@@ -101,7 +106,9 @@ impl Default for PlatformRecord {
             },
             config_address_port: 0xcf8,
             config_data_port: 0xcfc,
+            pm_event_port: 0x600,
             pm_control_port: 0x604,
+            pm_timer_port: 0x608,
             keyboard_data_port: 0x60,
             keyboard_command_port: 0x64,
             reset_port: 0xcf9,
@@ -132,7 +139,6 @@ pub enum BusEffect {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformState {
     pub config_address: u32,
-    pub pm_control: u16,
     pub reset_control: u8,
     pub pending_effect: Option<BusEffect>,
 }
@@ -142,6 +148,7 @@ pub struct DevicesRecord {
     pub version: u32,
     pub platform: PlatformRecord,
     pub platform_state: PlatformState,
+    pub pm: PmRecord,
     pub devices: Vec<DeviceRecord>,
 }
 
@@ -384,23 +391,15 @@ impl Worker {
         })
     }
 
-    fn pause(&self) -> Result<()> {
-        *lock(&self.control.state)? = RunState::Paused;
+    fn close_admission(&self) {
+        // A poisoned device/control is not trusted for replay or resume, but its
+        // lock can still be drained. Never let one failure leave later workers live.
+        *self.control.state.lock().unwrap_or_else(|e| e.into_inner()) = RunState::Paused;
         self.control.wake.notify_all();
-        drop(lock(&self.device)?);
-        Ok(())
     }
 
-    fn resume(&self) -> Result<()> {
-        ensure!(
-            self.thread
-                .as_ref()
-                .is_some_and(|thread| !thread.is_finished()),
-            "device worker has exited"
-        );
-        *lock(&self.control.state)? = RunState::Running;
-        self.control.wake.notify_all();
-        Ok(())
+    fn drain(&self) {
+        drop(self.device.lock().unwrap_or_else(|e| e.into_inner()));
     }
 }
 
@@ -422,6 +421,8 @@ pub struct Devices {
     workers: Vec<Worker>,
     bus: Arc<IoBus>,
     allocations: Vec<Allocation>,
+    #[cfg(test)]
+    pub(crate) flush_failure: Option<DeviceId>,
 }
 
 impl Devices {
@@ -448,7 +449,9 @@ impl Devices {
             allocations,
             records,
             None,
+            PlatformRecord::default(),
             PlatformState::default(),
+            Pm::new(Instant::now()),
             RunState::Running,
         )
     }
@@ -464,7 +467,7 @@ impl Devices {
     ) -> Result<Self> {
         validate_map(map)?;
         ensure!(
-            record.version == 1 && record.platform == PlatformRecord::default(),
+            record.version == 2 && record.platform == PlatformRecord::default(),
             "unsupported device snapshot platform/version"
         );
         let allocations = record
@@ -480,7 +483,9 @@ impl Devices {
             allocations,
             states,
             Some(&record.devices),
+            record.platform.clone(),
             record.platform_state.clone(),
+            Pm::restore(record.pm.clone())?,
             RunState::Paused,
         )
     }
@@ -493,7 +498,9 @@ impl Devices {
         allocations: Vec<Allocation>,
         states: Vec<PciRecord>,
         saved: Option<&[DeviceRecord]>,
+        platform: PlatformRecord,
         platform_state: PlatformState,
+        pm: Pm,
         initial_state: RunState,
     ) -> Result<Self> {
         let bars: Vec<_> = states.iter().map(|s| s.bar).collect();
@@ -563,12 +570,16 @@ impl Devices {
             irq,
             memory,
             config_gate: Mutex::new(()),
+            platform,
             platform_state: Mutex::new(platform_state),
+            pm: Mutex::new(pm),
         });
         Ok(Self {
             workers,
             bus,
             allocations,
+            #[cfg(test)]
+            flush_failure: None,
         })
     }
 
@@ -582,34 +593,94 @@ impl Devices {
         &self.allocations
     }
 
+    /// Even Err guarantees quiescence: close ALL admission before draining ANY
+    /// device, then freeze PM before fallible flush/validation. Poison prevents
+    /// snapshot/resume, not the barrier. Caller has already parked every vCPU.
     pub fn pause(&mut self) -> Result<()> {
         for worker in &self.workers {
-            worker.pause()?;
+            worker.close_admission();
         }
         for worker in &self.workers {
-            if let Backend::Block(block) = &lock(&worker.device)?.backend {
-                block.flush()?;
-            }
+            worker.drain();
+        }
+        self.bus
+            .pm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pause(Instant::now());
+        self.flush_backends()
+    }
+
+    /// Hold every admission lock through preflight and commit. No worker can
+    /// run, exit, or poison these locks between validation and opening the gate;
+    /// all fallible work precedes the first state change, so rollback is unnecessary.
+    pub fn resume(&mut self) -> Result<()> {
+        let mut admissions = Vec::new();
+        for worker in &self.workers {
+            let state = lock(&worker.control.state)?;
+            ensure!(*state == RunState::Paused, "device worker is not paused");
+            admissions.push(state);
+        }
+        let mut pm = lock(&self.bus.pm)?;
+        pm.paused_record()?;
+        for worker in &self.workers {
+            ensure!(
+                worker
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_finished()),
+                "device worker has exited"
+            );
+            drop(lock(&worker.device)?);
+        }
+        pm.resume(Instant::now());
+        for state in &mut admissions {
+            **state = RunState::Running;
+        }
+        drop(pm);
+        drop(admissions);
+        for worker in &self.workers {
+            worker.control.wake.notify_all();
         }
         Ok(())
     }
 
-    pub fn resume(&mut self) -> Result<()> {
+    fn flush_backends(&self) -> Result<()> {
         for worker in &self.workers {
-            worker.resume()?;
+            ensure!(
+                *lock(&worker.control.state)? == RunState::Paused,
+                "pause devices before flushing"
+            );
+            let device = lock(&worker.device)?;
+            #[cfg(test)]
+            ensure!(
+                self.flush_failure.as_ref() != Some(&device.allocation.id),
+                "injected backend flush failure"
+            );
+            if let Backend::Block(block) = &device.backend {
+                block.flush()?;
+            }
         }
+        // PM poison is also local, but prevents a trustworthy snapshot or thaw.
+        lock(&self.bus.pm)?.paused_record()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exit_worker_for_test(&mut self, index: usize) {
+        let worker = &mut self.workers[index];
+        *lock(&worker.control.state).unwrap() = RunState::Stopping;
+        worker.control.wake.notify_all();
+        worker.thread.take().unwrap().join().unwrap();
+        *lock(&worker.control.state).unwrap() = RunState::Paused;
     }
 
     /// Caller must have parked vCPUs before pausing devices. Refuses a live-worker
     /// record so no request is serialized halfway through backend I/O or used publication.
     pub fn record(&self) -> Result<DevicesRecord> {
-        for worker in &self.workers {
-            ensure!(
-                *lock(&worker.control.state)? == RunState::Paused,
-                "pause devices before recording"
-            );
-        }
+        // Retry flush for each snapshot instead of remembering an error flag.
+        // A failed pause flush must never silently produce a successful snapshot.
+        self.flush_backends()?;
         let mut devices = Vec::new();
         for route in &self.bus.routes {
             let device = lock(&route.device)?;
@@ -625,9 +696,10 @@ impl Devices {
             });
         }
         Ok(DevicesRecord {
-            version: 1,
-            platform: PlatformRecord::default(),
+            version: 2,
+            platform: self.bus.platform.clone(),
             platform_state: lock(&self.bus.platform_state)?.clone(),
+            pm: lock(&self.bus.pm)?.paused_record()?,
             devices,
         })
     }
@@ -640,7 +712,9 @@ pub struct IoBus {
     irq: Arc<IrqLines>,
     memory: MemoryView,
     config_gate: Mutex<()>,
+    platform: PlatformRecord,
     platform_state: Mutex<PlatformState>,
+    pm: Mutex<Pm>,
 }
 
 impl IoBus {
@@ -671,10 +745,11 @@ impl IoBus {
             if let Some((bdf, register)) = decode_legacy(address, port) {
                 self.config_read(bdf, register, data)?;
             }
-        } else if port >= 0x604 && u32::from(port) + data.len() as u32 <= 0x606 {
-            let state = lock(&self.platform_state)?;
-            let start = usize::from(port - 0x604);
-            data.copy_from_slice(&state.pm_control.to_le_bytes()[start..start + data.len()]);
+        } else if let Some(offset) = self.pm_offset(port, data.len()) {
+            // Sample time after taking the target lock; concurrent writes may
+            // have rebased the clock while this vCPU waited for admission.
+            let pm = lock(&self.pm)?;
+            pm.read(offset, data, Instant::now());
         }
         Ok(())
     }
@@ -708,17 +783,30 @@ impl IoBus {
             if let Some((bdf, register)) = decode_legacy(address, port) {
                 self.config_write(bdf, register, data)?;
             }
-        } else if port >= 0x604 && u32::from(port) + data.len() as u32 <= 0x606 {
-            let mut state = lock(&self.platform_state)?;
-            let mut bytes = state.pm_control.to_le_bytes();
-            let start = usize::from(port - 0x604);
-            bytes[start..start + data.len()].copy_from_slice(data);
-            state.pm_control = u16::from_le_bytes(bytes);
-            if state.pm_control & (1 << 13) != 0 && (state.pm_control >> 10) & 7 == 5 {
-                state.pending_effect = Some(BusEffect::PowerOff);
+        } else if let Some(offset) = self.pm_offset(port, data.len()) {
+            let effect = {
+                let mut pm = lock(&self.pm)?;
+                pm.write(offset, data, Instant::now())
+            };
+            if let Some(effect) = effect {
+                let mut state = lock(&self.platform_state)?;
+                state.pending_effect = Some(state.pending_effect.unwrap_or(effect).max(effect));
             }
         }
         Ok(())
+    }
+
+    fn pm_offset(&self, port: u16, len: usize) -> Option<u16> {
+        for (base, size, offset) in [
+            (self.platform.pm_event_port, 4, 0),
+            (self.platform.pm_control_port, 2, 4),
+            (self.platform.pm_timer_port, 4, 8),
+        ] {
+            if port >= base && u32::from(port) + len as u32 <= u32::from(base) + size {
+                return Some(port - base + offset);
+            }
+        }
+        None
     }
 
     pub fn mmio_read(&self, address: u64, data: &mut [u8]) -> Result<()> {
