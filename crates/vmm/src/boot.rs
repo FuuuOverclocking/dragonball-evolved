@@ -36,7 +36,6 @@ struct LoadSegment {
     address: u64,
     memory_size: u64,
     file: Range<usize>,
-    executable: bool,
 }
 
 #[derive(Debug)]
@@ -447,7 +446,6 @@ fn parse_elf(image: &[u8]) -> Result<ElfImage> {
         if kind != 1 && kind != 4 {
             continue;
         }
-        let flags = u32_at(ph, 4);
         let offset = u64_at(ph, 8);
         let vaddr = u64_at(ph, 16);
         let paddr = u64_at(ph, 24);
@@ -481,7 +479,6 @@ fn parse_elf(image: &[u8]) -> Result<ElfImage> {
             address: paddr,
             memory_size: memsz,
             file,
-            executable: flags & 1 != 0,
         });
     }
     ensure!(!segments.is_empty(), "ELF has no loadable segments");
@@ -493,12 +490,14 @@ fn parse_elf(image: &[u8]) -> Result<ElfImage> {
         );
     }
     let entry = entry.context("ELF has no Xen PHYS32_ENTRY PVH note")?;
+    // PVH enters 32-bit protected mode without paging or NX. Linux may put
+    // its .init.text entry in an RW PT_LOAD, so PF_X is not a requirement.
     ensure!(
         entry != 0
-            && segments.iter().any(|segment| segment.executable
-                && segment.address <= entry
-                && entry < segment.address + segment.file.len() as u64),
-        "PVH entry is not in a file-backed executable PT_LOAD"
+            && segments.iter().any(|segment| {
+                segment.address <= entry && entry < segment.address + segment.file.len() as u64
+            }),
+        "PVH entry is not in a file-backed PT_LOAD"
     );
     Ok(ElfImage { segments, entry })
 }
@@ -525,11 +524,20 @@ fn parse_notes(mut notes: &[u8], entry: &mut Option<u64>) -> Result<()> {
         ensure!(total <= notes.len() as u64, "truncated ELF note padding");
         if &notes[name] == b"Xen\0" && kind == 18 {
             ensure!(
-                descsz == 4,
-                "PHYS32_ENTRY note must contain one 32-bit address"
+                descsz == 4 || descsz == 8,
+                "PHYS32_ENTRY note must contain a 4- or 8-byte address"
             );
             ensure!(entry.is_none(), "duplicate Xen PHYS32_ENTRY note");
-            *entry = Some(u32_at(&notes[desc], 0) as u64);
+            let address = if descsz == 4 {
+                u32_at(&notes[desc], 0) as u64
+            } else {
+                u64_at(&notes[desc], 0)
+            };
+            ensure!(
+                address < FOUR_GIB,
+                "PHYS32_ENTRY exceeds the PVH 32-bit address space"
+            );
+            *entry = Some(address);
         }
         notes = &notes[total as usize..];
     }
@@ -758,23 +766,114 @@ mod tests {
         image
     }
 
+    fn elf_with_note(descriptor: &[u8]) -> Vec<u8> {
+        let mut image = elf();
+        put32(&mut image, 0x184, descriptor.len() as u32);
+        let padded_size = (descriptor.len() + 3) & !3;
+        put64(&mut image, 152, (16 + padded_size) as u64);
+        image[0x190..0x190 + padded_size].fill(0);
+        image[0x190..0x190 + descriptor.len()].copy_from_slice(descriptor);
+        image
+    }
+
+    fn entry_descriptors(entry: u64) -> [Vec<u8>; 2] {
+        [
+            (entry as u32).to_le_bytes().to_vec(),
+            entry.to_le_bytes().to_vec(),
+        ]
+    }
+
     #[test]
-    fn reads_physical_note_not_elf_virtual_entry_and_keeps_bss() {
-        let result = parse_elf(&elf()).unwrap();
-        assert_eq!(result.entry, 0x10_0000);
-        assert_eq!(result.segments.len(), 1);
-        assert_eq!(result.segments[0].file, 0x100..0x140);
-        assert_eq!(result.segments[0].memory_size, 0x1000);
+    fn reads_four_and_eight_byte_physical_notes_not_elf_virtual_entry_and_keeps_bss() {
+        for entry in [0x10_0000, 0x10_003f] {
+            for descriptor in entry_descriptors(entry) {
+                let result = parse_elf(&elf_with_note(&descriptor)).unwrap();
+                assert_eq!(result.entry, entry);
+                assert_eq!(result.segments.len(), 1);
+                assert_eq!(result.segments[0].file, 0x100..0x140);
+                assert_eq!(result.segments[0].memory_size, 0x1000);
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_entry_in_a_file_backed_rw_segment() {
+        for descriptor in entry_descriptors(0x0160_003f) {
+            let mut image = elf_with_note(&descriptor);
+            image[56..58].copy_from_slice(&3u16.to_le_bytes());
+            let ph = image[64..120].to_vec();
+            image[176..232].copy_from_slice(&ph);
+            put32(&mut image, 180, 6); // PF_R | PF_W, no PF_X.
+            put64(&mut image, 200, 0x0160_0000);
+            let parsed = parse_elf(&image).unwrap();
+            assert_eq!(parsed.entry, 0x0160_003f);
+            assert_eq!(parsed.segments.len(), 2);
+            assert_eq!(parsed.segments[1].address, 0x0160_0000);
+        }
+    }
+
+    #[test]
+    fn rejects_phys32_note_sizes_and_eight_byte_address_overflow() {
+        for size in [0, 1, 2, 3, 5, 6, 7, 9, 12, 16] {
+            let image = elf_with_note(&vec![0; size]);
+            assert!(
+                parse_elf(&image)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("4- or 8-byte"),
+                "descriptor size {size}"
+            );
+        }
+        for entry in [FOUR_GIB, FOUR_GIB + 0x10_0000, u64::MAX] {
+            let image = elf_with_note(&entry.to_le_bytes());
+            assert!(
+                parse_elf(&image)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("32-bit address space"),
+                "entry {entry:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_zero_bss_only_and_outside_entries_even_in_rw_segments() {
+        for (entry, filesz) in [
+            (0, 0x40),
+            (0x0f_ffff, 0x40),
+            (0x10_0000, 0), // An entirely BSS-only PT_LOAD.
+            (0x10_0040, 0x40),
+            (0x10_0800, 0x40),
+            (0x10_1000, 0x40),
+            (0xffff_ffff, 0x40),
+        ] {
+            for descriptor in entry_descriptors(entry) {
+                let mut image = elf_with_note(&descriptor);
+                put32(&mut image, 68, 6);
+                put64(&mut image, 96, filesz);
+                assert!(
+                    parse_elf(&image)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("PVH entry is not in a file-backed PT_LOAD"),
+                    "entry {entry:#x}, descriptor size {}",
+                    descriptor.len()
+                );
+            }
+        }
     }
 
     #[test]
     fn every_truncated_input_is_an_error_not_a_panic() {
-        let image = elf();
-        for length in 0..0x194 {
-            assert!(parse_elf(&image[..length]).is_err(), "length {length}");
+        for descriptor in entry_descriptors(0x10_0000) {
+            let image = elf_with_note(&descriptor);
+            let end = 0x190 + descriptor.len();
+            for length in 0..end {
+                assert!(parse_elf(&image[..length]).is_err(), "length {length}");
+            }
+            // File bytes after the last program-header-backed range are irrelevant.
+            assert!(parse_elf(&image[..end]).is_ok());
         }
-        // File bytes after the last program-header-backed range are irrelevant.
-        assert!(parse_elf(&image[..0x194]).is_ok());
     }
 
     #[test]
@@ -839,32 +938,33 @@ mod tests {
     }
 
     #[test]
-    fn rejects_alignment_no_note_duplicate_note_and_bad_entry() {
+    fn rejects_alignment_missing_note_and_duplicate_notes() {
         for align in [3, 4096] {
             let mut image = elf();
             put64(&mut image, 112, align);
             assert!(parse_elf(&image).is_err());
         }
-        for (offset, value) in [(0x188, 17), (0x18c, b'x'), (0x184, 8), (68, 4)] {
+        for (offset, value) in [(0x188, 17), (0x18c, b'x')] {
             let mut image = elf();
             image[offset] = value;
             assert!(parse_elf(&image).is_err());
         }
-        for entry in [0, 0x10_0040, 0x10_1000, 0xffff_ffff] {
-            let mut image = elf();
-            put32(&mut image, 0x190, entry);
-            assert!(parse_elf(&image).is_err());
+        for first in entry_descriptors(0x10_0000) {
+            for second in entry_descriptors(0x10_0000) {
+                let mut image = elf_with_note(&first);
+                let other = elf_with_note(&second);
+                let note = &other[0x180..0x190 + second.len()];
+                let end = 0x190 + first.len();
+                image[end..end + note.len()].copy_from_slice(note);
+                put64(&mut image, 152, (16 + first.len() + note.len()) as u64);
+                assert!(
+                    parse_elf(&image)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("duplicate")
+                );
+            }
         }
-        let mut image = elf();
-        let note = image[0x180..0x194].to_vec();
-        image[0x194..0x1a8].copy_from_slice(&note);
-        put64(&mut image, 152, 40);
-        assert!(
-            parse_elf(&image)
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate")
-        );
     }
 
     #[test]
