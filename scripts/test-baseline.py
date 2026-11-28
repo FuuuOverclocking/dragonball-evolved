@@ -3,10 +3,10 @@
 
 --self-test tests the harness and host-safe guest probe, NOT a booted guest.
 --build-guest SOURCE --build-only creates assets without running a VMM.
-Lifecycle snapshot routes below are provisional until integration lands.
 """
 
 import argparse
+import hashlib
 import http.client
 import io
 import json
@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import select
 import shlex
+import shutil
 import socket
 import stat
 import struct
@@ -23,12 +24,15 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock
 
 
 RECORD_SIZE = 4096
 RECORD_OFFSET = 4096
 DISK_SIZE = 64 * 1024 * 1024
 RAM_SIZE = 1024 * 1024
+MEMORY_MIB = 256
+SNAPSHOT_FILES = ("manifest.json", "memory.raw", "disk-0.raw")
 MASK64 = (1 << 64) - 1
 KERNEL_CMDLINE = "console=hvc0 rdinit=/init panic=-1"
 GUEST_SOURCE = Path(__file__).resolve().with_name("guest-init.c")
@@ -49,10 +53,9 @@ REQUIRED_OPTIONS = (
     "VIRTIO_PCI VIRTIO_BLK VIRTIO_CONSOLE BLK_DEV_INITRD BINFMT_ELF "
     "DEVTMPFS PROC_FS SYSFS TTY PRINTK"
 ).split()
-# Only these route names/payloads should need adapting to the integrated API.
 PAUSE = "/v1/pause-vm"
 RESUME = "/v1/resume-vm"
-SAVE = "/v1/save-snapshot"
+SAVE = "/v1/snapshot"
 RESTORE = "/v1/restore-snapshot"
 
 
@@ -291,16 +294,32 @@ class Console:
             if remaining <= 0 or not select.select([self.read_fd], [], [], remaining)[0]:
                 self.alive()
                 raise Deadline(f"waiting for guest {event} timed out")
-            # Drain a final POWEROFF marker even if the VMM has already exited.
             data = os.read(self.read_fd, 65536)
             require(data, f"console disconnected while waiting for {event}")
-            self.transcript.write(data)
-            self.transcript.flush()
-            self.buffer.extend(data)
-            require(len(self.buffer) <= 1024 * 1024, "console line exceeds one MiB")
+            self.record(data)
+
+    def record(self, data):
+        self.transcript.write(data)
+        self.transcript.flush()
+        self.buffer.extend(data)
+        require(len(self.buffer) <= 1024 * 1024, "console buffer exceeds one MiB")
+        require(b"DBEV FATAL" not in self.buffer, "guest reported FATAL")
+        require(b"DBEV POWEROFF_ERR" not in self.buffer, "guest poweroff failed")
+
+    def drain_after_exit(self, timeout):
+        # Poweroff can exit before the worker flushes its marker; EOF is sufficient.
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.read_fd], [], [], remaining)[0]:
+                raise Deadline("console did not close after VMM exit")
+            data = os.read(self.read_fd, 65536)
+            if not data:
+                return
+            self.record(data)
 
     def command(self, line, event=None, timeout=30):
-        self.send(line)
+        self.send(line, timeout)
         return self.expect(event or line.split()[0], timeout)
 
 
@@ -327,7 +346,7 @@ class Vmm:
             self.log.close()
             self.transcript.close()
             raise
-        self.api = Api(self.api_path)
+        self.api = Api(self.api_path, timeout)
         if console_mode == "stdio":
             self.console = Console(self.process.stdout.fileno(), self.process.stdin.fileno(),
                                    self.transcript, self.assert_alive)
@@ -378,6 +397,8 @@ class Vmm:
         except subprocess.TimeoutExpired as error:
             raise Deadline(f"VMM {self.label} did not exit") from error
         require(code == 0, f"VMM {self.label} exited with code {code}")
+        if self.console is not None:
+            self.console.drain_after_exit(self.timeout)
 
     def close(self):
         if self.process.poll() is None:
@@ -399,10 +420,17 @@ class Vmm:
                 path.unlink()
 
 
+def check_phase(vmm, phase):
+    info = vmm.api.request("GET", "/v1/")
+    require(isinstance(info, dict) and info.get("state") == phase,
+            f"expected instance phase {phase}, received {info!r}")
+
+
 def configure(vmm, kernel, initrd, disk, read_only):
     vmm.wait_api()
+    check_phase(vmm, "configuring")
     vmm.api.request("PUT", "/v1/cpus", 2)
-    vmm.api.request("PUT", "/v1/memory-mib", 256)
+    vmm.api.request("PUT", "/v1/memory-mib", MEMORY_MIB)
     target = "stdio" if vmm.console_mode == "stdio" else f"unix={vmm.console_path}"
     vmm.api.request("PUT", "/v1/console", target)
     vmm.api.request("PUT", "/v1/boot", {"kernel": str(kernel), "initrd": str(initrd),
@@ -410,8 +438,10 @@ def configure(vmm, kernel, initrd, disk, read_only):
     vmm.api.request("POST", "/v1/disks", {"id": "baseline", "path": str(disk),
                                           "read_only": read_only, "root": False})
     vmm.api.request("POST", "/v1/build-vm")
+    check_phase(vmm, "built")
     console = vmm.attach_console()
     vmm.api.request("POST", "/v1/start-vm")
+    check_phase(vmm, "running")
     fields = console.expect("READY", vmm.timeout)
     expected = {"cpus": "2", "acpi": "4", "ecam": "1", "pci": "virtio-pci", "disk": "vda",
                 "bytes": str(DISK_SIZE), "ro": str(int(read_only))}
@@ -432,7 +462,61 @@ def check_host_disk(path, value):
     with path.open("rb") as file:
         file.seek(RECORD_OFFSET)
         data = file.read(RECORD_SIZE)
-    require(data == disk_record(value), f"host backing disk mismatch for value {value}")
+    require(data == disk_record(value), f"host backing disk {path} mismatch for value {value}")
+
+
+def copy_boot_assets(kernel, initrd, directory):
+    copies = (directory / "boot-kernel.elf", directory / "boot-initramfs.cpio")
+    for source, target in zip((kernel, initrd), copies):
+        with source.open("rb") as input_file, target.open("xb") as output_file:
+            shutil.copyfileobj(input_file, output_file)
+    return copies
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        while True:
+            data = file.read(1024 * 1024)
+            if not data:
+                break
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def check_snapshot(snapshot):
+    for name in SNAPSHOT_FILES:
+        path = snapshot / name
+        require(path.is_file() and path.stat().st_size > 0, f"snapshot artifact missing or empty: {path}")
+    manifest = json.loads((snapshot / "manifest.json").read_text())
+    require(isinstance(manifest, dict) and manifest, "snapshot manifest must be a nonempty JSON object")
+    require((snapshot / "memory.raw").stat().st_size >= MEMORY_MIB * 1024 * 1024,
+            "snapshot memory image is incomplete")
+    require((snapshot / "disk-0.raw").stat().st_size == DISK_SIZE, "snapshot disk image is incomplete")
+    check_host_disk(snapshot / "disk-0.raw", 42)
+    return {name: file_hash(snapshot / name) for name in SNAPSHOT_FILES}
+
+
+def check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes):
+    check_host_disk(disk, 99)
+    check_host_disk(snapshot / "disk-0.raw", 42)
+    require(file_hash(disk) == original_hash, "restore modified the original backing disk")
+    for name, expected in snapshot_hashes.items():
+        require(file_hash(snapshot / name) == expected, f"restore modified snapshot artifact {name}")
+
+
+def check_parked(console, event="PONG"):
+    try:
+        console.expect(event, 0.25)
+    except Deadline:
+        return
+    raise Failure("guest continued to execute while paused")
+
+
+def poweroff(vmm, console):
+    console.command("PING", "PONG", vmm.timeout)
+    console.send("POWEROFF", vmm.timeout)
+    vmm.exited()
 
 
 def check_read(console, value):
@@ -462,17 +546,18 @@ def check_error_isolation(vmm, console):
     vmm.api.disconnected_clients()
     for _ in range(16):
         console.command("PING", "PONG")
-    vmm.api.request("GET", "/v1/")
+    check_phase(vmm, "running")
     vmm.assert_alive()
 
 
 def baseline(args, directory):
     disk = directory / "disk.raw"
     snapshot = directory / "snapshot"
+    kernel, initrd = copy_boot_assets(args.kernel, args.initrd, directory)
     create_disk(disk, 5)
     first = Vmm(args.binary, directory, "original", args.console_mode, args.timeout)
     try:
-        console = configure(first, args.kernel, args.initrd, disk, False)
+        console = configure(first, kernel, initrd, disk, False)
         console.command("PING", "PONG")
         check_read(console, 5)
         check_write(console, 41, 1)
@@ -485,48 +570,79 @@ def baseline(args, directory):
         expected_ram = {"seed": str(seed), "hash": ram_hash(seed)}
         require(console.command(f"SETRAM {seed}", "RAM") == expected_ram, "RAM setup mismatch")
         check_error_isolation(first, console)
+        rejected_snapshot = directory / "snapshot-running"
+        first.api.request("POST", SAVE, {"path": str(rejected_snapshot)}, expected=(400,))
+        require(not rejected_snapshot.exists(), "running SaveSnapshot created an artifact")
+        check_phase(first, "running")
+        console.command("PING", "PONG")
         first.api.request("POST", PAUSE)
-        console.send("PING")
-        try:
-            console.expect("PONG", 0.25)
-        except Deadline:
-            pass
-        else:
-            raise Failure("guest continued to execute while paused")
+        check_phase(first, "paused")
+        console.send("COUNTER")
+        check_parked(console, "COUNTER")
         first.api.request("POST", RESUME)
-        console.expect("PONG", args.timeout)
-        check_counter(console, 3, 2)
+        check_phase(first, "running")
+        require(console.expect("COUNTER", args.timeout) == {"value": "3", "writes": "2"},
+                "paused guest RAM counter advanced")
         first.api.request("POST", PAUSE)
+        check_phase(first, "paused")
         first.api.request("POST", SAVE, {"path": str(snapshot)})
-        require(snapshot.exists(), "SaveSnapshot did not create its artifact")
+        check_phase(first, "paused")
+        snapshot_hashes = check_snapshot(snapshot)
+        require(file_hash(disk) == snapshot_hashes["disk-0.raw"], "snapshot disk differs from capture point")
         if args.check_duplicate_snapshot:
             first.api.request("POST", SAVE, {"path": str(snapshot)}, expected=(400,))
+            check_phase(first, "paused")
+        # Probe only after saving, so the snapshot contains no pending test command.
+        console.send("PING")
+        check_parked(console)
+        first.api.request("POST", RESUME)
+        check_phase(first, "running")
+        console.expect("PONG", args.timeout)
+        check_counter(console, 4, 2)
+        require(console.command(f"SETRAM {seed + 1}", "RAM") ==
+                {"seed": str(seed + 1), "hash": ram_hash(seed + 1)}, "post-snapshot RAM setup mismatch")
+        check_write(console, 99, 3)
+        check_read(console, 99)
+        check_counter(console, 5, 3)
+        original_hash = file_hash(disk)
+        check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes)
+        first.api.request("POST", PAUSE)
+        check_phase(first, "paused")
         first.api.request("POST", "/v1/shutdown-vmm")
         first.exited()
     finally:
         first.close()
-    check_host_disk(disk, 42)
+    check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes)
+    # Remove only private copies, proving restore never rereads shared boot inputs.
+    kernel.unlink()
+    initrd.unlink()
     restored = Vmm(args.binary, directory, "restored", args.console_mode, args.timeout)
     try:
         restored.wait_api()
+        check_phase(restored, "configuring")
+        restored.api.request("POST", RESTORE, {"path": str(directory / "missing-snapshot")}, expected=(400,))
+        check_phase(restored, "configuring")
         # No configure/build/start here: only the snapshot may reconstruct the VM.
         restored.api.request("POST", RESTORE, {"path": str(snapshot)})
+        check_phase(restored, "paused")
         console = restored.attach_console()
+        console.send("PING")
+        check_parked(console)
         restored.api.request("POST", RESUME)
-        console.command("PING", "PONG")
+        check_phase(restored, "running")
+        console.expect("PONG", args.timeout)
         require(console.command("RAM") == expected_ram, "restored RAM sentinel mismatch")
         check_counter(console, 4, 2)
         check_read(console, 42)
         check_write(console, 43, 3)
         check_read(console, 43)
         check_counter(console, 5, 3)
-        check_host_disk(disk, 43)
+        check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes)
         check_error_isolation(restored, console)
-        console.command("POWEROFF")
-        restored.exited()
+        poweroff(restored, console)
     finally:
         restored.close()
-    check_host_disk(disk, 43)
+    check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes)
 
 
 def readonly_case(args, directory):
@@ -543,8 +659,7 @@ def readonly_case(args, directory):
         check_counter(console, 1, 0)
         check_error_isolation(vmm, console)
         check_host_disk(disk, 71)
-        console.command("POWEROFF")
-        vmm.exited()
+        poweroff(vmm, console)
     finally:
         vmm.close()
     check_host_disk(disk, 71)
@@ -557,6 +672,133 @@ class HarnessTests(unittest.TestCase):
         self.assertNotEqual(disk_record(42), disk_record(43))
         with self.assertRaises(Failure):
             disk_record(-1)
+
+    def test_private_boot_copies_do_not_modify_shared_inputs(self):
+        with tempfile.TemporaryDirectory(prefix="dbev-boot-copy-") as temporary:
+            directory = Path(temporary)
+            kernel, initrd = directory / "shared-kernel", directory / "shared-initrd"
+            kernel.write_bytes(b"kernel input")
+            initrd.write_bytes(b"initrd input")
+            copies = copy_boot_assets(kernel, initrd, directory)
+            self.assertEqual([path.read_bytes() for path in copies], [b"kernel input", b"initrd input"])
+            with self.assertRaises(FileExistsError):
+                copy_boot_assets(kernel, initrd, directory)
+            for path in copies:
+                path.unlink()
+            self.assertEqual(kernel.read_bytes(), b"kernel input")
+            self.assertEqual(initrd.read_bytes(), b"initrd input")
+
+    def test_phase_checks_use_instance_state(self):
+        vmm = Mock()
+        for phase in ("configuring", "built", "running", "paused"):
+            vmm.api.request.return_value = {"state": phase}
+            check_phase(vmm, phase)
+        for info in (None, {}, {"phase": "paused"}, {"state": "running"}):
+            with self.subTest(info=info):
+                vmm.api.request.return_value = info
+                with self.assertRaises(Failure):
+                    check_phase(vmm, "paused")
+        vmm.api.request.assert_called_with("GET", "/v1/")
+
+    def test_snapshot_requires_complete_artifacts(self):
+        with tempfile.TemporaryDirectory(prefix="dbev-artifacts-") as temporary:
+            snapshot = Path(temporary)
+            manifest = snapshot / "manifest.json"
+            memory = snapshot / "memory.raw"
+            disk = snapshot / "disk-0.raw"
+            manifest.write_text('{"version": 1}')
+            with memory.open("wb") as file:
+                file.truncate(MEMORY_MIB * 1024 * 1024)
+            create_disk(disk, 42)
+            self.assertEqual(set(check_snapshot(snapshot)), set(SNAPSHOT_FILES))
+            for name in SNAPSHOT_FILES:
+                with self.subTest(missing=name):
+                    path = snapshot / name
+                    hidden = snapshot / (name + ".hidden")
+                    path.rename(hidden)
+                    try:
+                        with self.assertRaises(Failure):
+                            check_snapshot(snapshot)
+                    finally:
+                        hidden.rename(path)
+            for contents in ("", "{}", "[]", "{"):
+                with self.subTest(manifest=contents):
+                    manifest.write_text(contents)
+                    with self.assertRaises((Failure, ValueError)):
+                        check_snapshot(snapshot)
+            manifest.write_text('{"version": 1}')
+            with memory.open("r+b") as file:
+                file.truncate(RAM_SIZE)
+            with self.assertRaisesRegex(Failure, "memory image is incomplete"):
+                check_snapshot(snapshot)
+            with memory.open("r+b") as file:
+                file.truncate(MEMORY_MIB * 1024 * 1024)
+            with disk.open("r+b") as file:
+                file.truncate(DISK_SIZE - 1)
+            with self.assertRaisesRegex(Failure, "disk image is incomplete"):
+                check_snapshot(snapshot)
+
+    def test_restored_write_is_isolated_from_original_and_entire_snapshot(self):
+        with tempfile.TemporaryDirectory(prefix="dbev-disk-isolation-") as temporary:
+            directory = Path(temporary)
+            snapshot = directory / "snapshot"
+            snapshot.mkdir()
+            disk, captured = directory / "disk.raw", snapshot / "disk-0.raw"
+            create_disk(disk, 99)
+            create_disk(captured, 42)
+            (snapshot / "manifest.json").write_text('{"version": 1}')
+            (snapshot / "memory.raw").write_bytes(b"captured memory")
+            original_hash = file_hash(disk)
+            snapshot_hashes = {name: file_hash(snapshot / name) for name in SNAPSHOT_FILES}
+            check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes)
+            # Reject both the former wrong value=43 assertion and writes outside the probe sector.
+            mutations = ((disk, RECORD_OFFSET, disk_record(43), "mismatch for value 99"),
+                         (captured, RECORD_OFFSET, disk_record(43), "mismatch for value 42"),
+                         (disk, 0, b"x", "modified the original backing disk"),
+                         (captured, 0, b"x", "modified snapshot artifact disk-0.raw"),
+                         (snapshot / "memory.raw", 0, b"x", "modified snapshot artifact memory.raw"),
+                         (snapshot / "manifest.json", 0, b"x", "modified snapshot artifact manifest.json"))
+            for path, offset, payload, message in mutations:
+                with self.subTest(path=path.name, offset=offset):
+                    with path.open("r+b") as file:
+                        file.seek(offset)
+                        previous = file.read(len(payload))
+                        file.seek(offset)
+                        file.write(payload)
+                    try:
+                        with self.assertRaisesRegex(Failure, message):
+                            check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes)
+                    finally:
+                        with path.open("r+b") as file:
+                            file.seek(offset)
+                            file.write(previous)
+            check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes)
+            console = Mock()
+            console.command.return_value = {"value": "43", "hash": fnv64(disk_record(43))}
+            check_read(console, 43)
+            console.command.return_value = {"value": "42", "hash": fnv64(disk_record(42))}
+            with self.assertRaises(Failure):
+                check_read(console, 43)
+
+    def test_parked_probe_rejects_replies_and_transport_failures(self):
+        console = Mock()
+        console.expect.side_effect = Deadline("parked")
+        check_parked(console, "COUNTER")
+        console.expect.assert_called_with("COUNTER", 0.25)
+        console.expect.side_effect = None
+        with self.assertRaisesRegex(Failure, "continued to execute"):
+            check_parked(console)
+        console.expect.side_effect = Failure("disconnected")
+        with self.assertRaisesRegex(Failure, "disconnected"):
+            check_parked(console)
+
+    def test_poweroff_checks_ping_then_exit_without_requiring_a_marker(self):
+        vmm, console = Mock(timeout=7), Mock()
+        poweroff(vmm, console)
+        console.command.assert_called_once_with("PING", "PONG", 7)
+        console.send.assert_called_once_with("POWEROFF", 7)
+        console.expect.assert_not_called()
+        vmm.exited.assert_called_once_with()
 
     def test_initramfs_is_deterministic_and_root_owned(self):
         archive = initramfs_bytes(b"probe")
@@ -599,16 +841,48 @@ class HarnessTests(unittest.TestCase):
             console.expect("READY", 1)
         self.assertIn(b"DBEV PONG", transcript.getvalue())
 
-    def test_final_poweroff_marker_is_drained_after_exit(self):
+    def test_console_drain_accepts_exit_with_or_without_poweroff_marker(self):
+        for output in (b"[1.0] Power down\n", b"DBEV POWEROFF\n", b""):
+            with self.subTest(output=output):
+                left, right = socket.socketpair()
+                self.addCleanup(left.close)
+                self.addCleanup(right.close)
+                def exited():
+                    raise Failure("process has exited")
+                transcript = io.BytesIO()
+                console = Console(left.fileno(), left.fileno(), transcript, exited)
+                right.sendall(output)
+                right.shutdown(socket.SHUT_WR)
+                console.drain_after_exit(1)
+                self.assertEqual(transcript.getvalue(), output)
+
+    def test_console_drain_rejects_guest_failures_and_missing_eof(self):
+        for output in (b"DBEV FATAL vda errno=5\n", b"DBEV POWEROFF_ERR errno=1\n"):
+            with self.subTest(output=output):
+                left, right = socket.socketpair()
+                self.addCleanup(left.close)
+                self.addCleanup(right.close)
+                console = Console(left.fileno(), left.fileno(), io.BytesIO())
+                right.sendall(output)
+                right.shutdown(socket.SHUT_WR)
+                with self.assertRaises(Failure):
+                    console.drain_after_exit(1)
         left, right = socket.socketpair()
         self.addCleanup(left.close)
         self.addCleanup(right.close)
-        def exited():
-            raise Failure("process has exited")
-        console = Console(left.fileno(), left.fileno(), io.BytesIO(), exited)
-        right.sendall(b"DBEV POWEROFF\n")
-        right.shutdown(socket.SHUT_WR)
-        self.assertEqual(console.expect("POWEROFF", 1), {})
+        console = Console(left.fileno(), left.fileno(), io.BytesIO())
+        with self.assertRaises(Deadline):
+            console.drain_after_exit(0.01)
+
+    def test_normal_process_exit_drains_console_and_uses_api_timeout(self):
+        with tempfile.TemporaryDirectory(prefix="dbev-exit-") as temporary:
+            vmm = Vmm(Path("/usr/bin/true"), Path(temporary), "test", "stdio", 7)
+            try:
+                self.assertEqual(vmm.api.timeout, 7)
+                vmm.exited()
+                self.assertEqual(vmm.process.returncode, 0)
+            finally:
+                vmm.close()
 
     def test_subprocess_early_exit_has_bounded_cleanup(self):
         with tempfile.TemporaryDirectory(prefix="dbev-process-") as temporary:
@@ -668,7 +942,7 @@ class HarnessTests(unittest.TestCase):
                 self.assertFalse(worker.is_alive())
                 self.assertEqual(errors, [])
                 self.assertEqual(observed, [(b"PUT /v1/cpus HTTP/1.1", 2),
-                                            (b"POST /v1/save-snapshot HTTP/1.1", {"path": "/tmp/snapshot"})])
+                                            (b"POST /v1/snapshot HTTP/1.1", {"path": "/tmp/snapshot"})])
 
     def test_static_guest_host_safe_self_test(self):
         with tempfile.TemporaryDirectory(prefix="dbev-init-test-") as temporary:
@@ -692,7 +966,7 @@ def parse_args():
     parser.add_argument("--self-test", action="store_true", help="test harness only; does not validate a Linux boot")
     parser.add_argument("--jobs", type=int, default=min(32, os.cpu_count() or 1))
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp"), help="existing parent for retained run artifacts")
-    parser.add_argument("--timeout", type=float, default=60, help="boot/exit deadline in seconds")
+    parser.add_argument("--timeout", type=float, default=60, help="API (including snapshot), boot and exit deadline in seconds")
     parser.add_argument("--console-mode", choices=("stdio", "unix"), default="stdio",
                         help="unix requires the console listener to exist after Build/Restore")
     parser.add_argument("--check-read-only", action="store_true", help="also boot a read-only disk case")
