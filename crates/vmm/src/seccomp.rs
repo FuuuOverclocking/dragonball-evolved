@@ -263,10 +263,12 @@ const SYSCALLS: &[libc::c_long] = &[
 ];
 
 const THREAD_REQUIRED: u32 = (libc::CLONE_VM | libc::CLONE_SIGHAND | libc::CLONE_THREAD) as u32;
+// musl pthread_create includes CLONE_DETACHED, which Linux ignores for clone.
 const THREAD_ALLOWED: u32 = THREAD_REQUIRED
     | (libc::CLONE_FS
         | libc::CLONE_FILES
         | libc::CLONE_SYSVSEM
+        | libc::CLONE_DETACHED
         | libc::CLONE_SETTLS
         | libc::CLONE_PARENT_SETTID
         | libc::CLONE_CHILD_SETTID
@@ -648,10 +650,15 @@ mod tests {
 
     #[test]
     fn constrained_thread_socket_and_control_arguments() {
-        assert_eq!(
-            action(libc::SYS_clone, [THREAD_ALLOWED as u64, 0, 0, 0, 0, 0]),
-            libc::SECCOMP_RET_ALLOW
-        );
+        for flags in [
+            THREAD_ALLOWED & !(libc::CLONE_DETACHED as u32),
+            THREAD_ALLOWED | libc::CLONE_DETACHED as u32,
+        ] {
+            assert_eq!(
+                action(libc::SYS_clone, [flags as u64, 0, 0, 0, 0, 0]),
+                libc::SECCOMP_RET_ALLOW
+            );
+        }
         assert_eq!(
             action(libc::SYS_clone3, [0; 6]),
             libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32
@@ -660,6 +667,7 @@ mod tests {
             0,
             libc::SIGCHLD as u64,
             libc::CLONE_VM as u64,
+            libc::CLONE_DETACHED as u64,
             THREAD_ALLOWED as u64 | libc::CLONE_NEWUSER as u64,
             THREAD_ALLOWED as u64 | libc::CLONE_PTRACE as u64,
             THREAD_ALLOWED as u64 | (1 << 32),
