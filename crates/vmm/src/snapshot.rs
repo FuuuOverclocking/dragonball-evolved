@@ -289,7 +289,8 @@ fn publish_no_replace(from: &Path, to: &Path) -> Result<()> {
     // SAFETY: valid NUL-terminated paths. RENAME_NOREPLACE also refuses an
     // existing empty directory, unlike rename(2).
     let rc = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,
