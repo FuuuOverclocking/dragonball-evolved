@@ -1,344 +1,32 @@
-//! VM lifecycle, stage L1. Design notes: `ai-sessions/lifecycle.md`.
-//!
-//! Two layers:
-//! - Decision layer ([`rules`], [`PauseTally`], [`ExitTally`], [`StopReason`]):
-//!   pure functions over plain data, one rule function per phase, so a rule can
-//!   only return transitions that exist from that phase.
-//! - Shell ([`Vm<S>`], [`Machine`]): owns KVM, vCPU threads, devices and guest
-//!   memory. The typestate `S` decides which transitions can be called;
-//!   [`Machine`] is the runtime sum the VMM loop holds.
-//!
-//! Types and signatures only; every body is `todo!()`.
-#![allow(dead_code, unused_variables)]
+//! Pure phase rules and convergence, wrapped in an owning typestate VM.
+
+mod decision;
+pub use crate::vcpu::VcpuHandle;
+pub use decision::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::thread::JoinHandle;
 
-use api::ApiResult;
+use anyhow::{Context, Result, ensure};
 use api::boot::BootConfig;
 use api::disk::DiskConfig;
 use api::machine::ConsoleConfig;
+use api::{ApiError, ApiResult};
+use kvm_ioctls::Cap;
+use tokio::sync::mpsc;
 
 use crate::ProcessContext;
-use crate::memory::{GuestMemory, RamSize};
+use crate::boot::BootPlan;
+use crate::devices::Devices;
+use crate::memory::{
+    AddressMap, Backing, GuestMemory, MapRequest, MemoryLayout, PhysBits, RamSize,
+};
+use crate::snapshot::RestoredDisks;
+use crate::vcpu::{IoExit, StateCapabilities, VcpuRecord};
 
-pub type VmmExitStatus = anyhow::Result<()>;
+pub type VmmExitStatus = Result<()>;
 
-// ---------------------------------------------------------------------------
-// Identities
-// ---------------------------------------------------------------------------
-
-/// Index of a vCPU within the VM. Not an APIC ID: topology maps one to the other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct VcpuId(pub u32);
-
-/// Names an API request whose reply is deferred. The shell keeps the reply
-/// channel; the decision layer only ever sees this id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestId(pub u64);
-
-// ---------------------------------------------------------------------------
-// Observable phase
-// ---------------------------------------------------------------------------
-
-/// Projection of [`Machine`], reported as `InstanceInfo::state`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    /// No VM resources; configuration ops edit the draft.
-    Configuring,
-    /// Resources exist, vCPU threads are parked at the boot entry; the guest never ran.
-    Built,
-    Running,
-    /// vCPUs were kicked; waiting for every one of them to park.
-    Pausing,
-    /// Every vCPU is parked; the guest has run before.
-    Paused,
-    /// vCPU threads were told to exit; waiting for all of them.
-    Stopping,
-    /// Resources released. The VMM loop ends after reporting this.
-    Stopped,
-}
-
-// ---------------------------------------------------------------------------
-// Inputs
-// ---------------------------------------------------------------------------
-
-/// Lifecycle-relevant view of a `VmmOp`. `Pause` and `Resume` are proposed API ops.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Op {
-    /// Any of `SetCpus`, `SetMemoryMib`, `SetConsole`, `SetBoot`, `AddDisk`.
-    Configure(ConfigEdit),
-    Build,
-    Start,
-    Pause,
-    Resume,
-    ShutdownVmm,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigEdit {
-    SetCpus(u32),
-    SetMemoryMib(u32),
-    SetConsole(ConsoleConfig),
-    SetBoot(BootConfig),
-    AddDisk(DiskConfig),
-}
-
-/// What a vCPU thread tells the VMM thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VcpuReport {
-    /// Left `KVM_RUN` after a kick and is now parked.
-    Parked,
-    /// The guest or KVM asked the VM to stop.
-    Stop(StopReason),
-    /// The thread is returning; its vCPU fd is closed.
-    Exited,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Input {
-    Op(RequestId, Op),
-    Vcpu(VcpuId, VcpuReport),
-}
-
-// ---------------------------------------------------------------------------
-// Stop reasons: a join-semilattice
-// ---------------------------------------------------------------------------
-
-/// Why the VM stopped.
-///
-/// Declaration order is diagnostic priority. Concurrent reports merge with
-/// [`StopReason::join`] = `max`, which is commutative, associative and
-/// idempotent: the final reason does not depend on report arrival order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum StopReason {
-    /// i8042/CF9 reset, `KVM_SYSTEM_EVENT_RESET`, or triple fault (`KVM_EXIT_SHUTDOWN`).
-    GuestReset,
-    /// ACPI S5, `KVM_SYSTEM_EVENT_SHUTDOWN`.
-    GuestPowerOff,
-    /// `ShutdownVmm`, or SIGINT/SIGTERM routed through it.
-    HostRequest,
-    /// `KVM_SYSTEM_EVENT_CRASH`; later also pvpanic.
-    GuestCrash,
-    /// The VMM cannot keep this vCPU running. Ties break on `(vcpu, fault)` order.
-    VcpuFault { vcpu: VcpuId, fault: VcpuFault },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum VcpuFault {
-    /// `KVM_EXIT_FAIL_ENTRY` with its hardware reason.
-    FailEntry(u64),
-    /// `KVM_EXIT_INTERNAL_ERROR` with its suberror.
-    InternalError(u32),
-    /// `KVM_RUN` returned an errno other than `EINTR`/`EAGAIN`.
-    RunErrno(i32),
-    /// An exit the VMM does not emulate.
-    UnhandledExit(u32),
-    /// The thread exited without being asked to.
-    ThreadGone,
-}
-
-impl StopReason {
-    /// `max(self, other)`.
-    pub fn join(self, other: Self) -> Self {
-        todo!()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Convergence of vCPU reports
-// ---------------------------------------------------------------------------
-
-/// Reports gathered while `Pausing`.
-///
-/// `record` folds one report; folding the same multiset of reports in any
-/// order gives the same tally. Reports from vCPUs no longer awaited are
-/// absorbed, so duplicates are harmless.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PauseTally {
-    awaiting: BTreeSet<VcpuId>,
-    stop: Option<StopReason>,
-}
-
-pub enum PauseVerdict {
-    Pending(PauseTally),
-    /// Every awaited vCPU parked and none asked to stop.
-    Parked(AllParked),
-    /// Some vCPU asked to stop (or died) before the pause settled.
-    Stop(StopReason),
-}
-
-impl PauseTally {
-    pub fn new(vcpus: BTreeSet<VcpuId>) -> Self {
-        todo!()
-    }
-
-    /// `Parked` removes `vcpu` from `awaiting`; `Stop(r)` joins `r`;
-    /// `Exited` joins `VcpuFault { vcpu, ThreadGone }`.
-    pub fn record(self, vcpu: VcpuId, report: VcpuReport) -> Self {
-        todo!()
-    }
-
-    /// `Stop` wins over `Parked`: a stop request is never lost to a pause.
-    pub fn verdict(self) -> PauseVerdict {
-        todo!()
-    }
-}
-
-/// Reports gathered while `Stopping`. The reason only grows (by join).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExitTally {
-    awaiting: BTreeSet<VcpuId>,
-    reason: StopReason,
-}
-
-pub enum ExitVerdict {
-    Pending(ExitTally),
-    Exited(AllExited, StopReason),
-}
-
-impl ExitTally {
-    pub fn new(vcpus: BTreeSet<VcpuId>, reason: StopReason) -> Self {
-        todo!()
-    }
-
-    /// `Exited` removes `vcpu`; `Stop(r)` joins `r`; `Parked` is absorbed.
-    pub fn record(self, vcpu: VcpuId, report: VcpuReport) -> Self {
-        todo!()
-    }
-
-    pub fn verdict(self) -> ExitVerdict {
-        todo!()
-    }
-}
-
-/// Proof that every vCPU of a pause parked. Only [`PauseTally::verdict`] makes one.
-pub struct AllParked(());
-
-/// Proof that every vCPU thread returned. Only [`ExitTally::verdict`] makes one.
-pub struct AllExited(());
-
-// ---------------------------------------------------------------------------
-// Decision layer: one rule per phase
-// ---------------------------------------------------------------------------
-
-/// Pure admission rules. Each `From*` enum lists exactly the transitions that
-/// exist from that phase, so the shell's `match` has no unreachable arms.
-///
-/// Idempotency: an op whose target phase already holds answers `Done`
-/// (e.g. `Pause` while `Paused`). Clients may retry after a timeout, and a
-/// timeout does not cancel the original request (see `VmmClient::call_timeout`).
-pub mod rules {
-    use super::{ConfigEdit, Op};
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Rejection {
-        /// The op needs a built VM.
-        NotBuilt,
-        /// A build-time op after the guest has started.
-        AlreadyStarted,
-        /// The draft is frozen once built. Runtime changes are a separate op family (hotplug).
-        ConfigFrozen,
-        /// A transient phase is settling; retry later.
-        Busy,
-        /// `Start` boots once; a paused guest is continued with `Resume`.
-        UseResume,
-        /// The VM is stopping or stopped.
-        ShuttingDown,
-    }
-
-    /// The only rule that takes the op by value: `Edit` hands the payload back,
-    /// so the shell never pairs a decision with an op it has to re-match.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum FromConfiguring {
-        Edit(ConfigEdit),
-        /// `then_start` is set for `Start`, which builds implicitly.
-        Build {
-            then_start: bool,
-        },
-        /// Nothing to tear down: the loop ends.
-        Exit,
-        Reject(Rejection),
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FromBuilt {
-        Start,
-        Done,
-        Stop,
-        Reject(Rejection),
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FromRunning {
-        Pause,
-        Done,
-        Stop,
-        Reject(Rejection),
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FromPausing {
-        /// Another `Pause`: reply together with the first one.
-        Join,
-        Stop,
-        Reject(Rejection),
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FromPaused {
-        Resume,
-        Done,
-        Stop,
-        Reject(Rejection),
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FromStopping {
-        /// `ShutdownVmm` again: already on its way.
-        Done,
-        Reject(Rejection),
-    }
-
-    pub fn configuring(op: Op) -> FromConfiguring {
-        todo!()
-    }
-
-    pub fn built(op: &Op) -> FromBuilt {
-        todo!()
-    }
-
-    pub fn running(op: &Op) -> FromRunning {
-        todo!()
-    }
-
-    pub fn pausing(op: &Op) -> FromPausing {
-        todo!()
-    }
-
-    pub fn paused(op: &Op) -> FromPaused {
-        todo!()
-    }
-
-    pub fn stopping(op: &Op) -> FromStopping {
-        todo!()
-    }
-}
-
-/// vCPU reports outside a tally: `Running` turns `Stop`/`Exited` into a stop;
-/// in `Built`/`Paused` only `Exited` can arrive (a parked thread died).
-/// `None` means absorb.
-pub fn stray_report(vcpu: VcpuId, report: VcpuReport) -> Option<StopReason> {
-    todo!()
-}
-
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
-/// Pre-build configuration accumulated from config ops; anything may be missing.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigDraft {
     pub cpus: Option<u32>,
@@ -348,9 +36,7 @@ pub struct ConfigDraft {
     pub disks: Vec<DiskConfig>,
 }
 
-/// A configuration that can be built: has a boot source, at least one vCPU,
-/// non-zero RAM, unique disk ids, at most one root disk.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VmSpec {
     pub vcpus: NonZeroU32,
     pub ram: RamSize,
@@ -363,28 +49,97 @@ pub struct VmSpec {
 pub enum ConfigProblem {
     MissingBoot,
     ZeroCpus,
+    TooManyCpus(u32),
     ZeroMemory,
     DuplicateDiskId(String),
+    EmptyDiskId,
     MultipleRootDisks,
 }
 
 impl ConfigDraft {
-    /// Pure. `Set*` replaces, `AddDisk` appends; validation is deferred to `validate`.
-    pub fn edit(self, edit: ConfigEdit) -> Self {
-        todo!()
+    pub fn edit(mut self, edit: ConfigEdit) -> Self {
+        match edit {
+            ConfigEdit::SetCpus(cpus) => self.cpus = Some(cpus),
+            ConfigEdit::SetMemoryMib(mib) => self.memory_mib = Some(mib),
+            ConfigEdit::SetConsole(console) => self.console = Some(console),
+            ConfigEdit::SetBoot(boot) => self.boot = Some(boot),
+            ConfigEdit::AddDisk(disk) => self.disks.push(disk),
+        }
+        self
     }
 
-    /// Pure. Reports every problem, not just the first.
     pub fn validate(&self) -> Result<VmSpec, Vec<ConfigProblem>> {
-        todo!()
+        let problems = self.problems();
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        let (boot, disks) = self.boot_and_disks();
+        Ok(VmSpec {
+            vcpus: NonZeroU32::new(self.cpus.unwrap_or(1)).expect("validated CPUs"),
+            ram: RamSize::from_mib(self.memory_mib.unwrap_or(128)).expect("validated RAM"),
+            console: self.console.clone().unwrap_or_default(),
+            boot,
+            disks,
+        })
+    }
+
+    pub fn problems(&self) -> Vec<ConfigProblem> {
+        let mut problems = Vec::new();
+        let cpus = self.cpus.unwrap_or(1);
+        if cpus == 0 {
+            problems.push(ConfigProblem::ZeroCpus);
+        }
+        if cpus > 255 {
+            problems.push(ConfigProblem::TooManyCpus(cpus));
+        }
+        if self.memory_mib.unwrap_or(128) == 0 {
+            problems.push(ConfigProblem::ZeroMemory);
+        }
+        if self.boot.is_none() {
+            problems.push(ConfigProblem::MissingBoot);
+        }
+        let mut ids = BTreeSet::new();
+        for disk in &self.disks {
+            if disk.id.is_empty() {
+                problems.push(ConfigProblem::EmptyDiskId);
+            }
+            if !ids.insert(&disk.id) {
+                problems.push(ConfigProblem::DuplicateDiskId(disk.id.clone()));
+            }
+        }
+        if self.disks.iter().filter(|disk| disk.root).count() > 1 {
+            problems.push(ConfigProblem::MultipleRootDisks);
+        }
+        problems
+    }
+
+    fn boot_and_disks(&self) -> (BootConfig, Vec<DiskConfig>) {
+        let mut disks = self.disks.clone();
+        // Disk order determines Linux virtio-blk names. Put the single root
+        // disk first; replay this recorded order instead of sorting on restore.
+        if let Some(index) = disks.iter().position(|disk| disk.root) {
+            let root = disks.remove(index);
+            disks.insert(0, root);
+        }
+        let mut boot = self.boot.clone().expect("validated boot");
+        if disks.iter().any(|disk| disk.root)
+            && !boot
+                .cmdline
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|arg| arg.starts_with("root="))
+        {
+            let cmdline = boot.cmdline.get_or_insert_with(String::new);
+            if !cmdline.is_empty() {
+                cmdline.push(' ');
+            }
+            cmdline.push_str("root=/dev/vda");
+        }
+        (boot, disks)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shell: typestate VM
-// ---------------------------------------------------------------------------
-
-/// Typestate markers for [`Vm`].
 pub mod state {
     pub struct Built;
     pub struct Running;
@@ -392,15 +147,10 @@ pub mod state {
     pub struct Paused;
     pub struct Stopping;
 }
-
 mod sealed {
     pub trait Sealed {}
 }
-
-/// States from which [`Vm::stop`] exists. `Stopping` is not one: stopping twice
-/// is not expressible.
 pub trait Stoppable: sealed::Sealed {}
-
 impl sealed::Sealed for state::Built {}
 impl sealed::Sealed for state::Running {}
 impl sealed::Sealed for state::Pausing {}
@@ -410,89 +160,295 @@ impl Stoppable for state::Running {}
 impl Stoppable for state::Pausing {}
 impl Stoppable for state::Paused {}
 
-/// One vCPU thread, owned by the VMM thread. The thread owns the vCPU fd.
-pub struct VcpuHandle {
-    thread: JoinHandle<()>,
-    // Command channel (run / park / exit) and the kick: a signal plus
-    // `kvm_run.immediate_exit`, so a kick racing with `KVM_RUN` entry is not lost.
-}
-
 pub struct Vcpus {
-    handles: BTreeMap<VcpuId, VcpuHandle>,
+    pub(crate) handles: BTreeMap<VcpuId, VcpuHandle>,
+    reports: mpsc::UnboundedReceiver<(VcpuId, VcpuReport)>,
+    exited: BTreeSet<VcpuId>,
+}
+impl Vcpus {
+    fn ids(&self) -> BTreeSet<VcpuId> {
+        self.handles.keys().copied().collect()
+    }
+    pub(crate) fn records(&self) -> Result<Vec<VcpuRecord>> {
+        self.handles.values().map(VcpuHandle::record).collect()
+    }
+}
+impl Drop for Vcpus {
+    fn drop(&mut self) {
+        // Kick all before joining any, including startup partial failure.
+        for handle in self.handles.values() {
+            handle.exit();
+        }
+        self.handles.clear();
+    }
 }
 
-/// Device set. Out of scope here.
-pub struct Devices {}
-
-/// Resources of a built VM.
-///
-/// Field order is drop order and is load-bearing: vCPU threads, then
-/// devices, then the VM fd (which deletes every KVM memory slot), then guest
-/// memory. No slot or device outlives the host mapping it points to.
+/// Field declaration order is drop order: workers, devices, VM fd, memory.
+/// The VM fd removes slots before memory mappings can be released.
 pub struct Vm<S> {
-    vcpus: Vcpus,
-    devices: Devices,
-    vm_fd: kvm_ioctls::VmFd,
-    memory: GuestMemory,
+    pub(crate) vcpus: Vcpus,
+    pub(crate) devices: Devices,
+    pub(crate) vm_fd: kvm_ioctls::VmFd,
+    pub(crate) memory: GuestMemory,
+    pub(crate) spec: VmSpec,
+    pub(crate) restored_disks: Option<crate::snapshot::RestoredDisks>,
     _state: PhantomData<S>,
 }
+impl<S> Vm<S> {
+    fn cast<T>(self) -> Vm<T> {
+        Vm {
+            vcpus: self.vcpus,
+            devices: self.devices,
+            vm_fd: self.vm_fd,
+            memory: self.memory,
+            spec: self.spec,
+            restored_disks: self.restored_disks,
+            _state: PhantomData,
+        }
+    }
+}
 
-/// Creates the VM, guest memory, devices and vCPUs, loads the kernel and
-/// writes the PVH entry state, then spawns parked vCPU threads.
-///
-/// Every fallible step of booting lives here; on error, resources built so far
-/// drop in field order and the caller still holds its draft.
-pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> anyhow::Result<Vm<state::Built>> {
-    todo!()
+pub(crate) fn physical_bits(ctx: &ProcessContext) -> Result<PhysBits> {
+    let cpuid = ctx
+        .kvm_ctx
+        .fd
+        .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)?;
+    let bits = cpuid
+        .as_slice()
+        .iter()
+        .find(|entry| entry.function == 0x8000_0008)
+        .map(|entry| (entry.eax & 0xff) as u8)
+        .unwrap_or(36);
+    PhysBits::new(bits.min(52)).context("invalid host physical address width")
+}
+
+pub(crate) fn create_vm(ctx: &ProcessContext) -> Result<kvm_ioctls::VmFd> {
+    ensure!(
+        ctx.kvm_ctx.fd.check_extension(Cap::ImmediateExit),
+        "KVM immediate_exit required"
+    );
+    let vm = ctx.kvm_ctx.fd.create_vm()?;
+    vm.set_tss_address(crate::memory::x86_64::KVM_TSS_START as usize)?;
+    vm.create_irq_chip()?;
+    vm.create_pit2(kvm_bindings::kvm_pit_config {
+        flags: kvm_bindings::KVM_PIT_SPEAKER_DUMMY,
+        ..Default::default()
+    })?;
+    Ok(vm)
+}
+
+/// Spawns parked workers only after all vCPU fds have been configured. The
+/// temporary Vcpus owner joins partial startup before any device/VM teardown.
+pub(crate) fn spawn_vcpus(
+    fds: Vec<(VcpuId, kvm_ioctls::VcpuFd)>,
+    devices: &Devices,
+    caps: &StateCapabilities,
+) -> Result<Vcpus> {
+    let (tx, reports) = mpsc::unbounded_channel();
+    let mut vcpus = Vcpus {
+        handles: BTreeMap::new(),
+        reports,
+        exited: BTreeSet::new(),
+    };
+    for (id, fd) in fds {
+        let bus = devices.io_bus();
+        let worker = VcpuHandle::spawn(id, fd, caps.clone(), tx.clone(), move |exit| {
+            let stop = match exit {
+                IoExit::PioRead(port, data) => {
+                    // PM register reads (notably the timer) belong to the
+                    // platform bus. Only the reset register is write-only.
+                    if port == 0xcf9 {
+                        data.fill(0);
+                    } else {
+                        bus.pio_read(port, data)?;
+                    }
+                    None
+                }
+                IoExit::PioWrite(port, data) => {
+                    if port == 0xcf9 && data.first().is_some_and(|value| value & 4 != 0) {
+                        Some(StopReason::GuestReset)
+                    } else if port == 0x604 && data.len() >= 2 {
+                        let value = u16::from_le_bytes([data[0], data[1]]);
+                        if value & (1 << 13) != 0 && ((value >> 10) & 7) == 5 {
+                            Some(StopReason::GuestPowerOff)
+                        } else {
+                            None
+                        }
+                    } else if matches!(port, 0x600..=0x60b | 0xcf9) {
+                        None
+                    } else {
+                        bus.pio_write(port, data)?;
+                        None
+                    }
+                }
+                IoExit::MmioRead(addr, data) => {
+                    bus.mmio_read(addr, data)?;
+                    None
+                }
+                IoExit::MmioWrite(addr, data) => {
+                    bus.mmio_write(addr, data)?;
+                    None
+                }
+            };
+            Ok(stop)
+        })?;
+        vcpus.handles.insert(id, worker);
+    }
+    Ok(vcpus)
+}
+
+/// Startup has no published Machine until every fallible step succeeds.
+pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> Result<Vm<state::Built>> {
+    ensure!(
+        spec.vcpus.get() <= 255 && spec.vcpus.get() as usize <= ctx.kvm_ctx.fd.get_max_vcpus(),
+        "unsupported vCPU count"
+    );
+    let map = AddressMap::plan(&MapRequest { boot_ram: spec.ram }, physical_bits(ctx)?)
+        .map_err(|error| anyhow::anyhow!("address map: {error:?}"))?;
+    let layout = MemoryLayout::boot(&map);
+    let boot = BootPlan::prepare(&spec.boot, spec.vcpus.get(), &map, &layout)?;
+    // Declaration order on startup matters too. If a subsequent step fails,
+    // drop the VM fd before mappings (registered slots still reference them).
+    let vm_fd = create_vm(ctx)?;
+    let memory = match GuestMemory::realize(
+        &vm_fd,
+        map.clone(),
+        boot.ledger().clone(),
+        &layout,
+        &Backing::AnonymousPrivate,
+    ) {
+        Ok(memory) => memory,
+        Err(error) => return Err(error),
+    };
+    // Wrap all realized resources immediately to retain ordered teardown even
+    // if loading boot images or device construction fails.
+    let build_resources = (|| -> Result<_> {
+        boot.load(&memory.view())?;
+        let devices = Devices::new(spec, &vm_fd, memory.view(), &map)?;
+        let fds = (|| -> Result<_> {
+            let mut fds = Vec::new();
+            for id in 0..spec.vcpus.get() {
+                let fd = vm_fd.create_vcpu(id as u64)?;
+                crate::boot::configure_vcpu(
+                    &fd,
+                    id,
+                    &ctx.kvm_ctx,
+                    boot.pvh_entry(),
+                    boot.start_info(),
+                )?;
+                fds.push((VcpuId(id), fd));
+            }
+            let caps = StateCapabilities::discover(&ctx.kvm_ctx.fd)?;
+            Ok(spawn_vcpus(fds, &devices, &caps)?)
+        })();
+        match fds {
+            Ok(vcpus) => Ok((vcpus, devices)),
+            Err(error) => {
+                drop(devices);
+                Err(error)
+            }
+        }
+    })();
+    match build_resources {
+        Ok((vcpus, devices)) => Ok(Vm {
+            vcpus,
+            devices,
+            vm_fd,
+            memory,
+            spec: spec.clone(),
+            restored_disks: None,
+            _state: PhantomData,
+        }),
+        Err(error) => {
+            drop(vm_fd);
+            drop(memory);
+            Err(error)
+        }
+    }
 }
 
 impl Vm<state::Built> {
-    /// Unparks the vCPUs. Infallible: a vCPU that cannot run reports a fault.
     pub fn start(self) -> Vm<state::Running> {
-        todo!()
+        // Initial devices are already active; workers are the only boot barrier.
+        for handle in self.vcpus.handles.values() {
+            handle.run();
+        }
+        self.cast()
     }
 }
-
 impl Vm<state::Running> {
-    /// Kicks every vCPU out of `KVM_RUN` and waits (via the tally) for them to park.
     pub fn pause(self) -> (Vm<state::Pausing>, PauseTally) {
-        todo!()
+        let tally = PauseTally::new(self.vcpus.ids());
+        for handle in self.vcpus.handles.values() {
+            handle.park();
+        }
+        (self.cast(), tally)
     }
 }
-
 impl Vm<state::Pausing> {
-    /// Needs the proof that every vCPU parked.
-    pub fn settle(self, proof: AllParked) -> Vm<state::Paused> {
-        todo!()
+    pub fn settle(self, _proof: AllParked) -> Vm<state::Paused> {
+        self.cast()
+    }
+    // Device pause is fallible and must settle before publishing Paused. It is
+    // deliberately kept separate from the original infallible settle signature.
+    fn freeze_devices(&mut self) -> Result<()> {
+        self.devices.pause()
     }
 }
-
 impl Vm<state::Paused> {
     pub fn resume(self) -> Vm<state::Running> {
-        todo!()
+        for handle in self.vcpus.handles.values() {
+            handle.run();
+        }
+        self.cast()
+    }
+    fn thaw_devices(&mut self) -> Result<()> {
+        self.devices.resume()
+    }
+    pub fn save_snapshot(
+        &self,
+        config: &api::lifecycle::SnapshotConfig,
+        ctx: &ProcessContext,
+    ) -> Result<()> {
+        crate::snapshot::save(self, config, ctx)
+    }
+    pub(crate) fn from_restored(
+        vcpus: Vcpus,
+        devices: Devices,
+        vm_fd: kvm_ioctls::VmFd,
+        memory: GuestMemory,
+        spec: VmSpec,
+        restored_disks: RestoredDisks,
+    ) -> Self {
+        Self {
+            vcpus,
+            devices,
+            vm_fd,
+            memory,
+            spec,
+            restored_disks: Some(restored_disks),
+            _state: PhantomData,
+        }
     }
 }
-
 impl<S: Stoppable> Vm<S> {
-    /// Tells every vCPU thread to exit, kicking the ones in `KVM_RUN`.
     pub fn stop(self, reason: StopReason) -> (Vm<state::Stopping>, ExitTally) {
-        todo!()
+        let mut tally = ExitTally::new(self.vcpus.ids(), reason);
+        for id in &self.vcpus.exited {
+            tally = tally.record(*id, VcpuReport::Exited);
+        }
+        for handle in self.vcpus.handles.values() {
+            handle.exit();
+        }
+        (self.cast(), tally)
     }
 }
-
 impl Vm<state::Stopping> {
-    /// Joins the vCPU threads and drops the rest in field order.
-    pub fn reap(self, proof: AllExited) {
-        todo!()
+    pub fn reap(self, _proof: AllExited) {
+        drop(self);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shell: the runtime sum
-// ---------------------------------------------------------------------------
-
-/// What the VMM loop holds. [`Machine::step`] takes it by value, so each arm
-/// moves the old state into the new one and no placeholder state exists.
 pub enum Machine {
     Configuring(ConfigDraft),
     Built(Vm<state::Built>),
@@ -500,7 +456,6 @@ pub enum Machine {
     Pausing {
         vm: Vm<state::Pausing>,
         tally: PauseTally,
-        /// `Pause` requests answered when the pause settles or is overtaken by a stop.
         waiters: Vec<RequestId>,
     },
     Paused(Vm<state::Paused>),
@@ -510,17 +465,338 @@ pub enum Machine {
     },
     Stopped(StopReason),
 }
-
-/// Replies to send after a step. Deferred requests appear in a later step.
 pub type Replies = Vec<(RequestId, ApiResult<()>)>;
+
+fn reject(reason: rules::Rejection) -> ApiResult<()> {
+    Err(ApiError::msg(format!("operation rejected: {reason:?}")))
+}
+fn operation_error(error: anyhow::Error) -> ApiResult<()> {
+    Err(ApiError::msg(format!("{error:#}")))
+}
+fn begin_stop<S: Stoppable>(vm: Vm<S>, reason: StopReason) -> Machine {
+    let (vm, tally) = vm.stop(reason);
+    match tally.verdict() {
+        ExitVerdict::Pending(tally) => Machine::Stopping { vm, tally },
+        ExitVerdict::Exited(proof, reason) => {
+            vm.reap(proof);
+            Machine::Stopped(reason)
+        }
+    }
+}
 
 impl Machine {
     pub fn phase(&self) -> Phase {
-        todo!()
+        match self {
+            Self::Configuring(_) => Phase::Configuring,
+            Self::Built(_) => Phase::Built,
+            Self::Running(_) => Phase::Running,
+            Self::Pausing { .. } => Phase::Pausing,
+            Self::Paused(_) => Phase::Paused,
+            Self::Stopping { .. } => Phase::Stopping,
+            Self::Stopped(_) => Phase::Stopped,
+        }
+    }
+    fn vcpus_mut(&mut self) -> Option<&mut Vcpus> {
+        match self {
+            Self::Built(vm) => Some(&mut vm.vcpus),
+            Self::Running(vm) => Some(&mut vm.vcpus),
+            Self::Pausing { vm, .. } => Some(&mut vm.vcpus),
+            Self::Paused(vm) => Some(&mut vm.vcpus),
+            Self::Stopping { vm, .. } => Some(&mut vm.vcpus),
+            _ => None,
+        }
+    }
+    pub(crate) async fn next_report(&mut self) -> Option<(VcpuId, VcpuReport)> {
+        match self.vcpus_mut() {
+            Some(vcpus) => match vcpus.reports.recv().await {
+                Some(report) => Some(report),
+                None => vcpus
+                    .handles
+                    .keys()
+                    .find(|id| !vcpus.exited.contains(id))
+                    .map(|id| (*id, VcpuReport::Exited)),
+            },
+            None => std::future::pending().await,
+        }
     }
 
-    /// One input in, one machine out. Pseudocode in `ai-sessions/lifecycle.md`.
-    pub fn step(self, input: Input, ctx: &ProcessContext) -> (Machine, Replies) {
-        todo!()
+    pub fn step(mut self, input: Input, ctx: &ProcessContext) -> (Machine, Replies) {
+        // Retain already observed exits before entering Stopping. Otherwise an
+        // unexpected Exited report would start waiting for a second Exited
+        // report that can never arrive.
+        if let Input::Vcpu(id, VcpuReport::Exited) = &input {
+            if let Some(vcpus) = self.vcpus_mut() {
+                if vcpus.handles.contains_key(id) {
+                    vcpus.exited.insert(*id);
+                }
+            }
+        }
+        match input {
+            Input::Op(id, op) => self.operation(id, op, ctx),
+            Input::Vcpu(id, report) => self.report(id, report),
+        }
+    }
+
+    fn operation(self, id: RequestId, op: Op, ctx: &ProcessContext) -> (Machine, Replies) {
+        let mut replies = Vec::new();
+        let (machine, reply) = match self {
+            Self::Configuring(draft) => match rules::configuring(op) {
+                rules::FromConfiguring::Edit(edit) => (Self::Configuring(draft.edit(edit)), Ok(())),
+                rules::FromConfiguring::Build { then_start } => {
+                    let built = draft
+                        .validate()
+                        .map_err(|errors| anyhow::anyhow!("invalid VM configuration: {errors:?}"))
+                        .and_then(|spec| build(&spec, ctx));
+                    match built {
+                        Ok(vm) => (
+                            if then_start {
+                                Self::Running(vm.start())
+                            } else {
+                                Self::Built(vm)
+                            },
+                            Ok(()),
+                        ),
+                        Err(error) => (Self::Configuring(draft), operation_error(error)),
+                    }
+                }
+                rules::FromConfiguring::Restore(config) => {
+                    match crate::snapshot::restore(&config, ctx) {
+                        Ok(vm) => (Self::Paused(vm), Ok(())),
+                        Err(error) => (Self::Configuring(draft), operation_error(error)),
+                    }
+                }
+                rules::FromConfiguring::Exit => (Self::Stopped(StopReason::HostRequest), Ok(())),
+                rules::FromConfiguring::Reject(reason) => {
+                    (Self::Configuring(draft), reject(reason))
+                }
+            },
+            Self::Built(vm) => match rules::built(&op) {
+                rules::FromBuilt::Start => (Self::Running(vm.start()), Ok(())),
+                rules::FromBuilt::Done => (Self::Built(vm), Ok(())),
+                rules::FromBuilt::Stop => (begin_stop(vm, StopReason::HostRequest), Ok(())),
+                rules::FromBuilt::Reject(reason) => (Self::Built(vm), reject(reason)),
+            },
+            Self::Running(vm) => match rules::running(&op) {
+                rules::FromRunning::Pause => {
+                    let (vm, tally) = vm.pause();
+                    return (
+                        Self::Pausing {
+                            vm,
+                            tally,
+                            waiters: vec![id],
+                        },
+                        replies,
+                    );
+                }
+                rules::FromRunning::Done => (Self::Running(vm), Ok(())),
+                rules::FromRunning::Stop => (begin_stop(vm, StopReason::HostRequest), Ok(())),
+                rules::FromRunning::Reject(reason) => (Self::Running(vm), reject(reason)),
+            },
+            Self::Pausing {
+                vm,
+                tally,
+                mut waiters,
+            } => match rules::pausing(&op) {
+                rules::FromPausing::Join => {
+                    waiters.push(id);
+                    return (Self::Pausing { vm, tally, waiters }, replies);
+                }
+                rules::FromPausing::Stop => {
+                    for waiter in waiters {
+                        replies.push((waiter, reject(rules::Rejection::ShuttingDown)));
+                    }
+                    (begin_stop(vm, StopReason::HostRequest), Ok(()))
+                }
+                rules::FromPausing::Reject(reason) => {
+                    (Self::Pausing { vm, tally, waiters }, reject(reason))
+                }
+            },
+            Self::Paused(mut vm) => match rules::paused(&op) {
+                rules::FromPaused::Resume => match vm.thaw_devices() {
+                    Ok(()) => (Self::Running(vm.resume()), Ok(())),
+                    Err(error) => (
+                        begin_stop(
+                            vm,
+                            StopReason::VcpuFault {
+                                vcpu: VcpuId(0),
+                                fault: VcpuFault::ThreadGone,
+                            },
+                        ),
+                        operation_error(error),
+                    ),
+                },
+                rules::FromPaused::Save(config) => {
+                    let result = vm
+                        .save_snapshot(&config, ctx)
+                        .map_err(|error| ApiError::msg(format!("{error:#}")));
+                    (Self::Paused(vm), result)
+                }
+                rules::FromPaused::Done => (Self::Paused(vm), Ok(())),
+                rules::FromPaused::Stop => (begin_stop(vm, StopReason::HostRequest), Ok(())),
+                rules::FromPaused::Reject(reason) => (Self::Paused(vm), reject(reason)),
+            },
+            Self::Stopping { vm, tally } => match rules::stopping(&op) {
+                rules::FromStopping::Done => (Self::Stopping { vm, tally }, Ok(())),
+                rules::FromStopping::Reject(reason) => {
+                    (Self::Stopping { vm, tally }, reject(reason))
+                }
+            },
+            Self::Stopped(reason) => (
+                Self::Stopped(reason),
+                if op == Op::ShutdownVmm {
+                    Ok(())
+                } else {
+                    reject(rules::Rejection::ShuttingDown)
+                },
+            ),
+        };
+        replies.push((id, reply));
+        (machine, replies)
+    }
+
+    fn report(self, id: VcpuId, report: VcpuReport) -> (Machine, Replies) {
+        let mut replies = Vec::new();
+        let machine = match self {
+            Self::Pausing {
+                mut vm,
+                tally,
+                waiters,
+            } => match tally.record(id, report).verdict() {
+                PauseVerdict::Pending(tally) => Self::Pausing { vm, tally, waiters },
+                PauseVerdict::Parked(proof) => match vm.freeze_devices() {
+                    Ok(()) => {
+                        for waiter in waiters {
+                            replies.push((waiter, Ok(())));
+                        }
+                        Self::Paused(vm.settle(proof))
+                    }
+                    Err(error) => {
+                        for waiter in waiters {
+                            replies.push((
+                                waiter,
+                                Err(ApiError::msg(format!("device freeze failed: {error:#}"))),
+                            ));
+                        }
+                        begin_stop(
+                            vm,
+                            StopReason::VcpuFault {
+                                vcpu: id,
+                                fault: VcpuFault::ThreadGone,
+                            },
+                        )
+                    }
+                },
+                PauseVerdict::Stop(reason) => {
+                    for waiter in waiters {
+                        replies.push((waiter, reject(rules::Rejection::ShuttingDown)));
+                    }
+                    begin_stop(vm, reason)
+                }
+            },
+            Self::Stopping { vm, tally } => match tally.record(id, report).verdict() {
+                ExitVerdict::Pending(tally) => Self::Stopping { vm, tally },
+                ExitVerdict::Exited(proof, reason) => {
+                    vm.reap(proof);
+                    Self::Stopped(reason)
+                }
+            },
+            Self::Built(vm) if vm.vcpus.handles.contains_key(&id) => match stray_report(id, report)
+            {
+                Some(reason) => begin_stop(vm, reason),
+                None => Self::Built(vm),
+            },
+            Self::Running(vm) if vm.vcpus.handles.contains_key(&id) => {
+                match stray_report(id, report) {
+                    Some(reason) => begin_stop(vm, reason),
+                    None => Self::Running(vm),
+                }
+            }
+            Self::Paused(vm) if vm.vcpus.handles.contains_key(&id) => {
+                match stray_report(id, report) {
+                    Some(reason) => begin_stop(vm, reason),
+                    None => Self::Paused(vm),
+                }
+            }
+            machine => machine,
+        };
+        (machine, replies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boot() -> BootConfig {
+        BootConfig {
+            kernel: "/kernel".into(),
+            cmdline: None,
+            initrd: None,
+        }
+    }
+    fn disk(id: &str, root: bool) -> DiskConfig {
+        DiskConfig {
+            id: id.into(),
+            path: "/disk".into(),
+            root,
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn reports_all_configuration_errors() {
+        let draft = ConfigDraft {
+            cpus: Some(0),
+            memory_mib: Some(0),
+            disks: vec![disk("a", true), disk("a", true)],
+            ..Default::default()
+        };
+        assert_eq!(
+            draft.validate().unwrap_err(),
+            vec![
+                ConfigProblem::ZeroCpus,
+                ConfigProblem::ZeroMemory,
+                ConfigProblem::MissingBoot,
+                ConfigProblem::DuplicateDiskId("a".into()),
+                ConfigProblem::MultipleRootDisks
+            ]
+        );
+        assert!(
+            ConfigDraft {
+                cpus: Some(256),
+                boot: Some(boot()),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err()
+            .contains(&ConfigProblem::TooManyCpus(256))
+        );
+    }
+    #[test]
+    fn root_cmdline_is_added_once_and_recorded_order_puts_root_first() {
+        let mut draft = ConfigDraft {
+            boot: Some(boot()),
+            disks: vec![disk("data", false), disk("root", true)],
+            ..Default::default()
+        };
+        assert!(draft.problems().is_empty());
+        let (prepared, disks) = draft.boot_and_disks();
+        assert_eq!(prepared.cmdline.as_deref(), Some("root=/dev/vda"));
+        assert_eq!(disks[0].id, "root");
+        draft.boot.as_mut().unwrap().cmdline = Some("console=hvc0 root=UUID=123".into());
+        assert_eq!(
+            draft.boot_and_disks().0.cmdline.as_deref(),
+            Some("console=hvc0 root=UUID=123")
+        );
+        assert_eq!(
+            ConfigDraft {
+                boot: Some(boot()),
+                ..Default::default()
+            }
+            .boot_and_disks()
+            .0
+            .cmdline,
+            None
+        );
     }
 }

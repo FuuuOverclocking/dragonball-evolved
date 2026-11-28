@@ -36,6 +36,18 @@ define_schema! {
         lifecycle::Start -> ApiResult<()> {
             route: POST /v1/start-vm;
         }
+        lifecycle::Pause -> ApiResult<()> {
+            route: POST /v1/pause-vm;
+        }
+        lifecycle::Resume -> ApiResult<()> {
+            route: POST /v1/resume-vm;
+        }
+        lifecycle::SaveSnapshot -> ApiResult<()> {
+            route: POST /v1/snapshot;
+        }
+        lifecycle::RestoreSnapshot -> ApiResult<()> {
+            route: POST /v1/restore-snapshot;
+        }
         lifecycle::ShutdownVmm -> ApiResult<()> {
             route: POST /v1/shutdown-vmm;
         }
