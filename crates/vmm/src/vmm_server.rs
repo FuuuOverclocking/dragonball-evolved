@@ -53,7 +53,7 @@ impl VmmClient {
             .map_err(|_| anyhow!("vmm server is no longer running"))
     }
 
-    pub fn call_drop_response<Req: RawVmmOp>(&self, request: Req) -> Result<()> {
+    pub fn send_cmd<Req: RawVmmOp>(&self, request: Req) -> Result<()> {
         let (op, _) = request.into_vmm_request();
         self.send(op)
     }

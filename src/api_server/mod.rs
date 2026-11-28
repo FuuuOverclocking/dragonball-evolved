@@ -64,7 +64,7 @@ impl ApiServer {
         let _ = self.shutdown_tx.send(());
         tokio::task::spawn_blocking(|| self.join_handle.join())
             .await
-            .map_err(|_| anyhow!("join api server thread"))?
+            .map_err(|_| anyhow!("api server thread panicked"))?
             .map_err(|_| anyhow!("join tokio blocking task"))?;
 
         Ok(())

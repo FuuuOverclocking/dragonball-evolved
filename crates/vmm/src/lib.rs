@@ -12,11 +12,11 @@ use tokio::sync::mpsc;
 
 pub use crate::kvm_context::KvmContext;
 pub use crate::lifecycle::VmmExitStatus;
-pub use crate::process_ctx::ProcessCtx;
+pub use crate::process_ctx::ProcessContext;
 pub use crate::vmm_server::VmmClient;
 use crate::vmm_server::VmmServer;
 
-pub fn start(ctx: ProcessCtx) -> Result<VmmClient> {
+pub fn start(ctx: ProcessContext) -> Result<VmmClient> {
     let (tx, rx) = mpsc::unbounded_channel();
 
     let thread_handle = thread::Builder::new()
@@ -31,6 +31,6 @@ pub fn start(ctx: ProcessCtx) -> Result<VmmClient> {
 }
 
 #[tokio::main(flavor = "local")]
-async fn vmm_main(mut server: VmmServer, ctx: ProcessCtx) -> VmmExitStatus {
+async fn vmm_main(mut server: VmmServer, ctx: ProcessContext) -> VmmExitStatus {
     todo!()
 }

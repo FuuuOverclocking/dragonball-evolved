@@ -21,7 +21,7 @@ use api::boot::BootConfig;
 use api::disk::DiskConfig;
 use api::machine::ConsoleConfig;
 
-use crate::ProcessCtx;
+use crate::ProcessContext;
 use crate::memory::{GuestMemory, RamSize};
 
 pub type VmmExitStatus = anyhow::Result<()>;
@@ -442,7 +442,7 @@ pub struct Vm<S> {
 ///
 /// Every fallible step of booting lives here; on error, resources built so far
 /// drop in field order and the caller still holds its draft.
-pub fn build(spec: &VmSpec, ctx: &ProcessCtx) -> anyhow::Result<Vm<state::Built>> {
+pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> anyhow::Result<Vm<state::Built>> {
     todo!()
 }
 
@@ -520,7 +520,7 @@ impl Machine {
     }
 
     /// One input in, one machine out. Pseudocode in `ai-sessions/lifecycle.md`.
-    pub fn step(self, input: Input, ctx: &ProcessCtx) -> (Machine, Replies) {
+    pub fn step(self, input: Input, ctx: &ProcessContext) -> (Machine, Replies) {
         todo!()
     }
 }
