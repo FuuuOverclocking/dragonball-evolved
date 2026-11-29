@@ -161,7 +161,7 @@ impl PhysBits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowKind {
     BootRam,
-    /// Address space reserved for future RAM; not populated by the baseline.
+    /// Address space reserved for runtime RAM; empty at boot.
     HotplugRam,
     PciMmio32,
     PciEcam,
@@ -594,6 +594,7 @@ pub struct RegionId(pub u32);
 pub enum RegionRole {
     BootLow,
     BootHigh,
+    Hotplug,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,15 +706,18 @@ impl MemoryLayout {
         let mut next = self.clone();
         match *change {
             LayoutChange::Add(region) => {
-                let admitted = map.window_of(&region.range).is_some_and(|w| {
-                    w.kind == WindowKind::BootRam
-                        && match region.role {
-                            RegionRole::BootLow => region.range.end().0 <= x86_64::MMIO32_START,
-                            RegionRole::BootHigh => {
+                let admitted =
+                    map.window_of(&region.range)
+                        .is_some_and(|w| match (region.role, w.kind) {
+                            (RegionRole::BootLow, WindowKind::BootRam) => {
+                                region.range.end().0 <= x86_64::MMIO32_START
+                            }
+                            (RegionRole::BootHigh, WindowKind::BootRam) => {
                                 region.range.start().0 >= x86_64::RAM_64BIT_START
                             }
-                        }
-                });
+                            (RegionRole::Hotplug, WindowKind::HotplugRam) => true,
+                            _ => false,
+                        });
                 if !admitted {
                     return Err(LayoutError::OutsideWindow(region));
                 }
@@ -1164,6 +1168,41 @@ mod tests {
         .unwrap()
     }
 
+    fn hotplug_map() -> AddressMap {
+        let mut windows = map(1, 36).windows().to_vec();
+        windows.retain(|w| w.kind != WindowKind::PciMmio64);
+        windows.insert(
+            1,
+            Window {
+                kind: WindowKind::BootRam,
+                range: range(2 * MIB, MIB),
+            },
+        );
+        windows.extend([
+            Window {
+                kind: WindowKind::BootRam,
+                range: range(4 * GIB, MIB),
+            },
+            Window {
+                kind: WindowKind::HotplugRam,
+                range: range(5 * GIB, 2 * MIB),
+            },
+            Window {
+                kind: WindowKind::PciMmio64,
+                range: range(5 * GIB + 2 * MIB, MIB),
+            },
+            Window {
+                kind: WindowKind::HotplugRam,
+                range: range(6 * GIB, 2 * MIB),
+            },
+            Window {
+                kind: WindowKind::PciMmio64,
+                range: range(7 * GIB, GIB),
+            },
+        ]);
+        AddressMap::replay(PhysBits::new(36).unwrap(), windows).unwrap()
+    }
+
     fn request(owner: Owner, size: u64, placement: Placement) -> GrantRequest {
         GrantRequest {
             owner,
@@ -1311,6 +1350,186 @@ mod tests {
             map.window_of(&range(MIB - PAGE_SIZE, PAGE_SIZE * 2))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn boot_populates_only_recorded_boot_windows() {
+        let map = hotplug_map();
+        let layout = MemoryLayout::boot(&map);
+        assert_eq!(
+            layout.regions().copied().collect::<Vec<_>>(),
+            vec![
+                region(0, 0, MIB),
+                region(1, 2 * MIB, MIB),
+                region(2, 4 * GIB, MIB),
+            ]
+        );
+        assert_eq!(
+            MemoryLayout::replay(&map, &MemoryLayout::default().diff(&layout)),
+            Ok(layout.clone())
+        );
+        for window in map
+            .windows()
+            .iter()
+            .filter(|w| w.kind == WindowKind::HotplugRam)
+        {
+            assert!(!layout.regions().any(|r| r.range.overlaps(&window.range)));
+        }
+    }
+
+    #[test]
+    fn hotplug_changes_and_records_preserve_sparse_ids_and_windows() {
+        let map = hotplug_map();
+        let boot = MemoryLayout::boot(&map);
+        let first = RamRegion {
+            role: RegionRole::Hotplug,
+            ..region(u32::MAX, 5 * GIB + PAGE_SIZE, 2 * PAGE_SIZE)
+        };
+        let second = RamRegion {
+            role: RegionRole::Hotplug,
+            ..region(9, 6 * GIB, PAGE_SIZE)
+        };
+        let moved = RamRegion {
+            range: range(6 * GIB + 2 * PAGE_SIZE, 2 * PAGE_SIZE),
+            ..first
+        };
+        let changes = vec![
+            LayoutChange::Add(first),
+            LayoutChange::Add(second),
+            LayoutChange::Remove(first.id),
+            LayoutChange::Add(moved),
+        ];
+        let mut layout = boot.clone();
+        for change in &changes {
+            layout = layout.apply(&map, change).unwrap();
+        }
+        assert_eq!(
+            layout.regions().copied().collect::<Vec<_>>(),
+            vec![
+                region(0, 0, MIB),
+                region(1, 2 * MIB, MIB),
+                region(2, 4 * GIB, MIB),
+                second,
+                moved,
+            ]
+        );
+        let mut history = MemoryLayout::default().diff(&boot);
+        history.extend_from_slice(&changes);
+        assert_eq!(MemoryLayout::replay(&map, &history), Ok(layout.clone()));
+        assert_eq!(
+            boot.diff(&layout),
+            vec![LayoutChange::Add(second), LayoutChange::Add(moved)]
+        );
+
+        let json = serde_json::to_string(&(map.clone(), layout.clone(), history)).unwrap();
+        let (recorded_map, recorded_layout, recorded_changes): (
+            AddressMap,
+            MemoryLayout,
+            Vec<LayoutChange>,
+        ) = serde_json::from_str(&json).unwrap();
+        assert_eq!(recorded_map, map);
+        assert_eq!(recorded_layout, layout);
+        assert_eq!(
+            MemoryLayout::replay(&recorded_map, &recorded_changes),
+            Ok(layout.clone())
+        );
+        assert_eq!(
+            MemoryLayout::replay(
+                &recorded_map,
+                &MemoryLayout::default().diff(&recorded_layout)
+            ),
+            Ok(layout.clone())
+        );
+        assert_eq!(
+            serde_json::to_string(&(recorded_map, recorded_layout, recorded_changes)).unwrap(),
+            json
+        );
+
+        for change in layout.diff(&boot) {
+            layout = layout.apply(&map, &change).unwrap();
+        }
+        assert_eq!(layout, boot);
+        assert_eq!(map, hotplug_map());
+    }
+
+    #[test]
+    fn layout_roles_cannot_cross_windows_or_overlap_hotplug_ram() {
+        let map = hotplug_map();
+        let empty = MemoryLayout::default();
+        for window in map.windows() {
+            let expected_role = match window.kind {
+                WindowKind::BootRam if window.range.end().0 <= x86_64::MMIO32_START => {
+                    Some(RegionRole::BootLow)
+                }
+                WindowKind::BootRam => Some(RegionRole::BootHigh),
+                WindowKind::HotplugRam => Some(RegionRole::Hotplug),
+                _ => None,
+            };
+            for role in [
+                RegionRole::BootLow,
+                RegionRole::BootHigh,
+                RegionRole::Hotplug,
+            ] {
+                let region = RamRegion {
+                    id: RegionId(42),
+                    role,
+                    range: window.range,
+                };
+                let result = empty.apply(&map, &LayoutChange::Add(region));
+                if Some(role) == expected_role {
+                    assert!(result.is_ok(), "{region:?} in {window:?}");
+                } else {
+                    assert_eq!(result, Err(LayoutError::OutsideWindow(region)));
+                }
+            }
+        }
+        for range in [
+            range(5 * GIB - PAGE_SIZE, 2 * PAGE_SIZE),
+            range(5 * GIB + 2 * MIB - PAGE_SIZE, 2 * PAGE_SIZE),
+            range(6 * GIB + 2 * MIB - PAGE_SIZE, 2 * PAGE_SIZE),
+            range(5 * GIB, GIB + PAGE_SIZE),
+        ] {
+            let region = RamRegion {
+                id: RegionId(42),
+                role: RegionRole::Hotplug,
+                range,
+            };
+            assert_eq!(
+                empty.apply(&map, &LayoutChange::Add(region)),
+                Err(LayoutError::OutsideWindow(region))
+            );
+        }
+        let boot = MemoryLayout::boot(&map);
+        let hotplug = RamRegion {
+            role: RegionRole::Hotplug,
+            ..region(42, 5 * GIB, 2 * PAGE_SIZE)
+        };
+        let layout = boot.apply(&map, &LayoutChange::Add(hotplug)).unwrap();
+        let overlap = RamRegion {
+            id: RegionId(99),
+            range: range(5 * GIB + PAGE_SIZE, PAGE_SIZE),
+            ..hotplug
+        };
+        assert_eq!(
+            layout.apply(&map, &LayoutChange::Add(overlap)),
+            Err(LayoutError::Overlaps {
+                region: overlap,
+                existing: hotplug.id
+            })
+        );
+        assert_eq!(
+            layout.apply(&map, &LayoutChange::Add(hotplug)),
+            Err(LayoutError::DuplicateId(hotplug.id))
+        );
+        let unaligned = RamRegion {
+            range: range(5 * GIB + 1, PAGE_SIZE),
+            ..overlap
+        };
+        assert_eq!(
+            layout.apply(&map, &LayoutChange::Add(unaligned)),
+            Err(LayoutError::Unaligned(unaligned))
+        );
+        assert_eq!(boot, MemoryLayout::boot(&map));
     }
 
     #[test]
@@ -1839,6 +2058,186 @@ mod tests {
         drop(memory);
         assert!(mappings.iter().all(|mapping| mapping.upgrade().is_none()));
         drop(vcpu);
+    }
+
+    #[test]
+    fn kvm_hotplug_commit_replay_and_remove_preserve_views() {
+        let Some(kvm) = kvm() else {
+            return;
+        };
+        let vm = kvm.create_vm().unwrap();
+        let map = hotplug_map();
+        let boot = MemoryLayout::boot(&map);
+        let backing = Backing::AnonymousPrivate;
+        let mut memory =
+            GuestMemory::realize(&vm, map.clone(), GpaLedger::default(), &boot, &backing).unwrap();
+        let view = memory.view();
+        let before_add = view.memory();
+        let initial_view = view.memory().into_inner();
+        let initial_slots = memory.slots.clone();
+        let hotplug = RamRegion {
+            role: RegionRole::Hotplug,
+            ..region(u32::MAX, 5 * GIB + PAGE_SIZE, 2 * PAGE_SIZE)
+        };
+        assert_eq!(memory.record().2, &boot);
+        assert_eq!(before_add.num_regions(), 3);
+        assert!(before_add.find_region(hotplug.range.start()).is_none());
+
+        let external = back(&hotplug, &backing)
+            .unwrap()
+            .register(&vm, SlotId(10))
+            .unwrap_or_else(|f| panic!("{}", f.error));
+        assert!(
+            memory
+                .commit(&vm, LayoutChange::Add(hotplug), &backing)
+                .is_err()
+        );
+        assert_eq!(memory.record().0, &map);
+        assert_eq!(memory.record().2, &boot);
+        assert_eq!(memory.slots, initial_slots);
+        assert!(Arc::ptr_eq(&initial_view, &view.memory().into_inner()));
+        drop(external);
+
+        memory
+            .commit(&vm, LayoutChange::Add(hotplug), &backing)
+            .unwrap();
+        assert_eq!(memory.record().0, &map);
+        assert_eq!(
+            memory.record().2,
+            &boot.apply(&map, &LayoutChange::Add(hotplug)).unwrap()
+        );
+        assert_eq!(view.memory().num_regions(), 4);
+        assert!(before_add.find_region(hotplug.range.start()).is_none());
+
+        let exercise = |vm: &VmFd, memory: &GuestMemory| {
+            let current = memory.view.memory();
+            assert!(current.check_range(hotplug.range.start(), hotplug.range.len().get() as usize));
+            assert!(current.find_region(GuestAddress(5 * GIB)).is_none());
+            assert!(current.find_region(hotplug.range.end()).is_none());
+            let last = GuestAddress(hotplug.range.end().0 - 1);
+            current.write_slice(&[0x5a], hotplug.range.start()).unwrap();
+            current.write_slice(&[0], last).unwrap();
+            for (address, entry) in [
+                (PAGE_SIZE, 2 * PAGE_SIZE | 3),
+                (2 * PAGE_SIZE, 3 * PAGE_SIZE | 3),
+                (3 * PAGE_SIZE, 0x83),
+                (3 * PAGE_SIZE + 8, 4 * PAGE_SIZE | 3),
+                (4 * PAGE_SIZE, hotplug.range.start().0 | 3),
+                (4 * PAGE_SIZE + 8, (hotplug.range.start().0 + PAGE_SIZE) | 3),
+            ] {
+                current.write_obj(entry, GuestAddress(address)).unwrap();
+            }
+            // Long-mode code reads the first byte via RBX and writes the last via RSI.
+            current
+                .write_slice(
+                    &[
+                        0x8a, 0x03, 0xe6, 0x80, 0xfe, 0xc0, 0x88, 0x06, 0x8a, 0x06, 0xe6, 0x80,
+                        0xf4,
+                    ],
+                    GuestAddress(0),
+                )
+                .unwrap();
+            let mut vcpu = vm.create_vcpu(0).unwrap();
+            vcpu.set_cpuid2(
+                &kvm.get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut sregs = vcpu.get_sregs().unwrap();
+            sregs.cs = kvm_bindings::kvm_segment {
+                base: 0,
+                limit: u32::MAX,
+                selector: 8,
+                type_: 11,
+                present: 1,
+                s: 1,
+                l: 1,
+                g: 1,
+                ..Default::default()
+            };
+            let data = kvm_bindings::kvm_segment {
+                selector: 16,
+                type_: 3,
+                l: 0,
+                db: 1,
+                ..sregs.cs
+            };
+            sregs.ds = data;
+            sregs.es = data;
+            sregs.ss = data;
+            sregs.cr0 = (1 << 31) | 1;
+            sregs.cr3 = PAGE_SIZE;
+            sregs.cr4 = 1 << 5;
+            sregs.efer = (1 << 8) | (1 << 10);
+            vcpu.set_sregs(&sregs).unwrap();
+            vcpu.set_regs(&kvm_bindings::kvm_regs {
+                rip: 0,
+                rbx: 2 * MIB,
+                rsi: 2 * MIB + hotplug.range.len().get() - 1,
+                rflags: 2,
+                ..Default::default()
+            })
+            .unwrap();
+            for expected in [0x5a, 0x5b] {
+                match vcpu.run().unwrap() {
+                    kvm_ioctls::VcpuExit::IoOut(port, bytes) => {
+                        assert_eq!(port, 0x80);
+                        assert_eq!(bytes, &[expected]);
+                    }
+                    exit => panic!("unexpected hotplug memory test exit: {exit:?}"),
+                }
+            }
+            assert!(matches!(vcpu.run().unwrap(), kvm_ioctls::VcpuExit::Hlt));
+            assert_eq!(current.read_obj::<u8>(last).unwrap(), 0x5b);
+        };
+        exercise(&vm, &memory);
+
+        let record = serde_json::to_vec(&memory.record()).unwrap();
+        let (recorded_map, ledger, recorded_layout): (AddressMap, GpaLedger, MemoryLayout) =
+            serde_json::from_slice(&record).unwrap();
+        assert_eq!(recorded_map, map);
+        assert_eq!(
+            MemoryLayout::replay(
+                &recorded_map,
+                &MemoryLayout::default().diff(&recorded_layout)
+            ),
+            Ok(recorded_layout.clone())
+        );
+        let restored_vm = kvm.create_vm().unwrap();
+        let restored = GuestMemory::realize(
+            &restored_vm,
+            recorded_map,
+            ledger,
+            &recorded_layout,
+            &backing,
+        )
+        .unwrap();
+        assert_eq!(restored.record(), memory.record());
+        exercise(&restored_vm, &restored);
+        drop(restored);
+
+        let old = view.memory();
+        let weak = Arc::downgrade(&memory.realized[&hotplug.id].backed.mapping);
+        let slot = memory.realized[&hotplug.id].slot;
+        memory
+            .commit(&vm, LayoutChange::Remove(hotplug.id), &backing)
+            .unwrap();
+        assert_eq!(memory.record().0, &map);
+        assert_eq!(memory.record().2, &boot);
+        assert_eq!(memory.slots, initial_slots);
+        assert_eq!(view.memory().num_regions(), 3);
+        assert!(view.memory().find_region(hotplug.range.start()).is_none());
+        old.write_slice(&[0x7b], hotplug.range.start()).unwrap();
+        assert_eq!(old.read_obj::<u8>(hotplug.range.start()).unwrap(), 0x7b);
+        assert!(weak.upgrade().is_some());
+        drop(old);
+        assert!(weak.upgrade().is_none());
+        drop(
+            back(&hotplug, &backing)
+                .unwrap()
+                .register(&vm, slot)
+                .unwrap_or_else(|f| panic!("{}", f.error)),
+        );
     }
 
     #[test]
