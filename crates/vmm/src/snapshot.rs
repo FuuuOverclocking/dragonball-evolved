@@ -213,9 +213,23 @@ fn feature_subset(recorded: &[kvm_cpuid_entry2], host: &[kvm_cpuid_entry2]) -> R
             (Some(r), Some(h)) => {
                 // Only feature bitmaps participate. D.1 EBX is a byte count;
                 // D.1 EAX contains features and ECX/EDX contain the XSS bitmap.
+                // OSXSAVE and OSPKE reflect guest CR4, not host capabilities.
+                // Their underlying XSAVE and PKU features must still be present.
                 let (eax_mask, ebx_mask, ecx_mask, edx_mask) = match leaf.0 {
-                    1 => (0, 0, !(1 << 31), u32::MAX),
-                    7 => (0, u32::MAX, u32::MAX, u32::MAX),
+                    1 => {
+                        ensure!(
+                            r.ecx & (1 << 27) == 0 || r.ecx & (1 << 26) != 0,
+                            "guest CPUID OSXSAVE requires XSAVE"
+                        );
+                        (0, 0, !((1 << 27) | (1 << 31)), u32::MAX)
+                    }
+                    7 => {
+                        ensure!(
+                            r.ecx & (1 << 4) == 0 || r.ecx & (1 << 3) != 0,
+                            "guest CPUID OSPKE requires PKU"
+                        );
+                        (0, u32::MAX, !(1 << 4), u32::MAX)
+                    }
                     0xd => (u32::MAX, 0, u32::MAX, u32::MAX),
                     0x8000_0001 => (0, 0, u32::MAX, u32::MAX),
                     _ => unreachable!(),
@@ -801,6 +815,132 @@ mod tests {
             ..guest
         };
         assert!(feature_subset(&[guest], &[host]).is_ok());
+    }
+
+    #[test]
+    fn cpuid_os_enabled_bits_are_guest_runtime_state() {
+        for (function, base, runtime) in [(1, 1 << 26, 1 << 27), (7, 1 << 3, 1 << 4)] {
+            for guest_runtime in [0, runtime] {
+                for host_runtime in [0, runtime] {
+                    let guest = kvm_cpuid_entry2 {
+                        function,
+                        ecx: base | guest_runtime,
+                        ..Default::default()
+                    };
+                    let host = kvm_cpuid_entry2 {
+                        ecx: base | host_runtime,
+                        ..guest
+                    };
+                    assert!(feature_subset(&[guest], &[host]).is_ok());
+                }
+            }
+        }
+        // Leaf 1 values captured from a running guest and GET_SUPPORTED_CPUID.
+        let guest = kvm_cpuid_entry2 {
+            function: 1,
+            ecx: 0xfff8_3203,
+            ..Default::default()
+        };
+        let host = kvm_cpuid_entry2 {
+            ecx: 0xf7f8_3203,
+            ..guest
+        };
+        assert!(feature_subset(&[guest], &[host]).is_ok());
+    }
+
+    #[test]
+    fn cpuid_os_enabled_bits_require_recorded_base_features() {
+        for (function, base, runtime, error) in [
+            (1, 1 << 26, 1 << 27, "guest CPUID OSXSAVE requires XSAVE"),
+            (7, 1 << 3, 1 << 4, "guest CPUID OSPKE requires PKU"),
+        ] {
+            let guest = kvm_cpuid_entry2 {
+                function,
+                ecx: runtime,
+                ..Default::default()
+            };
+            for ecx in [0, base, runtime, base | runtime] {
+                let host = kvm_cpuid_entry2 { ecx, ..guest };
+                assert_eq!(
+                    feature_subset(&[guest], &[host]).unwrap_err().to_string(),
+                    error
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cpuid_os_enabled_bits_do_not_hide_missing_host_features() {
+        for (function, base, runtime) in [(1, 1 << 26, 1 << 27), (7, 1 << 3, 1 << 4)] {
+            for guest_runtime in [0, runtime] {
+                let guest = kvm_cpuid_entry2 {
+                    function,
+                    ecx: base | guest_runtime,
+                    ..Default::default()
+                };
+                for ecx in [0, runtime] {
+                    let host = kvm_cpuid_entry2 { ecx, ..guest };
+                    assert_eq!(
+                        feature_subset(&[guest], &[host]).unwrap_err().to_string(),
+                        format!("host lacks CPUID features in leaf {:x?}", (function, 0))
+                    );
+                }
+                for unsupported in [1, 1 << 5] {
+                    let guest = kvm_cpuid_entry2 {
+                        ecx: guest.ecx | unsupported,
+                        ..guest
+                    };
+                    let host = kvm_cpuid_entry2 {
+                        ecx: base | runtime,
+                        ..guest
+                    };
+                    assert!(feature_subset(&[guest], &[host]).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kvm_cpuid_runtime_bits_follow_guest_cr4() -> Result<()> {
+        let kvm = match kvm_ioctls::Kvm::new() {
+            Ok(kvm) => kvm,
+            Err(error) if [libc::ENOENT, libc::EACCES, libc::ENODEV].contains(&error.errno()) => {
+                eprintln!("KVM CPUID runtime regression unavailable: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let supported = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+        let vm = kvm.create_vm()?;
+        let vcpu = vm.create_vcpu(0)?;
+        vcpu.set_cpuid2(&supported)?;
+        let mut sregs = vcpu.get_sregs()?;
+        for (function, base, runtime, cr4, name) in [
+            (1, 1 << 26, 1 << 27, 1 << 18, "XSAVE"),
+            (7, 1 << 3, 1 << 4, 1 << 22, "PKU"),
+        ] {
+            if !supported
+                .as_slice()
+                .iter()
+                .any(|e| (e.function, e.index) == (function, 0) && e.ecx & base != 0)
+            {
+                eprintln!("KVM CPUID runtime {name} branch skipped: host lacks {name}");
+                continue;
+            }
+            for enabled in [false, true, false] {
+                sregs.cr4 = (sregs.cr4 & !cr4) | if enabled { cr4 } else { 0 };
+                vcpu.set_sregs(&sregs)?;
+                let guest = vcpu.get_cpuid2(KVM_MAX_CPUID_ENTRIES)?;
+                let entry = guest
+                    .as_slice()
+                    .iter()
+                    .find(|e| (e.function, e.index) == (function, 0))
+                    .context("guest CPUID feature leaf missing")?;
+                assert_eq!(entry.ecx & runtime != 0, enabled, "{name} runtime bit");
+                feature_subset(guest.as_slice(), supported.as_slice())?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
