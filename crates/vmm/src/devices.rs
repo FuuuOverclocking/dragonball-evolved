@@ -14,7 +14,8 @@ mod tests;
 use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,7 @@ pub struct PlatformRecord {
     pub pm_event_port: u16,
     pub pm_control_port: u16,
     pub pm_timer_port: u16,
+    pub sci_gsi: Gsi,
     pub pit_counter_port: u16,
     pub pit_control_port: u16,
     pub speaker_port: u16,
@@ -113,6 +115,7 @@ impl Default for PlatformRecord {
             pm_event_port: 0x600,
             pm_control_port: 0x604,
             pm_timer_port: 0x608,
+            sci_gsi: Gsi(9),
             pit_counter_port: 0x40,
             pit_control_port: 0x43,
             speaker_port: 0x61,
@@ -308,13 +311,20 @@ impl IrqLines {
     }
 }
 
-impl Drop for IrqLines {
-    fn drop(&mut self) {
-        let sources = *self.sources.lock().unwrap_or_else(|e| e.into_inner());
-        for (index, bits) in sources.into_iter().enumerate() {
-            if bits != 0 {
-                let _ = self.set_line(16 + index as u32, false);
-            }
+/// Deassert authority is separate from the duplicated VM fd. No Drop ioctl:
+/// transferred source handles can close locally without changing target wires.
+struct IrqCleanup {
+    lines: Arc<IrqLines>,
+    pit: Gsi,
+    sci: Gsi,
+}
+
+impl IrqCleanup {
+    fn finish(self, report: &mut DeviceStopReport) {
+        for gsi in [self.pit.0, self.sci.0, 16, 17, 18, 19] {
+            let id = format!("irq:{gsi}");
+            report.capture(&id, self.lines.set_line(gsi, false));
+            report.complete(id);
         }
     }
 }
@@ -326,9 +336,41 @@ enum RunState {
     Stopping,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum StopRequest {
+    Open,
+    Requested,
+}
+
+// Condvar notifications without its mutex can race a waiter. Bounded idle waits
+// close that race; this bounds observation, NEVER cancellation of admitted I/O.
+const CONTROL_POLL: Duration = Duration::from_millis(10);
+
 struct Control {
     state: Mutex<RunState>,
+    stop: AtomicU8,
     wake: Condvar,
+}
+
+impl Control {
+    fn new(state: RunState) -> Self {
+        Self {
+            state: Mutex::new(state),
+            stop: AtomicU8::new(StopRequest::Open as u8),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn request_stop(&self) {
+        self.stop
+            .store(StopRequest::Requested as u8, Ordering::Release);
+        self.wake.notify_all();
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire) == StopRequest::Requested as u8
+    }
 }
 
 struct Route {
@@ -337,6 +379,7 @@ struct Route {
 }
 
 struct Worker {
+    id: DeviceId,
     device: Arc<Mutex<PciDevice>>,
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
@@ -349,6 +392,7 @@ impl Worker {
         memory: MemoryView,
         irq: Arc<IrqLines>,
     ) -> Result<Self> {
+        let id = lock(&device)?.allocation.id.clone();
         let worker_device = device.clone();
         let worker_control = control.clone();
         let thread = thread::Builder::new()
@@ -358,13 +402,14 @@ impl Worker {
                     let Ok(mut state) = worker_control.state.lock() else {
                         break;
                     };
-                    while *state == RunState::Paused {
-                        let Ok(next) = worker_control.wake.wait(state) else {
+                    while *state == RunState::Paused && !worker_control.stopping() {
+                        let Ok((next, _)) = worker_control.wake.wait_timeout(state, CONTROL_POLL)
+                        else {
                             return;
                         };
                         state = next;
                     }
-                    if *state == RunState::Stopping {
+                    if *state == RunState::Stopping || worker_control.stopping() {
                         break;
                     }
                     // Acquire the device while still holding admission. pause first closes
@@ -372,6 +417,9 @@ impl Worker {
                     let Ok(mut device) = worker_device.lock() else {
                         break;
                     };
+                    if worker_control.stopping() {
+                        break;
+                    }
                     drop(state);
                     let view = memory.memory();
                     device.process(&view, &irq);
@@ -379,9 +427,9 @@ impl Worker {
                     let Ok(state) = worker_control.state.lock() else {
                         break;
                     };
-                    if *state == RunState::Running {
+                    if *state == RunState::Running && !worker_control.stopping() {
                         // Periodic polling also observes RX input and descriptors posted without
-                        // notify. The timeout bounds cancellation latency, not guest I/O duration.
+                        // notify. Admitted backend I/O has no cancellation/deadline guarantee.
                         if worker_control
                             .wake
                             .wait_timeout(state, Duration::from_millis(10))
@@ -394,6 +442,7 @@ impl Worker {
             })
             .context("spawn virtio device worker")?;
         Ok(Self {
+            id,
             device,
             control,
             thread: Some(thread),
@@ -410,28 +459,145 @@ impl Worker {
     fn drain(&self) {
         drop(self.device.lock().unwrap_or_else(|e| e.into_inner()));
     }
+
+    fn request_stop(&self) {
+        self.control.request_stop();
+    }
+
+    fn join(&mut self) -> Result<()> {
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("device worker panicked"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // Poison is a local device failure, but must not strand a parked worker.
-        let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
-        *state = RunState::Stopping;
-        drop(state);
-        self.control.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // The actual thread retains device, memory and IRQ fd until it exits.
+        // Dropping JoinHandle detaches, but never cancels an admitted operation.
+        self.request_stop();
+    }
+}
+
+/// Plain stop facts, independent of lifecycle decision types. Identities are
+/// `pit`, `pm`, `console`, `block:<id>`, `irq:<gsi>` and `console-endpoint`.
+/// An identity is completed only when every attempted operation for it succeeded.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeviceStopReport {
+    pub completed: Vec<String>,
+    pub errors: Vec<(String, String)>,
+}
+
+impl DeviceStopReport {
+    fn fail(&mut self, id: &str, error: impl Into<String>) {
+        self.errors.push((id.into(), error.into()));
+    }
+
+    fn capture(&mut self, id: &str, result: Result<()>) {
+        if let Err(error) = result {
+            self.fail(id, format!("{error:#}"));
+        }
+    }
+
+    fn complete(&mut self, id: String) {
+        if !self.errors.iter().any(|(failed, _)| failed == &id) {
+            self.completed.push(id);
         }
     }
 }
 
-/// Concrete device ownership. Field order stops workers before releasing routes/host I/O.
-pub struct Devices {
+fn stop_identity(id: &DeviceId) -> String {
+    match id {
+        DeviceId::Console => "console".into(),
+        DeviceId::Block(id) => format!("block:{id}"),
+    }
+}
+
+/// Cleanup authority, not local fd ownership. Dropping it has no guest-visible
+/// effect. Future handover must move these rights by value, not toggle a flag.
+pub(crate) struct DeviceCleanup {
+    irq: IrqCleanup,
+    endpoints: Vec<console::EndpointCleanup>,
+}
+
+impl DeviceCleanup {
+    /// Blocking cleanup: outer task only, after all dispatch owners quiesced.
+    pub(crate) fn finish(self) -> DeviceStopReport {
+        let mut report = DeviceStopReport::default();
+        self.irq.finish(&mut report);
+        for endpoint in self.endpoints {
+            report.capture("console-endpoint", endpoint.finish().map_err(Into::into));
+        }
+        report.complete("console-endpoint".into());
+        report
+    }
+}
+
+// Only construction uses this guard. Workers are born paused and no bus has
+// escaped, so failed realization can safely clean endpoints and initial wires.
+struct RealizationCleanup(Option<DeviceCleanup>);
+
+impl Drop for RealizationCleanup {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            let _ = cleanup.finish();
+        }
+    }
+}
+
+/// Local resources only. The actual worker closures pin their device, guest
+/// mapping and IRQ fd even if these handles are abandoned during admitted I/O.
+pub(crate) struct DeviceLocalHandles {
     pit: PitWorker,
     workers: Vec<Worker>,
     bus: Arc<IoBus>,
+}
+
+/// An outer task owns this value during stopping. It is not a cancellation token.
+pub(crate) struct DeviceReclaimer {
+    handles: DeviceLocalHandles,
+    cleanup: DeviceCleanup,
+}
+
+impl DeviceReclaimer {
+    /// Blocking close-all -> request-all -> join-all -> flush-all -> cleanup.
+    /// Never call from the runtime main loop. Backend I/O may block indefinitely.
+    pub(crate) fn finish(self) -> DeviceStopReport {
+        let (handles, cleanup) = self.into_local_handles();
+        let mut report = handles.close();
+        let cleaned = cleanup.finish();
+        report.completed.extend(cleaned.completed);
+        report.errors.extend(cleaned.errors);
+        report
+    }
+
+    fn into_local_handles(self) -> (DeviceLocalHandles, DeviceCleanup) {
+        (self.handles, self.cleanup)
+    }
+}
+
+/// Concrete device ownership. A disposal thread is provisioned before returning
+/// the owner: Drop need only send ownership, never spawn, lock admission or join.
+pub struct Devices {
+    owner: Option<DeviceReclaimer>,
+    abandoned: mpsc::Sender<DeviceReclaimer>,
     #[cfg(test)]
     pub(crate) flush_failure: Option<DeviceId>,
+}
+
+impl Drop for Devices {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            owner.handles.request_stop();
+            // The receiver only waits for this one value; it cannot exit while
+            // this sender is live. Even on disconnect, handle Drop only requests
+            // exit and capability Drop never deasserts/unlinks an active owner.
+            let _ = self.abandoned.send(owner);
+        }
+    }
 }
 
 impl Devices {
@@ -477,7 +643,7 @@ impl Devices {
     ) -> Result<Self> {
         validate_map(map)?;
         ensure!(
-            record.version == 3 && record.platform == PlatformRecord::default(),
+            record.version == 4 && record.platform == PlatformRecord::default(),
             "unsupported device snapshot platform/version"
         );
         let allocations = record
@@ -511,8 +677,8 @@ impl Devices {
         saved: Option<&[DeviceRecord]>,
         platform: PlatformRecord,
         platform_state: PlatformState,
-        pm: Pm,
-        pit: Pit,
+        mut pm: Pm,
+        mut pit: Pit,
         initial_state: RunState,
     ) -> Result<Self> {
         let bars: Vec<_> = states.iter().map(|s| s.bar).collect();
@@ -527,6 +693,17 @@ impl Devices {
             "snapshot device identities differ from VM spec"
         );
         let irq = Arc::new(IrqLines::new(vm)?);
+        let mut cleanup = RealizationCleanup(Some(DeviceCleanup {
+            irq: IrqCleanup {
+                lines: irq.clone(),
+                pit: platform.pit_gsi,
+                sci: platform.sci_gsi,
+            },
+            endpoints: Vec::new(),
+        }));
+        let now = Instant::now();
+        pm.pause(now);
+        pit.pause(now);
         let mut workers = Vec::new();
         let mut routes = Vec::new();
         for (index, (allocation, state)) in allocations.iter().zip(states).enumerate() {
@@ -538,7 +715,11 @@ impl Devices {
                         None => ConsoleRecord::default(),
                         _ => anyhow::bail!("console/backend identity mismatch"),
                     };
-                    Backend::Console(Console::open(&spec.console, record)?)
+                    let mut console = Console::open(&spec.console, record)?;
+                    if let Some(endpoint) = console.take_cleanup() {
+                        cleanup.0.as_mut().unwrap().endpoints.push(endpoint);
+                    }
+                    Backend::Console(console)
                 }
                 DeviceId::Block(id) => {
                     let config = spec
@@ -565,10 +746,7 @@ impl Devices {
                 .validate(device.queue_count(), device.features(), &memory.memory())?;
             device.irq(&irq)?;
             let device = Arc::new(Mutex::new(device));
-            let control = Arc::new(Control {
-                state: Mutex::new(initial_state),
-                wake: Condvar::new(),
-            });
+            let control = Arc::new(Control::new(RunState::Paused));
             workers.push(Worker::spawn(
                 device.clone(),
                 control.clone(),
@@ -577,7 +755,7 @@ impl Devices {
             )?);
             routes.push(Route { device, control });
         }
-        let pit = PitWorker::spawn(pit, initial_state, irq.clone(), platform.pit_gsi)?;
+        let pit = PitWorker::spawn(pit, RunState::Paused, irq.clone(), platform.pit_gsi)?;
         let bus = Arc::new(IoBus {
             pit: pit.device.clone(),
             pit_control: pit.control.clone(),
@@ -589,23 +767,201 @@ impl Devices {
             platform_state: Mutex::new(platform_state),
             pm: Mutex::new(pm),
         });
-        Ok(Self {
-            pit,
-            workers,
-            bus,
+        bus.restore_sci_level()?;
+        let owner = DeviceReclaimer {
+            handles: DeviceLocalHandles { pit, workers, bus },
+            cleanup: cleanup.0.take().unwrap(),
+        };
+        let (abandoned, receiver) = mpsc::channel::<DeviceReclaimer>();
+        let disposal = thread::Builder::new()
+            .name("device-reclaimer".into())
+            .spawn(move || {
+                if let Ok(owner) = receiver.recv() {
+                    let _ = owner.finish();
+                }
+            });
+        match disposal {
+            Ok(thread) => drop(thread),
+            Err(error) => {
+                let _ = owner.finish();
+                return Err(error).context("spawn abandoned device reclaimer");
+            }
+        }
+        let mut devices = Self {
+            owner: Some(owner),
+            abandoned,
             #[cfg(test)]
             flush_failure: None,
-        })
+        };
+        if initial_state == RunState::Running
+            && let Err(error) = devices.resume()
+        {
+            let _ = devices.stop();
+            return Err(error);
+        }
+        Ok(devices)
+    }
+
+    fn local(&self) -> &DeviceLocalHandles {
+        &self.owner.as_ref().expect("live device owner").handles
+    }
+
+    fn local_mut(&mut self) -> &mut DeviceLocalHandles {
+        &mut self.owner.as_mut().expect("live device owner").handles
     }
 
     pub fn io_bus(&self) -> Arc<IoBus> {
-        self.bus.clone()
+        self.local().bus.clone()
+    }
+
+    #[allow(dead_code)] // Runtime Running admission is wired by the lifecycle owner.
+    pub fn press_power_button(&mut self) -> Result<()> {
+        self.local().bus.press_power_button()
+    }
+
+    /// Reapply after restoring KVM IRQ context, before opening vCPU admission.
+    #[allow(dead_code)] // Explicit post-IRQ-context replay boundary for runtime.
+    pub fn restore_sci_level(&self) -> Result<()> {
+        self.local().bus.restore_sci_level()
+    }
+
+    /// Blocking outer-task barrier/flush. Even failure closes and drains all
+    /// workers; vCPUs must already be parked. Not a runtime main-loop operation.
+    pub fn pause(&mut self) -> Result<()> {
+        #[cfg(test)]
+        let flush_failure = self.flush_failure.clone();
+        self.local_mut().pause(
+            #[cfg(test)]
+            flush_failure.as_ref(),
+        )
+    }
+
+    /// Outer-task preflight and IRQ publication, before admitting vCPUs.
+    pub fn resume(&mut self) -> Result<()> {
+        self.local_mut().resume()
+    }
+
+    /// Blocking outer-task snapshot capture; retries flush rather than hiding
+    /// a previous pause failure. Requires parked vCPUs and paused devices.
+    pub fn record(&self) -> Result<DevicesRecord> {
+        self.local().record(
+            #[cfg(test)]
+            self.flush_failure.as_ref(),
+        )
+    }
+
+    pub(crate) fn snapshot_file(&self, id: &str) -> Result<std::fs::File> {
+        self.local().snapshot_file(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exit_worker_for_test(&mut self, index: usize) {
+        self.local_mut().exit_worker_for_test(index);
+    }
+
+    /// Transfer the complete stopping owner to a runtime-owned outer task.
+    pub(crate) fn into_reclaimer(mut self) -> DeviceReclaimer {
+        self.owner.take().expect("live device owner")
+    }
+
+    /// Blocking outer-task convenience; vCPUs must already be parked and bus
+    /// dispatch owners released. Errors do not skip later workers/backends.
+    pub fn stop(self) -> DeviceStopReport {
+        self.into_reclaimer().finish()
+    }
+
+    /// Internal mechanism boundary only. The future transfer module must require
+    /// AllQuiesced before calling, and supply real commit proof before moving rights.
+    /// This does NOT implement handover, precopy or cross-process transport.
+    #[allow(dead_code)]
+    pub(crate) fn into_local_handles(self) -> (DeviceLocalHandles, DeviceCleanup) {
+        self.into_reclaimer().into_local_handles()
+    }
+}
+
+impl DeviceLocalHandles {
+    fn request_stop(&self) {
+        self.pit.request_stop();
+        for worker in &self.workers {
+            worker.request_stop();
+        }
+    }
+
+    /// Blocking reclamation with no cleanup authority. An outer task must own
+    /// this value and all vCPU dispatch must be quiesced. Safe for a committed
+    /// source to close local fds without deasserting IRQs or unlinking endpoints.
+    pub(crate) fn close(mut self) -> DeviceStopReport {
+        self.pit.close_admission();
+        for worker in &self.workers {
+            worker.close_admission();
+        }
+        self.request_stop();
+        let mut report = DeviceStopReport::default();
+        report.capture("pit", self.pit.join());
+        for worker in &mut self.workers {
+            let id = stop_identity(&worker.id);
+            report.capture(&id, worker.join());
+        }
+        // Every join is attempted before any flush. Recover poison for teardown
+        // only: report it, but still attempt sync_data on that actual backing fd.
+        for worker in &self.workers {
+            let id = stop_identity(&worker.id);
+            if worker.control.state.is_poisoned() {
+                report.fail(&id, "device admission poisoned");
+            }
+            let device = match worker.device.lock() {
+                Ok(device) => device,
+                Err(error) => {
+                    report.fail(&id, "device synchronization poisoned");
+                    error.into_inner()
+                }
+            };
+            if let Some(fault) = &device.fault {
+                report.fail(&id, format!("device failed: {fault}"));
+            }
+            if let Backend::Block(block) = &device.backend {
+                report.capture(&id, block.flush().context("flush backend on stop"));
+            }
+            report.complete(id);
+        }
+        if self.pit.control.state.is_poisoned() {
+            report.fail("pit", "PIT admission poisoned");
+        }
+        let mut pit = match self.pit.device.lock() {
+            Ok(pit) => pit,
+            Err(error) => {
+                report.fail("pit", "PIT synchronization poisoned");
+                error.into_inner()
+            }
+        };
+        if let Some(fault) = pit.fault() {
+            report.fail("pit", format!("PIT failed: {fault}"));
+        }
+        let now = Instant::now();
+        pit.pause(now);
+        drop(pit);
+        report.complete("pit".into());
+        let mut pm = match self.bus.pm.lock() {
+            Ok(pm) => pm,
+            Err(error) => {
+                report.fail("pm", "PM synchronization poisoned");
+                error.into_inner()
+            }
+        };
+        pm.pause(now);
+        drop(pm);
+        report.complete("pm".into());
+        // External bus clones also pin local fds; runtime must release them as
+        // part of its vCPU barrier. They cannot admit new I/O once stop is requested.
+        drop(self);
+        report
     }
 
     /// Even Err guarantees quiescence: close ALL admission before draining ANY
     /// device, then freeze PM before fallible flush/validation. Poison prevents
     /// snapshot/resume, not the barrier. Caller has already parked every vCPU.
-    pub fn pause(&mut self) -> Result<()> {
+    // Blocking barrier/flush: outer task only.
+    fn pause(&mut self, #[cfg(test)] flush_failure: Option<&DeviceId>) -> Result<()> {
         self.pit.close_admission();
         for worker in &self.workers {
             worker.close_admission();
@@ -625,7 +981,10 @@ impl Devices {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pause(now);
-        self.flush_backends()
+        self.flush_backends(
+            #[cfg(test)]
+            flush_failure,
+        )
     }
 
     /// Hold every admission lock through preflight and commit. No worker can
@@ -634,13 +993,16 @@ impl Devices {
     pub fn resume(&mut self) -> Result<()> {
         let mut pit_admission = lock(&self.pit.control.state)?;
         ensure!(
-            *pit_admission == RunState::Paused,
-            "PIT worker is not paused"
+            *pit_admission == RunState::Paused && !self.pit.control.stopping(),
+            "PIT worker is not paused or is stopping"
         );
         let mut admissions = Vec::new();
         for worker in &self.workers {
             let state = lock(&worker.control.state)?;
-            ensure!(*state == RunState::Paused, "device worker is not paused");
+            ensure!(
+                *state == RunState::Paused && !worker.control.stopping(),
+                "device worker is not paused or is stopping"
+            );
             admissions.push(state);
         }
         let mut pm = lock(&self.bus.pm)?;
@@ -664,6 +1026,11 @@ impl Devices {
             );
             drop(lock(&worker.device)?);
         }
+        // PM remains locked through the ioctl, preventing a late W1C/enable
+        // write from being overwritten by a stale SCI level during replay.
+        self.bus
+            .irq
+            .set_line(self.bus.platform.sci_gsi.0, pm.sci_level())?;
         let now = Instant::now();
         pm.resume(now);
         pit.resume(now);
@@ -682,7 +1049,7 @@ impl Devices {
         Ok(())
     }
 
-    fn flush_backends(&self) -> Result<()> {
+    fn flush_backends(&self, #[cfg(test)] flush_failure: Option<&DeviceId>) -> Result<()> {
         for worker in &self.workers {
             ensure!(
                 *lock(&worker.control.state)? == RunState::Paused,
@@ -691,7 +1058,7 @@ impl Devices {
             let device = lock(&worker.device)?;
             #[cfg(test)]
             ensure!(
-                self.flush_failure.as_ref() != Some(&device.allocation.id),
+                flush_failure != Some(&device.allocation.id),
                 "injected backend flush failure"
             );
             if let Backend::Block(block) = &device.backend {
@@ -740,10 +1107,13 @@ impl Devices {
 
     /// Caller must have parked vCPUs before pausing devices. Refuses a live-worker
     /// record so no request is serialized halfway through backend I/O or used publication.
-    pub fn record(&self) -> Result<DevicesRecord> {
+    fn record(&self, #[cfg(test)] flush_failure: Option<&DeviceId>) -> Result<DevicesRecord> {
         // Retry flush for each snapshot instead of remembering an error flag.
         // A failed pause flush must never silently produce a successful snapshot.
-        self.flush_backends()?;
+        self.flush_backends(
+            #[cfg(test)]
+            flush_failure,
+        )?;
         let mut devices = Vec::new();
         for route in &self.bus.routes {
             let device = lock(&route.device)?;
@@ -759,13 +1129,19 @@ impl Devices {
             });
         }
         Ok(DevicesRecord {
-            version: 3,
+            version: 4,
             platform: self.bus.platform.clone(),
             platform_state: lock(&self.bus.platform_state)?.clone(),
             pm: lock(&self.bus.pm)?.paused_record()?,
             pit: lock(&self.pit.device)?.paused_record()?,
             devices,
         })
+    }
+}
+
+impl Drop for DeviceLocalHandles {
+    fn drop(&mut self) {
+        self.request_stop();
     }
 }
 
@@ -784,18 +1160,38 @@ pub struct IoBus {
 }
 
 impl IoBus {
+    /// Runtime owns Running admission. Injection never waits for guest response;
+    /// even an ioctl failure retains the pending event for retry/replay.
+    #[allow(dead_code)] // Kept separate from runtime admission policy.
+    pub fn press_power_button(&self) -> Result<()> {
+        let mut pm = lock(&self.pm)?;
+        ensure!(!self.pit_control.stopping(), "devices are stopping");
+        let level = pm.press_power_button(Instant::now());
+        self.irq.set_line(self.platform.sci_gsi.0, level)
+    }
+
+    /// Caller has restored the KVM IRQ context and holds vCPU quiescence.
+    pub fn restore_sci_level(&self) -> Result<()> {
+        let pm = lock(&self.pm)?;
+        ensure!(!self.pit_control.stopping(), "devices are stopping");
+        self.irq.set_line(self.platform.sci_gsi.0, pm.sci_level())
+    }
+
     pub fn take_effect(&self) -> Result<Option<BusEffect>> {
         Ok(lock(&self.platform_state)?.pending_effect.take())
     }
 
     pub fn pio_read(&self, port: u16, data: &mut [u8]) -> Result<()> {
         data.fill(0xff);
-        if !valid_width(data.len(), false) {
+        if !valid_width(data.len(), false) || self.pit_control.stopping() {
             return Ok(());
         }
         if let Some(offset) = self.pit_offset(port) {
             if data.len() == 1 {
                 let _admission = lock(&self.pit_control.state)?;
+                if self.pit_control.stopping() {
+                    return Ok(());
+                }
                 data[0] = lock(&self.pit)?.read(offset, Instant::now());
                 self.pit_control.wake.notify_one();
             }
@@ -829,12 +1225,15 @@ impl IoBus {
     }
 
     pub fn pio_write(&self, port: u16, data: &[u8]) -> Result<()> {
-        if !valid_width(data.len(), false) {
+        if !valid_width(data.len(), false) || self.pit_control.stopping() {
             return Ok(());
         }
         if let Some(offset) = self.pit_offset(port) {
             if data.len() == 1 {
                 let _admission = lock(&self.pit_control.state)?;
+                if self.pit_control.stopping() {
+                    return Ok(());
+                }
                 lock(&self.pit)?.write(offset, data[0], Instant::now());
                 self.pit_control.wake.notify_one();
             }
@@ -868,7 +1267,14 @@ impl IoBus {
         } else if let Some(offset) = self.pm_offset(port, data.len()) {
             let effect = {
                 let mut pm = lock(&self.pm)?;
-                pm.write(offset, data, Instant::now())
+                if self.pit_control.stopping() {
+                    return Ok(());
+                }
+                let effect = pm.write(offset, data, Instant::now());
+                // Keep PM locked through publication: concurrent vCPU writes
+                // must not publish an older level after W1C/enable/control.
+                self.irq.set_line(self.platform.sci_gsi.0, pm.sci_level())?;
+                effect
             };
             if let Some(effect) = effect {
                 let mut state = lock(&self.platform_state)?;
@@ -905,7 +1311,7 @@ impl IoBus {
 
     pub fn mmio_read(&self, address: u64, data: &mut [u8]) -> Result<()> {
         data.fill(0xff);
-        if !valid_width(data.len(), true) {
+        if !valid_width(data.len(), true) || self.pit_control.stopping() {
             return Ok(());
         }
         if let Some((bdf, register)) = decode_ecam(address, data.len()) {
@@ -913,6 +1319,9 @@ impl IoBus {
         }
         for route in &self.routes {
             let mut device = lock(&route.device)?;
+            if route.control.stopping() {
+                return Ok(());
+            }
             if mapped(&device.state, address, data.len()) {
                 let offset = address - device.state.bar;
                 device.mmio_read(offset, data);
@@ -924,7 +1333,7 @@ impl IoBus {
     }
 
     pub fn mmio_write(&self, address: u64, data: &[u8]) -> Result<()> {
-        if !valid_width(data.len(), true) {
+        if !valid_width(data.len(), true) || self.pit_control.stopping() {
             return Ok(());
         }
         if let Some((bdf, register)) = decode_ecam(address, data.len()) {
@@ -932,6 +1341,9 @@ impl IoBus {
         }
         for route in &self.routes {
             let mut device = lock(&route.device)?;
+            if route.control.stopping() {
+                return Ok(());
+            }
             if mapped(&device.state, address, data.len()) {
                 let offset = address - device.state.bar;
                 let wake = device.mmio_write(offset, data, &self.memory.memory());
@@ -965,6 +1377,9 @@ impl IoBus {
         let _admission = lock(&self.config_gate)?;
         for (index, route) in self.routes.iter().enumerate() {
             let mut device = lock(&route.device)?;
+            if route.control.stopping() {
+                return Ok(());
+            }
             if device.allocation.bdf != bdf {
                 continue;
             }

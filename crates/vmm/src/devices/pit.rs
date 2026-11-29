@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{Control, Gsi, IrqLines, RunState, lock};
+use super::{CONTROL_POLL, Control, Gsi, IrqLines, RunState, lock};
 
 pub const TIMER_HZ: u32 = 1_193_182;
 const SECOND: u128 = 1_000_000_000;
@@ -593,6 +593,10 @@ impl Pit {
         self.clock = Clock::Running(now);
     }
 
+    pub fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
+    }
+
     pub fn read(&mut self, port: u16, now: Instant) -> u8 {
         self.sync(now);
         self.record.read(port)
@@ -625,10 +629,7 @@ pub(super) struct PitWorker {
 impl PitWorker {
     pub fn spawn(pit: Pit, state: RunState, irq: Arc<IrqLines>, gsi: Gsi) -> Result<Self> {
         let device = Arc::new(Mutex::new(pit));
-        let control = Arc::new(Control {
-            state: Mutex::new(state),
-            wake: std::sync::Condvar::new(),
-        });
+        let control = Arc::new(Control::new(state));
         let worker_device = device.clone();
         let worker_control = control.clone();
         let thread = thread::Builder::new()
@@ -638,18 +639,22 @@ impl PitWorker {
                     let Ok(mut state) = lock(&worker_control.state) else {
                         return;
                     };
-                    while *state == RunState::Paused {
-                        let Ok(next) = worker_control.wake.wait(state) else {
+                    while *state == RunState::Paused && !worker_control.stopping() {
+                        let Ok((next, _)) = worker_control.wake.wait_timeout(state, CONTROL_POLL)
+                        else {
                             return;
                         };
                         state = next;
                     }
-                    if *state == RunState::Stopping {
+                    if *state == RunState::Stopping || worker_control.stopping() {
                         return;
                     }
                     let Ok(mut pit) = lock(&worker_device) else {
                         return;
                     };
+                    if worker_control.stopping() {
+                        return;
+                    }
                     pit.sync(Instant::now());
                     if let Err(error) = pit.publish(&irq, gsi) {
                         pit.fault = Some(format!("{error:#}"));
@@ -657,11 +662,13 @@ impl PitWorker {
                     }
                     let wait = pit.record.wait();
                     drop(pit);
-                    let failed = match wait {
-                        Some(wait) => worker_control.wake.wait_timeout(state, wait).is_err(),
-                        None => worker_control.wake.wait(state).is_err(),
-                    };
-                    if failed {
+                    if worker_control.stopping() {
+                        return;
+                    }
+                    // A lock-free stop notification can precede this wait. Cap only
+                    // idle observation latency, not the duration of KVM_IRQ_LINE.
+                    let wait = wait.unwrap_or(CONTROL_POLL).min(CONTROL_POLL);
+                    if worker_control.wake.wait_timeout(state, wait).is_err() {
                         return;
                     }
                 }
@@ -682,15 +689,25 @@ impl PitWorker {
     pub fn drain(&self) {
         drop(self.device.lock().unwrap_or_else(|e| e.into_inner()));
     }
+
+    pub fn request_stop(&self) {
+        self.control.request_stop();
+    }
+
+    pub fn join(&mut self) -> Result<()> {
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("PIT worker panicked"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PitWorker {
     fn drop(&mut self) {
-        *self.control.state.lock().unwrap_or_else(|e| e.into_inner()) = RunState::Stopping;
-        self.control.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // The actual thread retains Pit and the IRQ fd through publication.
+        self.request_stop();
     }
 }
 

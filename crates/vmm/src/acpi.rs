@@ -139,8 +139,8 @@ fn fadt() -> Vec<u8> {
     put16(&mut bytes, 96, 0xffff); // No C2/C3 support.
     put16(&mut bytes, 98, 0xffff);
     put16(&mut bytes, 109, 1); // Legacy devices present; no i8042.
-    // Control-method power/sleep buttons, 32-bit timer, reset register supported.
-    put32(&mut bytes, 112, (1 << 4) | (1 << 5) | (1 << 8) | (1 << 10));
+    // Fixed power button; no fixed sleep button. 32-bit timer and reset register.
+    put32(&mut bytes, 112, (1 << 5) | (1 << 8) | (1 << 10));
     gas(&mut bytes, 116, 8, 1, RESET_PORT as u64);
     bytes[128] = 6; // Full reset through the chipset reset port.
     bytes[131] = 5; // ACPI minor revision.
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(&bytes[116..120], &[1, 8, 0, 1]);
         assert_eq!(u64_at(&bytes, 120), RESET_PORT as u64);
         assert_eq!(bytes[128], 6);
-        assert_eq!(u32_at(&bytes, 112), 0x530);
+        assert_eq!(u32_at(&bytes, 112), 0x520);
         assert_eq!(checksum(&bytes), 0);
     }
 

@@ -511,7 +511,7 @@ fn console_unix_one_client_output_and_disconnect_reconnect() {
         console.record.input.iter().copied().collect::<Vec<_>>(),
         b"inputagain"
     );
-    drop(console);
+    console.stop().unwrap();
     assert!(!path.0.exists());
 }
 
@@ -557,7 +557,7 @@ fn console_unix_write_shutdown_preserves_output_and_full_close_reconnects() {
         console.record.input.iter().copied().collect::<Vec<_>>(),
         b"reconnected"
     );
-    drop(console);
+    console.stop().unwrap();
     assert!(!path.0.exists());
 }
 
@@ -676,7 +676,7 @@ fn bus_ecam_legacy_bar_conflicts_and_platform_effects() {
         PCI32_START + 0x8000
     );
     let frozen = devices.record().unwrap();
-    assert_eq!(frozen.version, 3);
+    assert_eq!(frozen.version, 4);
     assert_eq!(frozen.platform.pm_event_port, 0x600);
     assert_eq!(frozen.platform.pm_control_port, 0x604);
     assert_eq!(frozen.platform.pm_timer_port, 0x608);
@@ -767,7 +767,7 @@ fn worker_rx_poll_pause_serialize_restore_and_owned_irq_fd() {
     assert_eq!(recorded, decoded);
     drop(client);
     drop(bus);
-    drop(devices);
+    assert!(devices.stop().errors.is_empty());
     let mut restored = Devices::restore(&decoded, &spec, &vm, memory.view(), &map).unwrap();
     let restored_record = restored.record().unwrap();
     assert_eq!(restored_record, decoded);
@@ -775,7 +775,7 @@ fn worker_rx_poll_pause_serialize_restore_and_owned_irq_fd() {
     restored.resume().unwrap();
     restored.pause().unwrap();
     // The duplicate, rather than a pointer to VmFd, remains valid after the caller drops it.
-    let lines = restored.bus.irq.clone();
+    let lines = restored.local().bus.irq.clone();
     let allocation = restored.record().unwrap().devices[0].allocation.clone();
     drop(vm);
     lines.update(&allocation, true).unwrap();
@@ -830,7 +830,7 @@ fn snapshot_backing_file_requires_pause_and_tracks_identity_after_reordered_repl
     devices.pause()?;
     let mut record = devices.record()?;
     record.devices.reverse();
-    drop(devices);
+    assert!(devices.stop().errors.is_empty());
     let mut restored = Devices::restore(&record, &spec, &vm, memory.view(), &map)?;
     assert_eq!(
         restored.record()?.devices[0].allocation.id,
@@ -898,7 +898,7 @@ fn worker_block_read_used_irq_bar_overlap_and_device_fault_reset() {
     let mut isr = [0];
     bus.mmio_read(bar + ISR, &mut isr).unwrap();
     assert_eq!(isr[0], 1);
-    assert_eq!(lock(&devices.bus.irq.sources).unwrap()[1], 0);
+    assert_eq!(lock(&devices.local().bus.irq.sources).unwrap()[1], 0);
     // A cyclic descriptor fails only this device and does not publish an invalid used entry.
     devices.pause().unwrap();
     descriptor(&ram, q.desc, 3, 0x5000, 512, 1, 3);
@@ -934,7 +934,7 @@ fn pause_drop_with_unread_socket_output_and_stalled_rx_is_bounded() {
     let q = ring();
     descriptor(&ram, q.desc, 0, 0x100000, 1 << 20, 0, 0);
     publish(&ram, &q, 0);
-    activate(&devices.bus, 1, PCI32_START, &q, 1);
+    activate(&devices.local().bus, 1, PCI32_START, &q, 1);
     wait_until(|| word(&ram, q.used + 2) == 1);
     let start = Instant::now();
     devices.pause().unwrap();
@@ -942,7 +942,7 @@ fn pause_drop_with_unread_socket_output_and_stalled_rx_is_bounded() {
     assert!(
         matches!(&recorded.devices[0].backend, BackendRecord::Console(c) if c.output.len() <= console::BUFFER_LIMIT)
     );
-    drop(devices);
+    assert!(devices.stop().errors.is_empty());
     assert!(start.elapsed() < Duration::from_secs(2));
     drop(client);
     assert!(!path.0.exists());
@@ -987,7 +987,7 @@ fn console_stdio_open_does_not_change_inherited_descriptor_flags() {
     assert_eq!(unsafe { libc::fcntl(0, libc::F_GETFL) }, before_in);
     // SAFETY: same live standard descriptors; no ownership transfer or mutation.
     assert_eq!(unsafe { libc::fcntl(1, libc::F_GETFL) }, before_out);
-    drop(console);
+    console.stop().unwrap();
 }
 
 #[test]
@@ -1008,7 +1008,7 @@ fn restore_rejects_backend_identity_and_resource_corruption() {
     let mut devices = Devices::new(&spec, &vm, memory.view(), &map).unwrap();
     devices.pause().unwrap();
     let original = devices.record().unwrap();
-    drop(devices);
+    assert!(devices.stop().errors.is_empty());
     for case in 0..11 {
         let mut bad = original.clone();
         match case {
@@ -1065,11 +1065,14 @@ fn flush_failure_still_quiesces_every_worker_and_late_resume_failure_is_atomic()
             .to_string()
             .contains("flush failure")
     );
-    for worker in &devices.workers {
+    for worker in &devices.local().workers {
         assert_eq!(*lock(&worker.control.state).unwrap(), RunState::Paused);
         drop(lock(&worker.device).unwrap());
     }
-    let frozen = lock(&devices.bus.pm).unwrap().paused_record().unwrap();
+    let frozen = lock(&devices.local().bus.pm)
+        .unwrap()
+        .paused_record()
+        .unwrap();
     assert!(
         devices.record().is_err(),
         "snapshot must retry the failed flush"
@@ -1100,7 +1103,7 @@ fn flush_failure_still_quiesces_every_worker_and_late_resume_failure_is_atomic()
             .to_string()
             .contains("worker has exited")
     );
-    for worker in &devices.workers {
+    for worker in &devices.local().workers {
         assert_eq!(*lock(&worker.control.state).unwrap(), RunState::Paused);
     }
     assert_eq!(devices.record().unwrap(), recorded);
@@ -1123,7 +1126,7 @@ fn poisoned_first_worker_does_not_bypass_later_worker_barriers() {
     vm.create_irq_chip().unwrap();
     let (map, memory) = realized_memory(&vm, &spec);
     let mut devices = Devices::new(&spec, &vm, memory.view(), &map).unwrap();
-    let device = devices.workers[0].device.clone();
+    let device = devices.local().workers[0].device.clone();
     assert!(
         std::panic::catch_unwind(|| {
             let _guard = device.lock().unwrap();
@@ -1132,18 +1135,23 @@ fn poisoned_first_worker_does_not_bypass_later_worker_barriers() {
         .is_err()
     );
     assert!(devices.pause().is_err());
-    for worker in &devices.workers {
+    for worker in &devices.local().workers {
         assert_eq!(*lock(&worker.control.state).unwrap(), RunState::Paused);
         drop(worker.device.lock().unwrap_or_else(|e| e.into_inner()));
     }
-    assert!(lock(&devices.bus.pm).unwrap().paused_record().is_ok());
+    assert!(
+        lock(&devices.local().bus.pm)
+            .unwrap()
+            .paused_record()
+            .is_ok()
+    );
     assert!(
         devices.record().is_err(),
         "poisoned state must not be serialized"
     );
     assert!(devices.resume().is_err());
     assert_eq!(
-        *lock(&devices.workers[1].control.state).unwrap(),
+        *lock(&devices.local().workers[1].control.state).unwrap(),
         RunState::Paused
     );
 }
@@ -1579,7 +1587,7 @@ fn pit_worker_exit_poison_and_drop_preserve_all_device_barriers() {
         let mut devices = Devices::new(&spec(&path), &vm, memory.view(), &map).unwrap();
         devices.pause().unwrap();
         if poison {
-            let pit = devices.pit.device.clone();
+            let pit = devices.local().pit.device.clone();
             assert!(
                 std::panic::catch_unwind(|| {
                     let _guard = pit.lock().unwrap();
@@ -1590,18 +1598,31 @@ fn pit_worker_exit_poison_and_drop_preserve_all_device_barriers() {
             assert!(devices.pause().is_err());
             assert!(devices.record().is_err());
         } else {
-            *lock(&devices.pit.control.state).unwrap() = RunState::Stopping;
-            devices.pit.control.wake.notify_all();
-            devices.pit.thread.take().unwrap().join().unwrap();
-            *lock(&devices.pit.control.state).unwrap() = RunState::Paused;
+            *lock(&devices.local().pit.control.state).unwrap() = RunState::Stopping;
+            devices.local().pit.control.wake.notify_all();
+            devices
+                .local_mut()
+                .pit
+                .thread
+                .take()
+                .unwrap()
+                .join()
+                .unwrap();
+            *lock(&devices.local().pit.control.state).unwrap() = RunState::Paused;
         }
         assert!(devices.resume().is_err());
-        for worker in &devices.workers {
+        for worker in &devices.local().workers {
             assert_eq!(*lock(&worker.control.state).unwrap(), RunState::Paused);
         }
-        assert!(lock(&devices.bus.pm).unwrap().paused_record().is_ok());
+        assert!(
+            lock(&devices.local().bus.pm)
+                .unwrap()
+                .paused_record()
+                .is_ok()
+        );
         let start = Instant::now();
-        drop(devices);
+        let stopped = devices.stop();
+        assert_eq!(stopped.errors.iter().any(|(id, _)| id == "pit"), poison);
         assert!(start.elapsed() < Duration::from_secs(1));
         assert!(!path.0.exists());
     }

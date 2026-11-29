@@ -74,6 +74,8 @@ impl Block {
         Ok(self.file.try_clone()?)
     }
 
+    /// Blocking backend I/O. Lifecycle callers must run this on an outer task,
+    /// never the main event loop; a stop request cannot cancel sync_data.
     pub fn flush(&self) -> Result<()> {
         if !self.record.read_only {
             self.file.sync_data()?;

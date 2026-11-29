@@ -11,6 +11,10 @@ use super::BusEffect;
 pub const TIMER_HZ: u32 = 3_579_545;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 const SCI_EN: u16 = 1;
+const PWRBTN_STS: u16 = 1 << 8;
+// Only the fixed power button is implemented. Reserved/unimplemented events
+// retained in a record must not raise SCI merely because the guest enabled them.
+const FIXED_EVENT_MASK: u16 = PWRBTN_STS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PmRecord {
@@ -36,6 +40,19 @@ impl Default for PmRecord {
 }
 
 impl PmRecord {
+    /// Pure, idempotent event injection; neither guest time nor fractional ticks change.
+    #[allow(dead_code)] // Used by the forthcoming runtime power-button entrypoint.
+    pub fn press_power_button(&self) -> Self {
+        Self {
+            event_status: self.event_status | PWRBTN_STS,
+            ..self.clone()
+        }
+    }
+
+    pub fn sci_level(&self) -> bool {
+        self.control & SCI_EN != 0 && self.event_status & self.event_enable & FIXED_EVENT_MASK != 0
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(self.control & SCI_EN != 0, "PM SCI_EN must remain set");
         ensure!(
@@ -101,7 +118,7 @@ impl PmRecord {
                 return (next, Some(BusEffect::PowerOff));
             }
         }
-        // The timer is read-only. Baseline hardware generates no PM events.
+        // The timer is read-only. Power-button status remains pending until W1C.
         (next, None)
     }
 }
@@ -163,6 +180,19 @@ impl Pm {
         if matches!(self.clock, Clock::Paused) {
             self.clock = Clock::Running(now);
         }
+    }
+
+    pub fn sci_level(&self) -> bool {
+        self.record.sci_level()
+    }
+
+    #[allow(dead_code)] // Shell mechanism; runtime supplies Running admission.
+    pub fn press_power_button(&mut self, now: Instant) -> bool {
+        self.record = self.record(now).press_power_button();
+        if matches!(self.clock, Clock::Running(_)) {
+            self.clock = Clock::Running(now);
+        }
+        self.sci_level()
     }
 
     pub fn read(&self, offset: u16, data: &mut [u8], now: Instant) {

@@ -37,6 +37,7 @@ impl ConsoleRecord {
 pub(super) struct Console {
     pub record: ConsoleRecord,
     host: Host,
+    cleanup: Option<EndpointCleanup>,
 }
 
 pub(super) enum Host {
@@ -49,8 +50,6 @@ pub(super) enum Host {
     Unix {
         listener: UnixListener,
         client: Option<UnixClient>,
-        path: PathBuf,
-        identity: (u64, u64),
     },
     #[cfg(test)]
     Detached,
@@ -66,15 +65,23 @@ enum ReadState {
     ReadClosed,
 }
 
-impl Drop for Host {
-    fn drop(&mut self) {
-        if let Self::Unix { path, identity, .. } = self {
-            // Never unlink a replacement socket belonging to somebody else.
-            if let Ok(metadata) = std::fs::symlink_metadata(&path)
-                && (metadata.dev(), metadata.ino()) == *identity
-            {
-                let _ = std::fs::remove_file(path);
+/// Endpoint ownership, independent of listener/client fd ownership. Dropping
+/// this value discards authority without unlinking; only explicit cleanup does I/O.
+pub(super) struct EndpointCleanup {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl EndpointCleanup {
+    pub fn finish(self) -> io::Result<()> {
+        // Never unlink a replacement socket belonging to somebody else.
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(metadata) if (metadata.dev(), metadata.ino()) == self.identity => {
+                std::fs::remove_file(self.path)
             }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }
@@ -82,6 +89,7 @@ impl Drop for Host {
 impl Console {
     pub fn open(config: &ConsoleConfig, record: ConsoleRecord) -> Result<Self> {
         record.validate()?;
+        let mut cleanup = None;
         let host = match config {
             ConsoleConfig::Stdio => {
                 // Opening proc fd links creates independent open descriptions. Do not set
@@ -104,19 +112,26 @@ impl Console {
             ConsoleConfig::Unix(path) => {
                 let listener = UnixListener::bind(path)?;
                 let metadata = std::fs::symlink_metadata(path)?;
-                let host = Host::Unix {
-                    listener,
-                    client: None,
+                let endpoint = EndpointCleanup {
                     path: path.clone(),
                     identity: (metadata.dev(), metadata.ino()),
                 };
-                if let Host::Unix { listener, .. } = &host {
-                    listener.set_nonblocking(true)?;
+                if let Err(error) = listener.set_nonblocking(true) {
+                    let _ = endpoint.finish();
+                    return Err(error.into());
                 }
-                host
+                cleanup = Some(endpoint);
+                Host::Unix {
+                    listener,
+                    client: None,
+                }
             }
         };
-        Ok(Self { record, host })
+        Ok(Self {
+            record,
+            host,
+            cleanup,
+        })
     }
 
     #[cfg(test)]
@@ -124,7 +139,22 @@ impl Console {
         Self {
             record: ConsoleRecord::default(),
             host: Host::Detached,
+            cleanup: None,
         }
+    }
+
+    pub fn take_cleanup(&mut self) -> Option<EndpointCleanup> {
+        self.cleanup.take()
+    }
+
+    #[cfg(test)]
+    pub fn stop(mut self) -> io::Result<()> {
+        let cleanup = self.take_cleanup();
+        drop(self);
+        if let Some(cleanup) = cleanup {
+            cleanup.finish()?;
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> Vec<u8> {
