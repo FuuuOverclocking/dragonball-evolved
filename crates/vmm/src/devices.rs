@@ -311,8 +311,7 @@ impl IrqLines {
     }
 }
 
-/// Deassert authority is separate from the duplicated VM fd. No Drop ioctl:
-/// transferred source handles can close locally without changing target wires.
+/// Transferred source handles must not deassert target IRQ wires on Drop.
 struct IrqCleanup {
     lines: Arc<IrqLines>,
     pit: Gsi,
@@ -482,8 +481,6 @@ impl Drop for Worker {
     }
 }
 
-/// Plain stop facts, independent of lifecycle decision types. Identities are
-/// `pit`, `pm`, `console`, `block:<id>`, `irq:<gsi>` and `console-endpoint`.
 /// An identity is completed only when every attempted operation for it succeeded.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DeviceStopReport {
@@ -493,6 +490,7 @@ pub struct DeviceStopReport {
 
 impl DeviceStopReport {
     fn fail(&mut self, id: &str, error: impl Into<String>) {
+        self.completed.retain(|completed| completed != id);
         self.errors.push((id.into(), error.into()));
     }
 
@@ -516,8 +514,7 @@ fn stop_identity(id: &DeviceId) -> String {
     }
 }
 
-/// Cleanup authority, not local fd ownership. Dropping it has no guest-visible
-/// effect. Future handover must move these rights by value, not toggle a flag.
+/// Cleanup rights move by value so dropping local handles cannot affect the guest.
 pub(crate) struct DeviceCleanup {
     irq: IrqCleanup,
     endpoints: Vec<console::EndpointCleanup>,
@@ -548,8 +545,7 @@ impl Drop for RealizationCleanup {
     }
 }
 
-/// Local resources only. The actual worker closures pin their device, guest
-/// mapping and IRQ fd even if these handles are abandoned during admitted I/O.
+/// Worker closures retain their resources until admitted I/O completes.
 pub(crate) struct DeviceLocalHandles {
     pit: PitWorker,
     workers: Vec<Worker>,
@@ -563,11 +559,19 @@ pub(crate) struct DeviceReclaimer {
 }
 
 impl DeviceReclaimer {
-    /// Blocking close-all -> request-all -> join-all -> flush-all -> cleanup.
-    /// Never call from the runtime main loop. Backend I/O may block indefinitely.
+    /// Backend I/O may block indefinitely, so reclamation belongs on an outer task.
     pub(crate) fn finish(self) -> DeviceStopReport {
-        let (handles, cleanup) = self.into_local_handles();
-        let mut report = handles.close();
+        let (mut handles, cleanup) = self.into_local_handles();
+        let mut report = handles.stop_local_execution();
+        // Recover poison for teardown so every backend still gets a flush attempt.
+        for worker in &handles.workers {
+            let id = stop_identity(&worker.id);
+            let device = worker.device.lock().unwrap_or_else(|e| e.into_inner());
+            if let Backend::Block(block) = &device.backend {
+                report.capture(&id, block.flush().context("flush backend on stop"));
+            }
+        }
+        drop(handles);
         let cleaned = cleanup.finish();
         report.completed.extend(cleaned.completed);
         report.errors.extend(cleaned.errors);
@@ -579,8 +583,7 @@ impl DeviceReclaimer {
     }
 }
 
-/// Concrete device ownership. A disposal thread is provisioned before returning
-/// the owner: Drop need only send ownership, never spawn, lock admission or join.
+/// A pre-provisioned disposal thread keeps Drop from blocking the runtime.
 pub struct Devices {
     owner: Option<DeviceReclaimer>,
     abandoned: mpsc::Sender<DeviceReclaimer>,
@@ -825,8 +828,7 @@ impl Devices {
         self.local().bus.restore_sci_level()
     }
 
-    /// Blocking outer-task barrier/flush. Even failure closes and drains all
-    /// workers; vCPUs must already be parked. Not a runtime main-loop operation.
+    /// Park vCPUs first so the barrier can drain all workers, even on failure.
     pub fn pause(&mut self) -> Result<()> {
         #[cfg(test)]
         let flush_failure = self.flush_failure.clone();
@@ -841,8 +843,7 @@ impl Devices {
         self.local_mut().resume()
     }
 
-    /// Blocking outer-task snapshot capture; retries flush rather than hiding
-    /// a previous pause failure. Requires parked vCPUs and paused devices.
+    /// Retry flush so a previous pause failure cannot yield a successful snapshot.
     pub fn record(&self) -> Result<DevicesRecord> {
         self.local().record(
             #[cfg(test)]
@@ -864,15 +865,12 @@ impl Devices {
         self.owner.take().expect("live device owner")
     }
 
-    /// Blocking outer-task convenience; vCPUs must already be parked and bus
-    /// dispatch owners released. Errors do not skip later workers/backends.
+    /// Park vCPUs and release bus owners first; backend I/O can block indefinitely.
     pub fn stop(self) -> DeviceStopReport {
         self.into_reclaimer().finish()
     }
 
-    /// Internal mechanism boundary only. The future transfer module must require
-    /// AllQuiesced before calling, and supply real commit proof before moving rights.
-    /// This does NOT implement handover, precopy or cross-process transport.
+    /// Transfer requires AllQuiesced and commit proof before moving cleanup rights.
     #[allow(dead_code)]
     pub(crate) fn into_local_handles(self) -> (DeviceLocalHandles, DeviceCleanup) {
         self.into_reclaimer().into_local_handles()
@@ -887,10 +885,16 @@ impl DeviceLocalHandles {
         }
     }
 
-    /// Blocking reclamation with no cleanup authority. An outer task must own
-    /// this value and all vCPU dispatch must be quiesced. Safe for a committed
-    /// source to close local fds without deasserting IRQs or unlinking endpoints.
+    /// A committed source must close local resources without touching transferred backends.
     pub(crate) fn close(mut self) -> DeviceStopReport {
+        let report = self.stop_local_execution();
+        // External bus clones also pin local fds; runtime must release them as
+        // part of its vCPU barrier. They cannot admit new I/O once stop is requested.
+        drop(self);
+        report
+    }
+
+    fn stop_local_execution(&mut self) -> DeviceStopReport {
         self.pit.close_admission();
         for worker in &self.workers {
             worker.close_admission();
@@ -902,8 +906,6 @@ impl DeviceLocalHandles {
             let id = stop_identity(&worker.id);
             report.capture(&id, worker.join());
         }
-        // Every join is attempted before any flush. Recover poison for teardown
-        // only: report it, but still attempt sync_data on that actual backing fd.
         for worker in &self.workers {
             let id = stop_identity(&worker.id);
             if worker.control.state.is_poisoned() {
@@ -918,9 +920,6 @@ impl DeviceLocalHandles {
             };
             if let Some(fault) = &device.fault {
                 report.fail(&id, format!("device failed: {fault}"));
-            }
-            if let Backend::Block(block) = &device.backend {
-                report.capture(&id, block.flush().context("flush backend on stop"));
             }
             report.complete(id);
         }
@@ -951,9 +950,6 @@ impl DeviceLocalHandles {
         pm.pause(now);
         drop(pm);
         report.complete("pm".into());
-        // External bus clones also pin local fds; runtime must release them as
-        // part of its vCPU barrier. They cannot admit new I/O once stop is requested.
-        drop(self);
         report
     }
 
@@ -1160,9 +1156,7 @@ pub struct IoBus {
 }
 
 impl IoBus {
-    /// Runtime owns Running admission. Injection never waits for guest response;
-    /// even an ioctl failure retains the pending event for retry/replay.
-    #[allow(dead_code)] // Kept separate from runtime admission policy.
+    /// Retain the pending event on ioctl failure so publication can be retried.
     pub fn press_power_button(&self) -> Result<()> {
         let mut pm = lock(&self.pm)?;
         ensure!(!self.pit_control.stopping(), "devices are stopping");
