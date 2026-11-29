@@ -920,7 +920,7 @@ mod tests {
         );
         expect_errno(
             libc::SYS_ioctl,
-            [0, libc::TIOCSTI as u64, 0, 0, 0, 0],
+            [0, u64::from(libc::TIOCSTI as u32), 0, 0, 0, 0],
             libc::EPERM,
         );
         expect_errno(
@@ -1123,7 +1123,14 @@ mod tests {
         assert_eq!(result, 0);
         expect_errno(
             libc::SYS_ioctl,
-            [slave.as_raw_fd() as u64, libc::TIOCSTI as u64, 0, 0, 0, 0],
+            [
+                slave.as_raw_fd() as u64,
+                u64::from(libc::TIOCSTI as u32),
+                0,
+                0,
+                0,
+                0,
+            ],
             libc::EPERM,
         );
     }

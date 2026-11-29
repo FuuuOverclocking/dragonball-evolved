@@ -454,13 +454,6 @@ impl VcpuHandle {
         self.shared.wake.notify_one();
         rx.recv().context("vCPU state reply disconnected")?
     }
-
-    pub fn join(mut self) {
-        self.exit();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 impl Drop for VcpuHandle {
     fn drop(&mut self) {
@@ -587,9 +580,10 @@ fn worker(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    use super::*;
 
     #[test]
     fn snapshot_apic_id_respects_platform_range() {
@@ -767,7 +761,7 @@ mod tests {
             vm.get_irqchip(&mut chip)?;
             chips.push(chip);
         }
-        handle.join();
+        drop(handle);
         drop(vm);
         let restored_vm = kvm.create_vm()?;
         restored_vm.create_irq_chip()?;
@@ -842,7 +836,7 @@ mod tests {
                 Err(error) => return Err(anyhow!("restored stop timeout: {error}")),
             }
         }
-        restored.join();
+        drop(restored);
         drop(restored_vm);
         drop(restored_memory);
         Ok(())

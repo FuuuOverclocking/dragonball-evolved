@@ -205,8 +205,9 @@ pub struct AllParked(());
 pub struct AllExited(());
 
 pub mod rules {
-    use super::{ConfigEdit, Op};
     use api::lifecycle::SnapshotConfig;
+
+    use super::{ConfigEdit, Op};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Rejection {

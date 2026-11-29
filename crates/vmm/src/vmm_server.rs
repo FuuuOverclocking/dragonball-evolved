@@ -1,16 +1,14 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use api::{ApiError, ApiResult, RawVmmOp, Reply, VmmOp, VmmRequest};
-use std::collections::BTreeMap;
-
-use crate::ProcessContext;
-use crate::lifecycle::{ConfigEdit, Input, Machine, Op, Replies, RequestId};
 use tokio::sync::mpsc;
 
-use crate::VmmExitStatus;
+use crate::lifecycle::{ConfigEdit, Input, Machine, Op, Replies, RequestId};
+use crate::{ProcessContext, VmmExitStatus};
 
 /// The vmm thread's end of the request channel.
 pub(crate) struct VmmServer {
@@ -112,11 +110,12 @@ impl VmmServer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::lifecycle::{ConfigDraft, Phase};
     use api::instance_info::GetInstanceInfo;
     use api::lifecycle::{Pause, RestoreSnapshot, SaveSnapshot, SnapshotConfig};
     use api::logger::{LoggerConfig, UpdateLogger};
+
+    use super::*;
+    use crate::lifecycle::{ConfigDraft, Phase};
 
     fn context() -> Option<ProcessContext> {
         let kvm_ctx = match crate::KvmContext::from_dev_path("/dev/kvm") {

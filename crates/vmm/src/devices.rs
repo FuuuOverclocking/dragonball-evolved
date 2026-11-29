@@ -18,22 +18,19 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use block::Block;
+pub use block::BlockRecord;
+use console::Console;
+pub use console::ConsoleRecord;
 use kvm_ioctls::VmFd;
+pub use pci::PciRecord;
+use pci::{BAR_SIZE, Backend, PciDevice};
+use pm::Pm;
+pub use pm::PmRecord;
 use serde::{Deserialize, Serialize};
 
 use crate::lifecycle::VmSpec;
 use crate::memory::{AddressMap, MemoryView, WindowKind};
-
-pub use block::BlockRecord;
-pub use console::ConsoleRecord;
-pub use pci::PciRecord;
-pub use pm::PmRecord;
-pub use queue::QueueRecord;
-
-use block::Block;
-use console::Console;
-use pci::{BAR_SIZE, Backend, PciDevice};
-use pm::Pm;
 
 pub const PCI32_START: u64 = 0xc000_0000;
 pub const PCI32_END: u64 = 0xe000_0000;
@@ -420,7 +417,6 @@ impl Drop for Worker {
 pub struct Devices {
     workers: Vec<Worker>,
     bus: Arc<IoBus>,
-    allocations: Vec<Allocation>,
     #[cfg(test)]
     pub(crate) flush_failure: Option<DeviceId>,
 }
@@ -577,7 +573,6 @@ impl Devices {
         Ok(Self {
             workers,
             bus,
-            allocations,
             #[cfg(test)]
             flush_failure: None,
         })
@@ -585,12 +580,6 @@ impl Devices {
 
     pub fn io_bus(&self) -> Arc<IoBus> {
         self.bus.clone()
-    }
-
-    /// Available to ACPI generation and runtime root-disk selection. On restore these
-    /// are the original grants, not the possibly relocated guest BAR register values.
-    pub fn allocations(&self) -> &[Allocation] {
-        &self.allocations
     }
 
     /// Even Err guarantees quiescence: close ALL admission before draining ANY
@@ -896,14 +885,14 @@ impl IoBus {
                 continue;
             }
             let mut allow_bar = true;
-            if let Some(proposed) = device.proposed_bar(register, data) {
-                if proposed != u32::MAX {
-                    let base = u64::from(proposed & !(BAR_SIZE as u32 - 1));
-                    allow_bar = valid_bar(base);
-                    for (other, other_route) in self.routes.iter().enumerate() {
-                        if index != other && overlap(base, lock(&other_route.device)?.state.bar) {
-                            allow_bar = false;
-                        }
+            if let Some(proposed) = device.proposed_bar(register, data)
+                && proposed != u32::MAX
+            {
+                let base = u64::from(proposed & !(BAR_SIZE as u32 - 1));
+                allow_bar = valid_bar(base);
+                for (other, other_route) in self.routes.iter().enumerate() {
+                    if index != other && overlap(base, lock(&other_route.device)?.state.bar) {
+                        allow_bar = false;
                     }
                 }
             }

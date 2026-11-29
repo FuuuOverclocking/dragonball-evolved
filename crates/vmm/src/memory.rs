@@ -1145,9 +1145,10 @@ impl GuestMemory {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use kvm_ioctls::Kvm;
     use vm_memory::{Bytes, GuestMemoryBackend};
+
+    use super::*;
 
     fn range(start: u64, len: u64) -> GpaRange {
         GpaRange::new(GuestAddress(start), len).unwrap()

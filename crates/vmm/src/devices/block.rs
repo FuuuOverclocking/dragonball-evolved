@@ -132,7 +132,7 @@ impl Block {
                 let offset = sector.checked_mul(512);
                 let end = offset.and_then(|o| o.checked_add(total as u64));
                 let capacity = self.record.capacity_sectors.checked_mul(512);
-                if total % 512 != 0
+                if !total.is_multiple_of(512)
                     || end.is_none()
                     || capacity.is_none()
                     || end > capacity

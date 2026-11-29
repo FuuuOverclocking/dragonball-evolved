@@ -423,7 +423,7 @@ pub fn save(vm: &Vm<state::Paused>, config: &SnapshotConfig, ctx: &ProcessContex
         let mut ram = Vec::new();
         let mut offset = 0u64;
         let mut buffer = vec![0; CHUNK];
-        for region in layout.regions().into_iter().cloned() {
+        for region in layout.regions().cloned() {
             let len = region.range.len().get();
             ram.push(RamExtent {
                 region,

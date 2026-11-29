@@ -441,7 +441,7 @@ fn parse_elf(image: &[u8]) -> Result<ElfImage> {
     }
     let mut segments = Vec::new();
     let mut entry = None;
-    for ph in image[headers].chunks_exact(56) {
+    for ph in image[headers].as_chunks::<56>().0 {
         let kind = u32_at(ph, 0);
         if kind != 1 && kind != 4 {
             continue;
@@ -680,7 +680,7 @@ pub fn configure_vcpu(
             && entry < FOUR_GIB
             && start_info > 0
             && start_info < FOUR_GIB
-            && start_info % 4 == 0,
+            && start_info.is_multiple_of(4),
         "PVH entry/start_info must be valid 32-bit physical addresses"
     );
     let mut cpuid = kvm
@@ -1284,9 +1284,8 @@ mod tests {
 
     // These tests use the real memory planner and its replay protocol.
     mod planning_tests {
-        use crate::memory::{MapRequest, PhysBits, RamSize};
-
         use super::*;
+        use crate::memory::{MapRequest, PhysBits, RamSize};
 
         fn map(mib: u32) -> (AddressMap, MemoryLayout) {
             let map = AddressMap::plan(

@@ -70,10 +70,10 @@ impl Drop for Host {
     fn drop(&mut self) {
         if let Self::Unix { path, identity, .. } = self {
             // Never unlink a replacement socket belonging to somebody else.
-            if let Ok(metadata) = std::fs::symlink_metadata(&path) {
-                if (metadata.dev(), metadata.ino()) == *identity {
-                    let _ = std::fs::remove_file(path);
-                }
+            if let Ok(metadata) = std::fs::symlink_metadata(&path)
+                && (metadata.dev(), metadata.ino()) == *identity
+            {
+                let _ = std::fs::remove_file(path);
             }
         }
     }

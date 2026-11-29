@@ -1,9 +1,6 @@
 //! Pure phase rules and convergence, wrapped in an owning typestate VM.
 
 mod decision;
-pub use crate::vcpu::VcpuHandle;
-pub use decision::*;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -13,6 +10,7 @@ use api::boot::BootConfig;
 use api::disk::DiskConfig;
 use api::machine::ConsoleConfig;
 use api::{ApiError, ApiResult};
+pub use decision::*;
 use kvm_ioctls::Cap;
 use tokio::sync::mpsc;
 
@@ -23,6 +21,7 @@ use crate::memory::{
     AddressMap, Backing, GuestMemory, MapRequest, MemoryLayout, PhysBits, RamSize,
 };
 use crate::snapshot::RestoredDisks;
+pub use crate::vcpu::VcpuHandle;
 use crate::vcpu::{IoExit, StateCapabilities, VcpuRecord};
 
 pub type VmmExitStatus = Result<()>;
@@ -289,16 +288,13 @@ pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> Result<Vm<state::Built>> {
     // Declaration order on startup matters too. If a subsequent step fails,
     // drop the VM fd before mappings (registered slots still reference them).
     let vm_fd = create_vm(ctx)?;
-    let memory = match GuestMemory::realize(
+    let memory = GuestMemory::realize(
         &vm_fd,
         map.clone(),
         boot.ledger().clone(),
         &layout,
         &Backing::AnonymousPrivate,
-    ) {
-        Ok(memory) => memory,
-        Err(error) => return Err(error),
-    };
+    )?;
     // Wrap all realized resources immediately to retain ordered teardown even
     // if loading boot images or device construction fails.
     let build_resources = (|| -> Result<_> {
@@ -318,7 +314,7 @@ pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> Result<Vm<state::Built>> {
                 fds.push((VcpuId(id), fd));
             }
             let caps = StateCapabilities::discover(&ctx.kvm_ctx.fd)?;
-            Ok(spawn_vcpus(fds, &devices, &caps)?)
+            spawn_vcpus(fds, &devices, &caps)
         })();
         match fds {
             Ok(vcpus) => Ok((vcpus, devices)),
@@ -503,12 +499,11 @@ impl Machine {
         // Retain already observed exits before entering Stopping. Otherwise an
         // unexpected Exited report would start waiting for a second Exited
         // report that can never arrive.
-        if let Input::Vcpu(id, VcpuReport::Exited) = &input {
-            if let Some(vcpus) = self.vcpus_mut() {
-                if vcpus.handles.contains_key(id) {
-                    vcpus.exited.insert(*id);
-                }
-            }
+        if let Input::Vcpu(id, VcpuReport::Exited) = &input
+            && let Some(vcpus) = self.vcpus_mut()
+            && vcpus.handles.contains_key(id)
+        {
+            vcpus.exited.insert(*id);
         }
         match input {
             Input::Op(id, op) => self.operation(id, op, ctx),
@@ -810,8 +805,9 @@ mod tests {
     }
 
     fn parked_fixture() -> (ProcessContext, Vm<state::Pausing>, TestFiles) {
-        use crate::memory::GpaLedger;
         use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::memory::GpaLedger;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir().join(format!(
             "dragonball-lifecycle-{}-{}",

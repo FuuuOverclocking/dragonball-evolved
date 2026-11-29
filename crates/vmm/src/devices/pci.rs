@@ -373,10 +373,10 @@ impl PciDevice {
     }
 
     pub fn process(&mut self, memory: &GuestMemoryMmap, lines: &IrqLines) {
-        if let Backend::Console(console) = &mut self.backend {
-            if let Err(e) = console.poll_host() {
-                self.fail(e);
-            }
+        if let Backend::Console(console) = &mut self.backend
+            && let Err(e) = console.poll_host()
+        {
+            self.fail(e);
         }
         if self.state.status & (DRIVER_OK | FEATURES_OK | FAILED | NEEDS_RESET)
             == DRIVER_OK | FEATURES_OK
@@ -402,10 +402,10 @@ impl PciDevice {
                 }
             }
         }
-        if let Backend::Console(console) = &mut self.backend {
-            if let Err(e) = console.poll_host() {
-                self.fail(e);
-            }
+        if let Backend::Console(console) = &mut self.backend
+            && let Err(e) = console.poll_host()
+        {
+            self.fail(e);
         }
         if let Err(e) = self.irq(lines) {
             self.fault = Some(e.to_string());

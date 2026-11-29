@@ -13,7 +13,7 @@ use kvm_ioctls::Kvm;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use super::pci::{DRIVER_OK, FEATURES_OK, ISR, NEEDS_RESET, NOTIFY, VERSION_1, next_status};
-use super::queue::{Chain, Descriptor};
+use super::queue::{Chain, Descriptor, QueueRecord};
 use super::*;
 
 fn ram() -> GuestMemoryMmap {
@@ -518,10 +518,15 @@ fn console_unix_one_client_output_and_disconnect_reconnect() {
 #[test]
 fn console_unix_write_shutdown_preserves_output_and_full_close_reconnects() {
     let path = TempPath::new("sock");
-    let mut console =
-        Console::open(&ConsoleConfig::Unix(path.0.clone()), ConsoleRecord::default()).unwrap();
+    let mut console = Console::open(
+        &ConsoleConfig::Unix(path.0.clone()),
+        ConsoleRecord::default(),
+    )
+    .unwrap();
     let mut client = UnixStream::connect(&path.0).unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     console.poll_host().unwrap();
 
     client.shutdown(std::net::Shutdown::Write).unwrap();
@@ -751,13 +756,14 @@ fn worker_rx_poll_pause_serialize_restore_and_owned_irq_fd() {
     drop(bus);
     drop(devices);
     let mut restored = Devices::restore(&decoded, &spec, &vm, memory.view(), &map).unwrap();
-    assert_eq!(restored.record().unwrap(), decoded);
-    assert_eq!(restored.allocations()[0].bdf.device, 5);
+    let restored_record = restored.record().unwrap();
+    assert_eq!(restored_record, decoded);
+    assert_eq!(restored_record.devices[0].allocation.bdf.device, 5);
     restored.resume().unwrap();
     restored.pause().unwrap();
     // The duplicate, rather than a pointer to VmFd, remains valid after the caller drops it.
     let lines = restored.bus.irq.clone();
-    let allocation = restored.allocations()[0].clone();
+    let allocation = restored.record().unwrap().devices[0].allocation.clone();
     drop(vm);
     lines.update(&allocation, true).unwrap();
     lines.update(&allocation, false).unwrap();
@@ -814,7 +820,7 @@ fn snapshot_backing_file_requires_pause_and_tracks_identity_after_reordered_repl
     drop(devices);
     let mut restored = Devices::restore(&record, &spec, &vm, memory.view(), &map)?;
     assert_eq!(
-        restored.allocations()[0].id,
+        restored.record()?.devices[0].allocation.id,
         DeviceId::Block("second".into())
     );
     let replacement = TempPath::new("replacement.raw");
