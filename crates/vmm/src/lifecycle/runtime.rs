@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as blocking};
 use std::time::{Duration, Instant};
@@ -13,11 +13,6 @@ use crate::snapshot::{Preparation, SnapshotLeaseEnded};
 
 pub(crate) enum RunningGuest {
     Resident(Machine<state::Running>),
-    Signalling {
-        task: TaskScene,
-        waiters: Vec<RequestId>,
-        deferred: Vec<(RequestId, Op)>,
-    },
 }
 pub(crate) enum Guest {
     Running(RunningGuest),
@@ -25,6 +20,11 @@ pub(crate) enum Guest {
     Busy(Busy),
 }
 pub(crate) enum Busy {
+    WaitingDomains {
+        resources: Resources,
+        epoch: OperationEpoch,
+        waiters: Vec<RequestId>,
+    },
     Transition {
         kind: BusyKind,
         task: TaskScene,
@@ -97,6 +97,7 @@ impl Vmm {
             Self::Owned { guest } => Phase::Owned(match guest {
                 Guest::Running(_) => GuestPhase::Running,
                 Guest::Paused(_) => GuestPhase::Paused,
+                Guest::Busy(Busy::WaitingDomains { .. }) => GuestPhase::Busy(BusyKind::Pausing),
                 Guest::Busy(Busy::Transition { kind, .. }) => GuestPhase::Busy(*kind),
                 Guest::Busy(Busy::SnapshotWriter { .. }) => {
                     GuestPhase::Busy(BusyKind::Snapshotting)
@@ -130,7 +131,7 @@ enum Completion {
     Imported(Result<Machine<state::Paused>>),
     Paused(Result<(Machine<state::Paused>, Result<()>), (Resources, anyhow::Error)>),
     Resumed(Result<Machine<state::Running>, (Machine<state::Paused>, anyhow::Error)>),
-    Signalled(Machine<state::Running>, Result<()>),
+    Signalled(Result<()>),
     SnapshotPrepared(Preparation),
     SnapshotWritten(Result<()>, SnapshotLeaseEnded),
     Reclaimed(ExitFacts, Option<AllExited>),
@@ -158,6 +159,13 @@ pub(crate) enum LoopControl {
     Exit(ExitFacts),
 }
 
+struct PendingSignal {
+    machine: MachineId,
+    reply: Option<RequestId>,
+    // Only the off-loop reclaimer may wait on this fence; it owns no VM resources.
+    fence: Option<blocking::Receiver<()>>,
+}
+
 pub(crate) struct Runtime {
     pub(crate) vmm: Vmm,
     ctx: Arc<ProcessContext>,
@@ -170,6 +178,7 @@ pub(crate) struct Runtime {
     retention_rx: mpsc::UnboundedReceiver<RetainedScene>,
     reports: Option<mpsc::UnboundedReceiver<(VcpuId, VcpuReport)>>,
     deadline: Option<(OperationEpoch, Instant)>,
+    pending_signals: BTreeMap<u64, PendingSignal>,
     replies: Replies,
 }
 fn api_error(error: impl std::fmt::Display) -> ApiResult<()> {
@@ -199,6 +208,7 @@ impl Runtime {
             retention_rx,
             reports: None,
             deadline: None,
+            pending_signals: BTreeMap::new(),
             replies: Vec::new(),
         }
     }
@@ -288,7 +298,7 @@ impl Runtime {
         }
     }
     pub(crate) fn operation(&mut self, id: RequestId, op: Op) -> LoopControl {
-        let action = match rules::admit(self.vmm.phase(), op.clone()) {
+        let action = match rules::admit(self.vmm.phase(), op) {
             Ok(action) => action,
             Err(error) => {
                 self.replies
@@ -296,14 +306,6 @@ impl Runtime {
                 return LoopControl::Continue;
             }
         };
-        if let Vmm::Owned {
-            guest: Guest::Running(RunningGuest::Signalling { deferred, .. }),
-        } = &mut self.vmm
-            && !matches!(action, rules::Action::BeginStopping(_))
-        {
-            deferred.push((id, op));
-            return LoopControl::Continue;
-        }
         let current = std::mem::replace(&mut self.vmm, Vmm::Configuring(Default::default()));
         match (current, action) {
             (Vmm::Configuring(draft), rules::Action::Edit(edit)) => {
@@ -396,15 +398,36 @@ impl Runtime {
                     }
                 }
                 self.pause_deadline(task.epoch);
-                let epoch = task.epoch;
-                self.spawn(epoch, move || {
-                    Completion::Paused(machine.into_resources().quiesce(epoch))
-                });
+                let resources = machine.into_resources();
+                if self.has_signals(resources.id) {
+                    self.vmm = Vmm::Owned {
+                        guest: Guest::Busy(Busy::WaitingDomains {
+                            resources,
+                            epoch: task.epoch,
+                            waiters: vec![id],
+                        }),
+                    };
+                } else {
+                    self.begin_quiesce(resources, task.epoch, vec![id]);
+                }
+            }
+            (
+                Vmm::Owned {
+                    guest:
+                        Guest::Busy(Busy::WaitingDomains {
+                            resources,
+                            epoch,
+                            mut waiters,
+                        }),
+                },
+                rules::Action::JoinPause,
+            ) => {
+                waiters.push(id);
                 self.vmm = Vmm::Owned {
-                    guest: Guest::Busy(Busy::Transition {
-                        kind: BusyKind::Pausing,
-                        task,
-                        waiters: vec![id],
+                    guest: Guest::Busy(Busy::WaitingDomains {
+                        resources,
+                        epoch,
+                        waiters,
                     }),
                 };
             }
@@ -458,21 +481,42 @@ impl Runtime {
             }
             (
                 Vmm::Owned {
-                    guest: Guest::Running(RunningGuest::Resident(mut machine)),
+                    guest: Guest::Running(RunningGuest::Resident(machine)),
                 },
                 rules::Action::PressPowerButton,
             ) => {
-                let task = self.ticket(&machine);
-                self.spawn(task.epoch, move || {
-                    let result = machine.resources.devices.press_power_button();
-                    Completion::Signalled(machine, result)
+                let epoch = self.epoch();
+                let bus = machine.resources.devices.io_bus();
+                let (done, fence) = blocking::channel();
+                self.pending_signals.insert(
+                    epoch.0,
+                    PendingSignal {
+                        machine: machine.resources.id,
+                        reply: Some(id),
+                        fence: Some(fence),
+                    },
+                );
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    // Drop the narrow bus capability, including on panic, before
+                    // allowing a stopping owner to release memory and VM fds.
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            bus.press_power_button()
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!("power-button injection task panicked"))
+                        });
+                    // Enqueue the domain completion before releasing the fence,
+                    // so reclamation cannot overtake its pending-request tracking.
+                    let _ = tx.send(TaskEvent {
+                        epoch,
+                        completion: Completion::Signalled(result),
+                    });
+                    let _ = done.send(());
                 });
                 self.vmm = Vmm::Owned {
-                    guest: Guest::Running(RunningGuest::Signalling {
-                        task,
-                        waiters: vec![id],
-                        deferred: Vec::new(),
-                    }),
+                    guest: Guest::Running(RunningGuest::Resident(machine)),
                 };
             }
             (current, rules::Action::BeginStopping(trigger) | rules::Action::Exit(trigger)) => {
@@ -504,6 +548,65 @@ impl Runtime {
         }
         LoopControl::Continue
     }
+    fn has_signals(&self, machine: MachineId) -> bool {
+        self.pending_signals
+            .values()
+            .any(|signal| signal.machine == machine)
+    }
+    fn signal_completed(&mut self, epoch: OperationEpoch, result: Result<()>) -> LoopControl {
+        let Some(signal) = self.pending_signals.remove(&epoch.0) else {
+            return LoopControl::Continue;
+        };
+        if let Some(id) = signal.reply {
+            self.replies.push((
+                id,
+                result.map_err(|error| ApiError::msg(format!("{error:#}"))),
+            ));
+        }
+        let ready = matches!(&self.vmm,
+            Vmm::Owned { guest: Guest::Busy(Busy::WaitingDomains { resources, .. }) }
+                if resources.id == signal.machine && !self.has_signals(signal.machine));
+        if ready {
+            let current = std::mem::replace(&mut self.vmm, Vmm::Configuring(Default::default()));
+            if let Vmm::Owned {
+                guest:
+                    Guest::Busy(Busy::WaitingDomains {
+                        resources,
+                        epoch,
+                        waiters,
+                    }),
+            } = current
+            {
+                self.begin_quiesce(resources, epoch, waiters);
+            } else {
+                self.vmm = current;
+            }
+        }
+        LoopControl::Continue
+    }
+    fn begin_quiesce(
+        &mut self,
+        resources: Resources,
+        epoch: OperationEpoch,
+        waiters: Vec<RequestId>,
+    ) {
+        // All accepted PM jobs have ended. Only quiesce can produce AllQuiesced;
+        // retaining the admission epoch also retains the original pause budget.
+        resources.set_task_epoch(epoch);
+        let task = TaskScene {
+            epoch,
+            machine: Some(resources.id),
+            stops: Some(resources.stop_handle()),
+        };
+        self.spawn(epoch, move || Completion::Paused(resources.quiesce(epoch)));
+        self.vmm = Vmm::Owned {
+            guest: Guest::Busy(Busy::Transition {
+                kind: BusyKind::Pausing,
+                task,
+                waiters,
+            }),
+        };
+    }
     fn begin_resume(&mut self, machine: Machine<state::Paused>, waiters: Vec<RequestId>) {
         let task = self.ticket(&machine);
         self.pause_deadline(task.epoch);
@@ -517,6 +620,11 @@ impl Runtime {
         };
     }
     fn scene(&mut self, current: Vmm, stopping: bool) -> Scene {
+        for signal in self.pending_signals.values_mut() {
+            if let Some(id) = signal.reply.take() {
+                interrupted(vec![id], &mut self.replies);
+            }
+        }
         match current {
             Vmm::Configuring(_) => Scene::Empty,
             Vmm::Importing(import) => {
@@ -528,17 +636,11 @@ impl Runtime {
                     Scene::Resident(machine.into_resources())
                 }
                 Guest::Paused(machine) => Scene::Resident(machine.into_resources()),
-                Guest::Running(RunningGuest::Signalling {
-                    task,
-                    waiters,
-                    deferred,
+                Guest::Busy(Busy::WaitingDomains {
+                    resources, waiters, ..
                 }) => {
                     interrupted(waiters, &mut self.replies);
-                    interrupted(
-                        deferred.into_iter().map(|(id, _)| id).collect(),
-                        &mut self.replies,
-                    );
-                    Scene::Pending(task)
+                    Scene::Resident(resources)
                 }
                 Guest::Busy(Busy::Transition { task, waiters, .. }) => {
                     interrupted(waiters, &mut self.replies);
@@ -587,7 +689,18 @@ impl Runtime {
             stops: Some(resources.stop_handle()),
         };
         task.stop();
+        let fences: Vec<_> = self
+            .pending_signals
+            .values_mut()
+            .filter(|signal| signal.machine == resources.id)
+            .filter_map(|signal| signal.fence.take())
+            .collect();
         self.spawn(task.epoch, move || {
+            // Stop admission was closed before waiting. Queued PM jobs reject,
+            // and an uncancellable in-flight ioctl keeps the sole owner here.
+            for fence in fences {
+                let _ = fence.recv();
+            }
             let (facts, proof) = resources.reclaim(task.epoch);
             Completion::Reclaimed(facts, proof)
         });
@@ -679,9 +792,10 @@ impl Runtime {
                 guest: Guest::Busy(Busy::SnapshotWriter { machine, .. }),
             } => machine.resources.vcpus.handles.contains_key(&id),
             Vmm::Owned {
-                guest:
-                    Guest::Busy(Busy::Transition { task, .. })
-                    | Guest::Running(RunningGuest::Signalling { task, .. }),
+                guest: Guest::Busy(Busy::WaitingDomains { resources, .. }),
+            } => resources.vcpus.handles.contains_key(&id),
+            Vmm::Owned {
+                guest: Guest::Busy(Busy::Transition { task, .. }),
             } => task
                 .stops
                 .as_ref()
@@ -750,6 +864,26 @@ impl Runtime {
         })
     }
     pub(crate) fn completed(&mut self, event: TaskEvent) -> LoopControl {
+        // Domain jobs never replace the resident scene or share its task epoch.
+        // Process their replies even while pausing, stopping or diagnostically held.
+        let event = match event {
+            TaskEvent {
+                epoch,
+                completion: Completion::Signalled(result),
+            } => {
+                return self.signal_completed(epoch, result);
+            }
+            TaskEvent {
+                epoch,
+                completion: Completion::TaskPanicked,
+            } if self.pending_signals.contains_key(&epoch.0) => {
+                return self.signal_completed(
+                    epoch,
+                    Err(anyhow::anyhow!("power-button injection task panicked")),
+                );
+            }
+            event => event,
+        };
         let event = match event {
             TaskEvent {
                 epoch,
@@ -757,9 +891,7 @@ impl Runtime {
             } => {
                 let task = match &self.vmm {
                     Vmm::Owned {
-                        guest:
-                            Guest::Busy(Busy::Transition { task, .. })
-                            | Guest::Running(RunningGuest::Signalling { task, .. }),
+                        guest: Guest::Busy(Busy::Transition { task, .. }),
                     } => Some(task),
                     Vmm::Stopping(Stopping {
                         scene: Scene::Pending(task),
@@ -799,8 +931,7 @@ impl Runtime {
                 Vmm::Importing(import) => import.task.epoch == event.epoch,
                 Vmm::Owned {
                     guest:
-                        Guest::Busy(Busy::Transition { task, .. } | Busy::SnapshotWriter { task, .. })
-                        | Guest::Running(RunningGuest::Signalling { task, .. }),
+                        Guest::Busy(Busy::Transition { task, .. } | Busy::SnapshotWriter { task, .. }),
                 } => task.epoch == event.epoch,
                 Vmm::Stopping(stop) => {
                     matches!(&stop.scene, Scene::Pending(task) if task.epoch == event.epoch)
@@ -1011,36 +1142,6 @@ impl Runtime {
                 LoopControl::Continue
             }
             Vmm::Owned {
-                guest:
-                    Guest::Running(RunningGuest::Signalling {
-                        task,
-                        waiters,
-                        deferred,
-                    }),
-            } if task.epoch == event.epoch => {
-                let Completion::Signalled(machine, result) = event.completion else {
-                    unreachable!()
-                };
-                for id in waiters {
-                    self.replies.push((
-                        id,
-                        result
-                            .as_ref()
-                            .map(|_| ())
-                            .map_err(|error| ApiError::msg(format!("{error:#}"))),
-                    ));
-                }
-                self.vmm = Vmm::Owned {
-                    guest: Guest::Running(RunningGuest::Resident(machine)),
-                };
-                for (id, op) in deferred {
-                    if let LoopControl::Exit(facts) = self.operation(id, op) {
-                        return LoopControl::Exit(facts);
-                    }
-                }
-                LoopControl::Continue
-            }
-            Vmm::Owned {
                 guest: Guest::Busy(Busy::Transition { task, waiters, .. }),
             } if task.epoch == event.epoch => {
                 self.deadline = None;
@@ -1232,13 +1333,13 @@ fn returned_resources(completion: Completion) -> (Option<Resources>, ExitFacts) 
             };
             (Some(resources), facts)
         }
-        Completion::Resumed(Ok(machine)) | Completion::Signalled(machine, _) => {
-            (Some(machine.into_resources()), ExitFacts::default())
-        }
+        Completion::Resumed(Ok(machine)) => (Some(machine.into_resources()), ExitFacts::default()),
         Completion::Resumed(Err((machine, _))) => {
             (Some(machine.into_resources()), ExitFacts::default())
         }
-        Completion::SnapshotWritten(_, _) => (None, ExitFacts::default()),
+        Completion::Signalled(_) | Completion::SnapshotWritten(_, _) => {
+            (None, ExitFacts::default())
+        }
         Completion::SceneReturned(resources) => (Some(resources), ExitFacts::default()),
         Completion::RecoveredPanic(resources) => (
             Some(resources),
