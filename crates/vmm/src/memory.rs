@@ -2118,10 +2118,10 @@ mod tests {
             current.write_slice(&[0x5a], hotplug.range.start()).unwrap();
             current.write_slice(&[0], last).unwrap();
             for (address, entry) in [
-                (PAGE_SIZE, 2 * PAGE_SIZE | 3),
-                (2 * PAGE_SIZE, 3 * PAGE_SIZE | 3),
+                (PAGE_SIZE, (2 * PAGE_SIZE) | 3),
+                (2 * PAGE_SIZE, (3 * PAGE_SIZE) | 3),
                 (3 * PAGE_SIZE, 0x83),
-                (3 * PAGE_SIZE + 8, 4 * PAGE_SIZE | 3),
+                (3 * PAGE_SIZE + 8, (4 * PAGE_SIZE) | 3),
                 (4 * PAGE_SIZE, hotplug.range.start().0 | 3),
                 (4 * PAGE_SIZE + 8, (hotplug.range.start().0 + PAGE_SIZE) | 3),
             ] {
