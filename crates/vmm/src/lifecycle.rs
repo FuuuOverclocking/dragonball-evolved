@@ -20,7 +20,7 @@ use crate::devices::Devices;
 use crate::memory::{
     AddressMap, Backing, GuestMemory, MapRequest, MemoryLayout, PhysBits, RamSize,
 };
-use crate::snapshot::RestoredDisks;
+use crate::snapshot::{RestoredDisks, Timers};
 pub use crate::vcpu::VcpuHandle;
 use crate::vcpu::{IoExit, StateCapabilities, VcpuRecord};
 
@@ -193,6 +193,7 @@ pub struct Vm<S> {
     pub(crate) memory: GuestMemory,
     pub(crate) spec: VmSpec,
     pub(crate) restored_disks: Option<crate::snapshot::RestoredDisks>,
+    pub(crate) timers: Timers,
     _state: PhantomData<S>,
 }
 impl<S> Vm<S> {
@@ -204,6 +205,7 @@ impl<S> Vm<S> {
             memory: self.memory,
             spec: self.spec,
             restored_disks: self.restored_disks,
+            timers: self.timers,
             _state: PhantomData,
         }
     }
@@ -332,6 +334,7 @@ pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> Result<Vm<state::Built>> {
             memory,
             spec: spec.clone(),
             restored_disks: None,
+            timers: Timers::InPlace,
             _state: PhantomData,
         }),
         Err(error) => {
@@ -371,17 +374,28 @@ impl Vm<state::Pausing> {
     }
 }
 impl Vm<state::Paused> {
-    pub fn resume(self) -> Vm<state::Running> {
+    fn run(self) -> Vm<state::Running> {
         for handle in self.vcpus.handles.values() {
             handle.run();
         }
         self.cast()
     }
     fn thaw_devices(&mut self) -> Result<()> {
-        self.devices.resume()
+        // Keep device admission closed across LAPIC GET/SET to avoid overwriting delivered IRQs.
+        self.timers.arm_lapics(&self.vcpus)?;
+        self.devices.resume()?;
+        if let Err(error) = self.timers.arm_pit(&self.vm_fd) {
+            return match self.devices.pause() {
+                Ok(()) => Err(error),
+                Err(freeze) => {
+                    Err(error.context(format!("device refreeze also failed: {freeze:#}")))
+                }
+            };
+        }
+        Ok(())
     }
     pub fn save_snapshot(
-        &self,
+        &mut self,
         config: &api::lifecycle::SnapshotConfig,
         ctx: &ProcessContext,
     ) -> Result<()> {
@@ -394,6 +408,7 @@ impl Vm<state::Paused> {
         memory: GuestMemory,
         spec: VmSpec,
         restored_disks: RestoredDisks,
+        timers: Timers,
     ) -> Self {
         Self {
             vcpus,
@@ -402,6 +417,7 @@ impl Vm<state::Paused> {
             memory,
             spec,
             restored_disks: Some(restored_disks),
+            timers,
             _state: PhantomData,
         }
     }
@@ -587,7 +603,7 @@ impl Machine {
             },
             Self::Paused(mut vm) => match rules::paused(&op) {
                 rules::FromPaused::Resume => match vm.thaw_devices() {
-                    Ok(()) => (Self::Running(vm.resume()), Ok(())),
+                    Ok(()) => (Self::Running(vm.run()), Ok(())),
                     // Device resume preflights every worker before opening any
                     // admission. A local failure leaves both devices and vCPUs parked.
                     Err(error) => (Self::Paused(vm), operation_error(error)),
@@ -796,11 +812,13 @@ mod tests {
     struct TestFiles {
         console: std::path::PathBuf,
         disk: std::path::PathBuf,
+        snapshots: std::path::PathBuf,
     }
     impl Drop for TestFiles {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.console);
             let _ = std::fs::remove_file(&self.disk);
+            let _ = std::fs::remove_dir_all(&self.snapshots);
         }
     }
 
@@ -817,7 +835,9 @@ mod tests {
         let files = TestFiles {
             console: base.with_extension("sock"),
             disk: base.with_extension("raw"),
+            snapshots: base.with_extension("snapshots"),
         };
+        std::fs::create_dir(&files.snapshots).unwrap();
         std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -876,6 +896,7 @@ mod tests {
             memory,
             spec,
             restored_disks: None,
+            timers: Timers::InPlace,
             _state: PhantomData,
         };
         (ctx, vm, files)
@@ -927,6 +948,163 @@ mod tests {
         };
         assert_eq!(vm.vcpus.records().unwrap().len(), 2);
         assert_eq!(vm.devices.record().unwrap(), saved);
+    }
+
+    fn set_timer_register(record: &mut VcpuRecord, offset: usize, value: u32) {
+        for (slot, byte) in record.lapic.regs[offset..offset + 4]
+            .iter_mut()
+            .zip(value.to_le_bytes())
+        {
+            *slot = byte as i8;
+        }
+    }
+
+    fn timer_register(record: &VcpuRecord, offset: usize) -> u32 {
+        u32::from_le_bytes(std::array::from_fn(|i| record.lapic.regs[offset + i] as u8))
+    }
+
+    #[test]
+    fn kvm_restored_paused_resave_retains_deferred_count_and_pit_obligations() -> Result<()> {
+        let (ctx, mut vm, files) = parked_fixture();
+        vm.devices.pause()?;
+        let mut record = vm.vcpus.records()?.remove(0);
+        set_timer_register(&mut record, 0x320, 0x40);
+        set_timer_register(&mut record, 0x380, 4_000_000_000);
+        set_timer_register(&mut record, 0x390, 4_000_000_000);
+        let timer = crate::vcpu::LapicTimer::from_record(&record)?;
+        vm.vcpus.handles[&VcpuId(0)].arm_timer(timer)?;
+        let mut pit = vm.vm_fd.get_pit2()?;
+        pit.flags = 0;
+        pit.channels[0].mode = 3;
+        pit.channels[0].count = 60_000;
+        vm.vm_fd.set_pit2(&pit)?;
+        let first = api::lifecycle::SnapshotConfig {
+            path: files.snapshots.join("first"),
+        };
+        let second = api::lifecycle::SnapshotConfig {
+            path: files.snapshots.join("second"),
+        };
+        let mut source = vm.cast::<state::Paused>();
+        source.save_snapshot(&first, &ctx)?;
+        assert_eq!(source.vm_fd.get_pit2()?.flags, 0);
+        assert!(matches!(source.timers, Timers::InPlace));
+        let manifest: crate::snapshot::Manifest =
+            serde_json::from_reader(std::fs::File::open(first.path.join("manifest.json"))?)?;
+        let original_timer = crate::vcpu::LapicTimer::from_record(&manifest.vcpus[0])?;
+        drop(source);
+        let mut restored = crate::snapshot::restore(&first, &ctx)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            restored
+                .vcpus
+                .records()?
+                .iter()
+                .all(|record| timer_register(record, 0x380) == 0)
+        );
+        assert_ne!(
+            restored.vm_fd.get_pit2()?.flags & kvm_bindings::KVM_PIT_FLAGS_HPET_LEGACY,
+            0
+        );
+        restored.save_snapshot(&second, &ctx)?;
+        let manifest: crate::snapshot::Manifest =
+            serde_json::from_reader(std::fs::File::open(second.path.join("manifest.json"))?)?;
+        assert_eq!(
+            crate::vcpu::LapicTimer::from_record(&manifest.vcpus[0])?,
+            original_timer
+        );
+        assert_eq!(manifest.pit.flags, 0);
+        assert_eq!(manifest.pit.channels[0].mode, 3);
+        restored.thaw_devices()?;
+        assert!(matches!(restored.timers, Timers::InPlace));
+        assert!(timer_register(&restored.vcpus.records()?[0], 0x380) > 0);
+        assert_eq!(restored.vm_fd.get_pit2()?.flags, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_partial_timer_arm_failure_keeps_retry_ownership_and_devices_paused() -> Result<()> {
+        let (_ctx, mut vm, _files) = parked_fixture();
+        vm.devices.pause()?;
+        let saved_devices = vm.devices.record()?;
+        let mut records = vm.vcpus.records()?;
+        set_timer_register(&mut records[0], 0x320, 0x40);
+        set_timer_register(&mut records[0], 0x380, 4_000_000_000);
+        set_timer_register(&mut records[0], 0x390, 4_000_000_000);
+        set_timer_register(&mut records[1], 0x320, 0x40 | (2 << 17));
+        for entry in &mut records[1].msrs {
+            if entry.index == 0x10 {
+                entry.data = 0;
+            }
+            if entry.index == 0x6e0 {
+                entry.data = u64::MAX;
+            }
+        }
+        let mut pit = vm.vm_fd.get_pit2()?;
+        pit.channels[0].mode = 0xff;
+        vm.timers = Timers::Deferred {
+            pit,
+            lapics: records
+                .iter()
+                .map(|record| Ok((record.id, crate::vcpu::LapicTimer::from_record(record)?)))
+                .collect::<Result<_>>()?,
+        };
+        let mut vm = vm.cast::<state::Paused>();
+        for _ in 0..2 {
+            let error = vm.thaw_devices().unwrap_err();
+            assert!(format!("{error:#}").contains("TSC deadline overflow"));
+            let paused_devices = vm.devices.record()?;
+            assert_eq!(paused_devices.devices, saved_devices.devices);
+            assert_eq!(paused_devices, vm.devices.record()?);
+            let Timers::Deferred { lapics, .. } = &vm.timers else {
+                panic!("lost retry capability")
+            };
+            assert_eq!(lapics.keys().copied().collect::<Vec<_>>(), [VcpuId(1)]);
+            assert_eq!(vm.vcpus.records()?.len(), 2);
+        }
+        for entry in &mut records[1].msrs {
+            if entry.index == 0x6e0 {
+                entry.data = 0;
+            }
+        }
+        let Timers::Deferred { lapics, .. } = &mut vm.timers else {
+            unreachable!()
+        };
+        lapics.insert(
+            VcpuId(1),
+            crate::vcpu::LapicTimer::from_record(&records[1])?,
+        );
+        vm.thaw_devices()?;
+        assert!(matches!(vm.timers, Timers::InPlace));
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_save_rejection_does_not_leave_source_pit_stopped() -> Result<()> {
+        let (ctx, mut vm, files) = parked_fixture();
+        vm.devices.pause()?;
+        let mut record = vm.vcpus.records()?.remove(0);
+        set_timer_register(&mut record, 0x320, 0x40);
+        set_timer_register(&mut record, 0x380, 1);
+        set_timer_register(&mut record, 0x390, 1);
+        vm.vcpus.handles[&VcpuId(0)].arm_timer(crate::vcpu::LapicTimer::from_record(&record)?)?;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let mut pit = vm.vm_fd.get_pit2()?;
+        pit.flags = 0;
+        pit.channels[0].mode = 3;
+        pit.channels[0].count = 60_000;
+        vm.vm_fd.set_pit2(&pit)?;
+        let mut vm = vm.cast::<state::Paused>();
+        let config = api::lifecycle::SnapshotConfig {
+            path: files.snapshots.join("rejected"),
+        };
+        let error = vm.save_snapshot(&config, &ctx).unwrap_err();
+        assert!(format!("{error:#}").contains("ambiguous LAPIC count one-shot"));
+        assert!(!config.path.exists());
+        assert_eq!(vm.vm_fd.get_pit2()?.flags, 0);
+        assert!(matches!(vm.timers, Timers::InPlace));
+        assert_eq!(vm.vcpus.records()?.len(), 2);
+        vm.thaw_devices()?;
+        Ok(())
     }
 
     #[test]

@@ -79,10 +79,15 @@ enum Mode {
     Exit,
 }
 
+enum Inspection {
+    Record(mpsc::Sender<Result<VcpuRecord>>),
+    ArmTimer(LapicTimer, mpsc::Sender<Result<()>>),
+}
+
 struct Control {
     mode: Mode,
     epoch: u64,
-    inspect: VecDeque<mpsc::Sender<Result<VcpuRecord>>>,
+    inspect: VecDeque<Inspection>,
 }
 
 struct Shared {
@@ -196,6 +201,131 @@ pub struct VcpuRecord {
     pub tsc_khz: u32,
 }
 
+const APIC_LVTT: usize = 0x320;
+const APIC_TMICT: usize = 0x380;
+const APIC_TMCCT: usize = 0x390;
+const APIC_TDCR: usize = 0x3e0;
+const MSR_TSC: u32 = 0x10;
+const MSR_TSC_DEADLINE: u32 = 0x6e0;
+
+fn lapic_read(lapic: &kvm_lapic_state, offset: usize) -> u32 {
+    u32::from_le_bytes(std::array::from_fn(|i| lapic.regs[offset + i] as u8))
+}
+
+fn lapic_write(lapic: &mut kvm_lapic_state, offset: usize, value: u32) {
+    for (register, byte) in lapic.regs[offset..offset + 4]
+        .iter_mut()
+        .zip(value.to_le_bytes())
+    {
+        *register = byte as i8;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimerObligation {
+    Disarmed,
+    Count(std::num::NonZeroU32),
+    Periodic(std::num::NonZeroU32),
+    Deadline(std::num::NonZeroU64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LapicTimer {
+    lvt: u32,
+    initial: u32,
+    divide: u32,
+    obligation: TimerObligation,
+}
+
+impl LapicTimer {
+    pub(crate) fn from_record(record: &VcpuRecord) -> Result<Self> {
+        let lvt = lapic_read(&record.lapic, APIC_LVTT);
+        let initial = lapic_read(&record.lapic, APIC_TMICT);
+        let current = lapic_read(&record.lapic, APIC_TMCCT);
+        let obligation = match (lvt >> 17) & 3 {
+            0 if initial == 0 => TimerObligation::Disarmed,
+            0 => TimerObligation::Count(std::num::NonZeroU32::new(current).context(
+                "ambiguous LAPIC count one-shot: initial count is nonzero but current count is zero; KVM cannot distinguish completed delivery from an unexported pending IRQ",
+            )?),
+            1 => std::num::NonZeroU32::new(initial)
+                .map_or(TimerObligation::Disarmed, TimerObligation::Periodic),
+            2 => {
+                let deadline = record.msr(MSR_TSC_DEADLINE)?;
+                if deadline == 0 {
+                    TimerObligation::Disarmed
+                } else {
+                    let remaining = deadline.saturating_sub(record.msr(MSR_TSC)?).max(1);
+                    TimerObligation::Deadline(std::num::NonZeroU64::new(remaining).unwrap())
+                }
+            }
+            _ => anyhow::bail!("unsupported LAPIC timer mode"),
+        };
+        Ok(Self {
+            lvt,
+            initial,
+            divide: lapic_read(&record.lapic, APIC_TDCR),
+            obligation,
+        })
+    }
+
+    fn apply_lapic(&self, lapic: &mut kvm_lapic_state) {
+        lapic_write(lapic, APIC_LVTT, self.lvt);
+        lapic_write(lapic, APIC_TDCR, self.divide);
+        lapic_write(lapic, APIC_TMICT, self.initial);
+        let current = match self.obligation {
+            TimerObligation::Count(count) | TimerObligation::Periodic(count) => count.get(),
+            _ => 0,
+        };
+        lapic_write(lapic, APIC_TMCCT, current);
+    }
+
+    pub(crate) fn overlay(&self, record: &mut VcpuRecord) -> Result<()> {
+        self.apply_lapic(&mut record.lapic);
+        let deadline = match self.obligation {
+            TimerObligation::Deadline(remaining) => record
+                .msr(MSR_TSC)?
+                .checked_add(remaining.get())
+                .context("TSC deadline overflow")?,
+            _ => 0,
+        };
+        if let Some(entry) = record
+            .msrs
+            .iter_mut()
+            .find(|entry| entry.index == MSR_TSC_DEADLINE)
+        {
+            entry.data = deadline;
+        }
+        Ok(())
+    }
+
+    fn arm(&self, fd: &VcpuFd) -> Result<()> {
+        let mut lapic = fd.get_lapic()?;
+        self.apply_lapic(&mut lapic);
+        fd.set_lapic(&lapic)?;
+        if let TimerObligation::Deadline(remaining) = self.obligation {
+            let mut tsc = Msrs::from_entries(&[kvm_msr_entry {
+                index: MSR_TSC,
+                ..Default::default()
+            }])?;
+            ensure!(fd.get_msrs(&mut tsc)? == 1, "incomplete timer KVM_GET_MSRS");
+            let deadline = tsc.as_slice()[0]
+                .data
+                .checked_add(remaining.get())
+                .context("TSC deadline overflow")?;
+            ensure!(
+                fd.set_msrs(&Msrs::from_entries(&[kvm_msr_entry {
+                    index: MSR_TSC_DEADLINE,
+                    data: deadline,
+                    ..Default::default()
+                }])?)?
+                    == 1,
+                "incomplete timer KVM_SET_MSRS"
+            );
+        }
+        Ok(())
+    }
+}
+
 fn xsave_buffer(bytes: usize) -> Result<Xsave> {
     let base = std::mem::size_of::<kvm_xsave>();
     ensure!(
@@ -286,8 +416,17 @@ impl VcpuRecord {
         Ok(())
     }
 
-    pub fn restore(&self, fd: &VcpuFd, caps: &StateCapabilities) -> Result<()> {
+    fn msr(&self, index: u32) -> Result<u64> {
+        self.msrs
+            .iter()
+            .find(|entry| entry.index == index)
+            .map(|entry| entry.data)
+            .with_context(|| format!("missing timer MSR {index:#x}"))
+    }
+
+    pub(crate) fn restore(&self, fd: &VcpuFd, caps: &StateCapabilities) -> Result<LapicTimer> {
         self.validate(caps)?;
+        let timer = LapicTimer::from_record(self)?;
         fd.set_cpuid2(&CpuId::from_entries(&self.cpuid)?)?;
         if caps.tsc_control {
             fd.set_tsc_khz(self.tsc_khz)?;
@@ -318,16 +457,30 @@ impl VcpuRecord {
             fd.set_xcrs(xcrs)?;
         }
         fd.set_debug_regs(&self.debug)?;
-        fd.set_lapic(&self.lapic)?;
+        let mut stopped_lapic = self.lapic;
+        lapic_write(&mut stopped_lapic, APIC_TMICT, 0);
+        lapic_write(&mut stopped_lapic, APIC_TMCCT, 0);
+        fd.set_lapic(&stopped_lapic)?;
         for entries in self.msrs.chunks(256) {
+            let stopped: Vec<_> = entries
+                .iter()
+                .map(|entry| kvm_msr_entry {
+                    data: if entry.index == MSR_TSC_DEADLINE {
+                        0
+                    } else {
+                        entry.data
+                    },
+                    ..*entry
+                })
+                .collect();
             ensure!(
-                fd.set_msrs(&Msrs::from_entries(entries)?)? == entries.len(),
+                fd.set_msrs(&Msrs::from_entries(&stopped)?)? == entries.len(),
                 "incomplete KVM_SET_MSRS"
             );
         }
         fd.set_mp_state(self.mp)?;
         fd.set_vcpu_events(&self.events)?;
-        Ok(())
+        Ok(timer)
     }
 }
 
@@ -383,8 +536,17 @@ impl VcpuHandle {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     control.mode = Mode::Exit;
-                    for reply in control.inspect.drain(..) {
-                        let _ = reply.send(Err(anyhow!("vCPU exited before state inspection")));
+                    for request in control.inspect.drain(..) {
+                        match request {
+                            Inspection::Record(reply) => {
+                                let _ =
+                                    reply.send(Err(anyhow!("vCPU exited before state inspection")));
+                            }
+                            Inspection::ArmTimer(_, reply) => {
+                                let _ =
+                                    reply.send(Err(anyhow!("vCPU exited before timer restart")));
+                            }
+                        }
                     }
                 }
                 let _ = signal_mask(libc::SIG_BLOCK);
@@ -449,10 +611,27 @@ impl VcpuHandle {
             control.mode == Mode::Park,
             "vCPU snapshot requires a parked worker"
         );
-        control.inspect.push_back(tx);
+        control.inspect.push_back(Inspection::Record(tx));
         drop(control);
         self.shared.wake.notify_one();
         rx.recv().context("vCPU state reply disconnected")?
+    }
+
+    pub(crate) fn arm_timer(&self, timer: LapicTimer) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let mut control = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            control.mode == Mode::Park,
+            "timer restart requires a parked worker"
+        );
+        control.inspect.push_back(Inspection::ArmTimer(timer, tx));
+        drop(control);
+        self.shared.wake.notify_one();
+        rx.recv().context("vCPU timer reply disconnected")?
     }
 }
 impl Drop for VcpuHandle {
@@ -495,9 +674,16 @@ fn worker(
                             parked_epoch = control.epoch;
                             let _ = reports.send((id, VcpuReport::Parked));
                         }
-                        if let Some(reply) = control.inspect.pop_front() {
+                        if let Some(request) = control.inspect.pop_front() {
                             drop(control);
-                            let _ = reply.send(VcpuRecord::capture(id, fd, caps));
+                            match request {
+                                Inspection::Record(reply) => {
+                                    let _ = reply.send(VcpuRecord::capture(id, fd, caps));
+                                }
+                                Inspection::ArmTimer(timer, reply) => {
+                                    let _ = reply.send(timer.arm(fd));
+                                }
+                            }
                             control = shared.control.lock().unwrap_or_else(|e| e.into_inner());
                         } else {
                             control = shared.wake.wait(control).unwrap_or_else(|e| e.into_inner());
@@ -579,11 +765,386 @@ fn worker(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
 
     use super::*;
+
+    pub(crate) struct TimerGuest {
+        pub(crate) vm: kvm_ioctls::VmFd,
+        pub(crate) fd: VcpuFd,
+        pub(crate) caps: StateCapabilities,
+        pub(crate) memory: vm_memory::GuestMemoryMmap<()>,
+    }
+
+    impl TimerGuest {
+        pub(crate) fn new() -> Result<Self> {
+            let kvm = Kvm::new()?;
+            let vm = kvm.create_vm()?;
+            vm.create_irq_chip()?;
+            vm.create_pit2(kvm_pit_config::default())?;
+            let memory =
+                vm_memory::GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)])?;
+            let region = memory.iter().next().unwrap();
+            unsafe {
+                vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot: 0,
+                    guest_phys_addr: 0,
+                    memory_size: region.len(),
+                    userspace_addr: region.as_ptr() as u64,
+                    flags: 0,
+                })?;
+            }
+            memory.write_slice(&[0xfb, 0x90, 0xe6, 0x80, 0xeb, 0xfb], GuestAddress(0))?;
+            memory.write_obj(0x00cf_9b00_0000_ffffu64, GuestAddress(0x3008))?;
+            memory.write_obj(0x00cf_9300_0000_ffffu64, GuestAddress(0x3010))?;
+            for vector in 0x40u32..=0x42 {
+                let handler = 0x4000 + (vector - 0x40) * 0x100;
+                let counter = 0x1000 + (vector - 0x40) * 4;
+                let gate = u64::from(handler & 0xffff) | (8 << 16) | (0x8e << 40);
+                memory.write_obj(gate, GuestAddress(0x2000 + u64::from(vector) * 8))?;
+                let mut code = vec![0xff, 0x05];
+                code.extend_from_slice(&counter.to_le_bytes());
+                code.extend_from_slice(&[
+                    0xe6, 0x81, 0xc7, 0x05, 0xb0, 0x00, 0xe0, 0xfe, 0, 0, 0, 0, 0xcf,
+                ]);
+                memory.write_slice(&code, GuestAddress(u64::from(handler)))?;
+            }
+            let fd = vm.create_vcpu(0)?;
+            fd.set_cpuid2(&kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?)?;
+            let mut sregs = fd.get_sregs()?;
+            sregs.cr0 = 1;
+            sregs.cs = kvm_segment {
+                base: 0,
+                limit: u32::MAX,
+                selector: 8,
+                type_: 11,
+                present: 1,
+                s: 1,
+                db: 1,
+                g: 1,
+                ..Default::default()
+            };
+            let data = kvm_segment {
+                type_: 3,
+                selector: 16,
+                ..sregs.cs
+            };
+            sregs.ds = data;
+            sregs.es = data;
+            sregs.ss = data;
+            sregs.gdt = kvm_dtable {
+                base: 0x3000,
+                limit: 23,
+                ..Default::default()
+            };
+            sregs.idt = kvm_dtable {
+                base: 0x2000,
+                limit: 0x7ff,
+                ..Default::default()
+            };
+            fd.set_sregs(&sregs)?;
+            fd.set_regs(&kvm_regs {
+                rflags: 2,
+                rsp: 0x1f000,
+                ..Default::default()
+            })?;
+            let mut lapic = fd.get_lapic()?;
+            lapic_write(&mut lapic, 0xf0, 0x1ff);
+            lapic_write(&mut lapic, 0x350, 1 << 16);
+            lapic_write(&mut lapic, APIC_LVTT, 0x40);
+            lapic_write(&mut lapic, APIC_TDCR, 0xb);
+            lapic_write(&mut lapic, APIC_TMICT, 0);
+            lapic_write(&mut lapic, APIC_TMCCT, 0);
+            fd.set_lapic(&lapic)?;
+            for chip_id in [KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE] {
+                let mut chip = kvm_irqchip {
+                    chip_id,
+                    ..Default::default()
+                };
+                vm.get_irqchip(&mut chip)?;
+                chip.chip.pic.imr = 0xff;
+                vm.set_irqchip(&chip)?;
+            }
+            Ok(Self {
+                vm,
+                fd,
+                caps: StateCapabilities::discover(&kvm)?,
+                memory,
+            })
+        }
+
+        pub(crate) fn record(&self) -> Result<VcpuRecord> {
+            VcpuRecord::capture(VcpuId(0), &self.fd, &self.caps)
+        }
+
+        pub(crate) fn count(&self, vector: u32) -> Result<u32> {
+            Ok(self
+                .memory
+                .read_obj(GuestAddress(0x1000 + u64::from(vector - 0x40) * 4))?)
+        }
+
+        pub(crate) fn step(&mut self) -> Result<u16> {
+            let port = match self.fd.run()? {
+                VcpuExit::IoOut(port, _) => port,
+                other => return Err(anyhow!("unexpected timer guest exit: {other:?}")),
+            };
+            self.fd.set_kvm_immediate_exit(1);
+            let result = self.fd.run();
+            ensure!(
+                matches!(result, Err(error) if error.errno() == libc::EINTR),
+                "timer IO did not drain"
+            );
+            self.fd.set_kvm_immediate_exit(0);
+            Ok(port)
+        }
+
+        pub(crate) fn run_until(&mut self, vector: u32, count: u32) -> Result<()> {
+            let until = Instant::now() + Duration::from_secs(2);
+            while self.count(vector)? < count && Instant::now() < until {
+                self.step()?;
+            }
+            ensure!(
+                self.count(vector)? == count,
+                "timer IRQ delivery timed out or duplicated"
+            );
+            Ok(())
+        }
+
+        fn run_for(&mut self, duration: Duration) -> Result<()> {
+            let until = Instant::now() + duration;
+            while Instant::now() < until {
+                self.step()?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn copy_ram(&self, destination: &Self) -> Result<()> {
+            let mut ram = vec![0; 0x20000];
+            self.memory.read_slice(&mut ram, GuestAddress(0))?;
+            destination.memory.write_slice(&ram, GuestAddress(0))?;
+            Ok(())
+        }
+
+        fn set_count_timer(&self, periodic: bool, count: u32) -> Result<()> {
+            let mut lapic = self.fd.get_lapic()?;
+            lapic_write(
+                &mut lapic,
+                APIC_LVTT,
+                0x40 | if periodic { 1 << 17 } else { 0 },
+            );
+            lapic_write(&mut lapic, APIC_TMICT, count);
+            lapic_write(&mut lapic, APIC_TMCCT, count);
+            self.fd.set_lapic(&lapic)?;
+            Ok(())
+        }
+    }
+
+    fn timer_record(mode: u32, initial: u32, current: u32, tsc: u64, deadline: u64) -> VcpuRecord {
+        let mut record = VcpuRecord {
+            id: VcpuId(0),
+            cpuid: vec![],
+            regs: Default::default(),
+            sregs: Default::default(),
+            fpu: kvm_fpu::default().into(),
+            xsave: vec![],
+            xcrs: None,
+            msrs: vec![
+                kvm_msr_entry {
+                    index: MSR_TSC,
+                    data: tsc,
+                    ..Default::default()
+                },
+                kvm_msr_entry {
+                    index: MSR_TSC_DEADLINE,
+                    data: deadline,
+                    ..Default::default()
+                },
+            ],
+            lapic: Default::default(),
+            mp: Default::default(),
+            events: Default::default(),
+            debug: Default::default(),
+            tsc_khz: 1,
+        };
+        lapic_write(&mut record.lapic, APIC_LVTT, 0x40 | (mode << 17));
+        lapic_write(&mut record.lapic, APIC_TMICT, initial);
+        lapic_write(&mut record.lapic, APIC_TMCCT, current);
+        record
+    }
+
+    #[test]
+    fn timer_classification_never_guesses_completed_count_one_shots() {
+        for masked in [0, 1 << 16] {
+            for pending in [0, 1 << 0] {
+                let mut record = timer_record(0, 100, 0, 0, 0);
+                lapic_write(&mut record.lapic, APIC_LVTT, masked | 0x40);
+                lapic_write(&mut record.lapic, 0x120, pending);
+                lapic_write(&mut record.lapic, 0x220, pending);
+                assert!(LapicTimer::from_record(&record).is_err());
+            }
+        }
+        for record in [
+            timer_record(0, 0, 0, 0, 0),
+            timer_record(0, 100, 1, 0, 0),
+            timer_record(1, 100, 0, 0, 0),
+            timer_record(2, 0, 0, 100, 0),
+            timer_record(2, 0, 0, 100, 50),
+            timer_record(2, 0, 0, 100, 200),
+        ] {
+            assert!(LapicTimer::from_record(&record).is_ok());
+        }
+        assert!(LapicTimer::from_record(&timer_record(3, 0, 0, 0, 0)).is_err());
+    }
+
+    #[test]
+    fn deferred_timer_rephase_and_overlay_preserve_irq_state_and_obligations() -> Result<()> {
+        for (mode, initial, current, deadline) in [
+            (0, 100, 50, 0),
+            (1, 100, 0, 0),
+            (2, 0, 0, 0),
+            (2, 0, 0, 50),
+            (2, 0, 0, 200),
+        ] {
+            let mut record = timer_record(mode, initial, current, 100, deadline);
+            lapic_write(&mut record.lapic, 0x120, 3);
+            lapic_write(&mut record.lapic, 0x220, 5);
+            let timer = LapicTimer::from_record(&record)?;
+            record.msrs[0].data = 1000;
+            timer.overlay(&mut record)?;
+            assert_eq!(LapicTimer::from_record(&record)?, timer);
+            assert_eq!(lapic_read(&record.lapic, 0x120), 3);
+            assert_eq!(lapic_read(&record.lapic, 0x220), 5);
+            let encoded = serde_json::to_vec(&record)?;
+            let decoded = serde_json::from_slice(&encoded)?;
+            assert_eq!(LapicTimer::from_record(&decoded)?, timer);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_completed_count_one_shot_is_rejected_without_rearming_source() -> Result<()> {
+        let mut guest = TimerGuest::new()?;
+        guest.set_count_timer(false, 10_000_000)?;
+        guest.run_until(0x40, 1)?;
+        guest.run_for(Duration::from_millis(20))?;
+        let record = guest.record()?;
+        assert_eq!(lapic_read(&record.lapic, APIC_TMCCT), 0);
+        assert!(LapicTimer::from_record(&record).is_err());
+        guest.run_for(Duration::from_millis(30))?;
+        assert_eq!(guest.count(0x40)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_positive_count_one_shot_waits_for_resume_and_preserves_visible_irqs() -> Result<()> {
+        let source = TimerGuest::new()?;
+        source.set_count_timer(false, 200_000_000)?;
+        let record = source.record()?;
+        assert!(lapic_read(&record.lapic, APIC_TMCCT) > 0);
+        let mut restored = TimerGuest::new()?;
+        source.copy_ram(&restored)?;
+        let timer = record.restore(&restored.fd, &restored.caps)?;
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(lapic_read(&restored.fd.get_lapic()?, APIC_TMICT), 0);
+        assert_eq!(restored.count(0x40)?, 0);
+        let mut lapic = restored.fd.get_lapic()?;
+        lapic_write(&mut lapic, 0x220, 1 << 2);
+        restored.fd.set_lapic(&lapic)?;
+        timer.arm(&restored.fd)?;
+        assert_ne!(lapic_read(&restored.fd.get_lapic()?, 0x220) & (1 << 2), 0);
+        restored.run_until(0x42, 1)?;
+        let in_handler = restored.record()?;
+        assert_ne!(lapic_read(&in_handler.lapic, 0x120) & (1 << 2), 0);
+        let mut isr_restore = TimerGuest::new()?;
+        restored.copy_ram(&isr_restore)?;
+        let pending = in_handler.restore(&isr_restore.fd, &isr_restore.caps)?;
+        pending.arm(&isr_restore.fd)?;
+        assert_ne!(
+            lapic_read(&isr_restore.fd.get_lapic()?, 0x120) & (1 << 2),
+            0
+        );
+        isr_restore.run_for(Duration::from_millis(30))?;
+        assert_eq!(
+            lapic_read(&isr_restore.fd.get_lapic()?, 0x120) & (1 << 2),
+            0
+        );
+        assert_eq!(isr_restore.count(0x42)?, 1);
+        restored.run_until(0x40, 1)?;
+        restored.run_for(Duration::from_millis(30))?;
+        assert_eq!(restored.count(0x40)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_periodic_lapic_rephases_on_resume_and_keeps_delivering_after_eoi() -> Result<()> {
+        let source = TimerGuest::new()?;
+        source.set_count_timer(true, 30_000_000)?;
+        let record = source.record()?;
+        let mut restored = TimerGuest::new()?;
+        source.copy_ram(&restored)?;
+        let timer = record.restore(&restored.fd, &restored.caps)?;
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(lapic_read(&restored.fd.get_lapic()?, 0x220) & 1, 0);
+        assert_eq!(lapic_read(&restored.fd.get_lapic()?, APIC_TMICT), 0);
+        timer.arm(&restored.fd)?;
+        restored.run_until(0x40, 1)?;
+        restored.run_until(0x40, 2)?;
+        restored.run_until(0x40, 3)?;
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_deadline_overdue_obligation_delivers_once_and_zero_stays_disarmed() -> Result<()> {
+        let source = TimerGuest::new()?;
+        let supported = source.fd.get_cpuid2(KVM_MAX_CPUID_ENTRIES)?;
+        ensure!(
+            supported
+                .as_slice()
+                .iter()
+                .any(|entry| entry.function == 1 && entry.ecx & (1 << 24) != 0),
+            "KVM host lacks TSC deadline regression support"
+        );
+        let mut lapic = source.fd.get_lapic()?;
+        lapic_write(&mut lapic, APIC_LVTT, 0x40 | (2 << 17));
+        source.fd.set_lapic(&lapic)?;
+        let tsc = source.record()?.msr(MSR_TSC)?;
+        ensure!(
+            source.fd.set_msrs(&Msrs::from_entries(&[kvm_msr_entry {
+                index: MSR_TSC_DEADLINE,
+                data: tsc + u64::from(source.fd.get_tsc_khz()?) * 20,
+                ..Default::default()
+            }])?)?
+                == 1,
+            "deadline setup failed"
+        );
+        thread::sleep(Duration::from_millis(30));
+        let record = source.record()?;
+        assert!(record.msr(MSR_TSC_DEADLINE)? > 0);
+        assert!(record.msr(MSR_TSC_DEADLINE)? <= record.msr(MSR_TSC)?);
+        let mut restored = TimerGuest::new()?;
+        source.copy_ram(&restored)?;
+        let timer = record.restore(&restored.fd, &restored.caps)?;
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(restored.record()?.msr(MSR_TSC_DEADLINE)?, 0);
+        timer.arm(&restored.fd)?;
+        restored.run_until(0x40, 1)?;
+        restored.run_for(Duration::from_millis(20))?;
+        assert_eq!(restored.count(0x40)?, 1);
+        let completed = restored.record()?;
+        assert_eq!(completed.msr(MSR_TSC_DEADLINE)?, 0);
+        let mut disarmed = TimerGuest::new()?;
+        restored.copy_ram(&disarmed)?;
+        completed
+            .restore(&disarmed.fd, &disarmed.caps)?
+            .arm(&disarmed.fd)?;
+        disarmed.run_for(Duration::from_millis(30))?;
+        assert_eq!(disarmed.count(0x40)?, 1);
+        Ok(())
+    }
 
     #[test]
     fn snapshot_apic_id_respects_platform_range() {

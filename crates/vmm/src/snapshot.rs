@@ -3,6 +3,7 @@
 //! The manifest records allocations and device/vCPU state. Restore replays
 //! these records; it never re-plans memory or reloads the kernel.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -21,11 +22,11 @@ use vm_memory::{Bytes, GuestAddress};
 
 use crate::ProcessContext;
 use crate::devices::{Devices, DevicesRecord};
-use crate::lifecycle::{VcpuId, Vm, VmSpec, create_vm, spawn_vcpus, state};
+use crate::lifecycle::{VcpuId, Vcpus, Vm, VmSpec, create_vm, spawn_vcpus, state};
 use crate::memory::{
     AddressMap, Backing, GpaLedger, Grant, GuestMemory, MemoryLayout, PhysBits, RamRegion, Window,
 };
-use crate::vcpu::{StateCapabilities, VcpuRecord};
+use crate::vcpu::{LapicTimer, StateCapabilities, VcpuRecord};
 
 pub const FORMAT_VERSION: u32 = 1;
 const MANIFEST: &str = "manifest.json";
@@ -418,7 +419,140 @@ fn capture_disk(mut input: File, destination: &Path) -> Result<u64> {
     Ok(meta.len())
 }
 
-pub fn save(vm: &Vm<state::Paused>, config: &SnapshotConfig, ctx: &ProcessContext) -> Result<()> {
+pub(crate) enum Timers {
+    InPlace,
+    Deferred {
+        pit: kvm_pit_state2,
+        lapics: BTreeMap<VcpuId, LapicTimer>,
+    },
+}
+
+impl Timers {
+    pub(crate) fn arm_lapics(&mut self, vcpus: &Vcpus) -> Result<()> {
+        if let Self::Deferred { lapics, .. } = self {
+            while let Some((&id, &timer)) = lapics.first_key_value() {
+                vcpus
+                    .handles
+                    .get(&id)
+                    .context("timer vCPU missing")?
+                    .arm_timer(timer)?;
+                lapics.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn arm_pit(&mut self, fd: &kvm_ioctls::VmFd) -> Result<()> {
+        if let Self::Deferred { pit, lapics } = self {
+            ensure!(lapics.is_empty(), "restart LAPIC timers before PIT");
+            install_pit(fd, pit).context("restart deferred PIT")?;
+            *self = Self::InPlace;
+        }
+        Ok(())
+    }
+
+    fn overlay(&self, records: &mut [VcpuRecord]) -> Result<()> {
+        if let Self::Deferred { lapics, .. } = self {
+            for record in records {
+                if let Some(timer) = lapics.get(&record.id) {
+                    timer.overlay(record)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_pit(pit: &kvm_pit_state2) -> Result<()> {
+    ensure!(
+        pit.flags & kvm_bindings::KVM_PIT_FLAGS_HPET_LEGACY != 0
+            || matches!(pit.channels[0].mode, 2 | 3 | 0xff),
+        "ambiguous PIT one-shot or unsupported mode: KVM_PIT_STATE2 does not export whether its IRQ obligation has completed (mode={}, count={}, flags={:#x})",
+        pit.channels[0].mode,
+        pit.channels[0].count,
+        pit.flags
+    );
+    Ok(())
+}
+
+fn stop_pit(fd: &kvm_ioctls::VmFd, pit: &kvm_pit_state2) -> Result<()> {
+    let mut stopped = *pit;
+    stopped.channels[0].mode = 0xff;
+    stopped.flags &= !kvm_bindings::KVM_PIT_FLAGS_HPET_LEGACY;
+    fd.set_pit2(&stopped)?;
+    stopped = *pit;
+    stopped.flags |= kvm_bindings::KVM_PIT_FLAGS_HPET_LEGACY;
+    fd.set_pit2(&stopped)?;
+    Ok(())
+}
+
+fn install_pit(fd: &kvm_ioctls::VmFd, pit: &kvm_pit_state2) -> Result<()> {
+    if pit.flags & kvm_bindings::KVM_PIT_FLAGS_HPET_LEGACY != 0 {
+        stop_pit(fd, pit)
+    } else {
+        fd.set_pit2(pit).map_err(Into::into)
+    }
+}
+
+struct InterruptRecord {
+    vcpus: Vec<VcpuRecord>,
+    pic_master: kvm_irqchip,
+    pic_slave: kvm_irqchip,
+    ioapic: kvm_irqchip,
+    pit: kvm_pit_state2,
+    clock: kvm_clock_data,
+}
+
+fn capture_interrupts(vm: &Vm<state::Paused>, pit: kvm_pit_state2) -> Result<InterruptRecord> {
+    vm.vcpus.records()?;
+    let mut vcpus = vm.vcpus.records()?;
+    vm.timers.overlay(&mut vcpus)?;
+    for record in &vcpus {
+        LapicTimer::from_record(record)?;
+    }
+    Ok(InterruptRecord {
+        vcpus,
+        pic_master: irqchip(&vm.vm_fd, KVM_IRQCHIP_PIC_MASTER)?,
+        pic_slave: irqchip(&vm.vm_fd, KVM_IRQCHIP_PIC_SLAVE)?,
+        ioapic: irqchip(&vm.vm_fd, KVM_IRQCHIP_IOAPIC)?,
+        pit,
+        clock: vm.vm_fd.get_clock()?,
+    })
+}
+
+fn quiescent_interrupts(vm: &mut Vm<state::Paused>) -> Result<InterruptRecord> {
+    vm.vcpus.records()?;
+    match &vm.timers {
+        Timers::Deferred { pit, .. } => capture_interrupts(vm, *pit),
+        Timers::InPlace => {
+            let pit = vm.vm_fd.get_pit2()?;
+            validate_pit(&pit)?;
+            vm.timers = Timers::Deferred {
+                pit,
+                lapics: BTreeMap::new(),
+            };
+            let captured = stop_pit(&vm.vm_fd, &pit).and_then(|()| capture_interrupts(vm, pit));
+            match install_pit(&vm.vm_fd, &pit) {
+                Ok(()) => {
+                    vm.timers = Timers::InPlace;
+                    captured
+                }
+                Err(restart) => Err(restart.context(match captured {
+                    Ok(_) => "restore source PIT after capture".to_owned(),
+                    Err(capture) => {
+                        format!("restore source PIT after capture failure: {capture:#}")
+                    }
+                })),
+            }
+        }
+    }
+}
+
+pub fn save(
+    vm: &mut Vm<state::Paused>,
+    config: &SnapshotConfig,
+    ctx: &ProcessContext,
+) -> Result<()> {
     ensure!(
         fs::symlink_metadata(&config.path).is_err(),
         "snapshot destination already exists"
@@ -429,7 +563,9 @@ pub fn save(vm: &Vm<state::Paused>, config: &SnapshotConfig, ctx: &ProcessContex
         .create(&temp)
         .context("create snapshot staging directory")?;
     let result = (|| -> Result<()> {
-        // Freeze happened before Paused. These reads mutate no guest state.
+        let devices = vm.devices.record()?;
+        let interrupts = quiescent_interrupts(vm)?;
+        let (host, _) = host(ctx)?;
         let (map, ledger, layout) = vm.memory.record();
         let view = vm.memory.view();
         let guest = view.memory();
@@ -472,7 +608,6 @@ pub fn save(vm: &Vm<state::Paused>, config: &SnapshotConfig, ctx: &ProcessContex
                 disks.push(DiskContent::Captured { file: name, len });
             }
         }
-        let (host, _) = host(ctx)?;
         let manifest = Manifest {
             version: FORMAT_VERSION,
             spec: vm.spec.clone(),
@@ -480,14 +615,14 @@ pub fn save(vm: &Vm<state::Paused>, config: &SnapshotConfig, ctx: &ProcessContex
             windows: map.windows().to_vec(),
             grants: ledger.grants().cloned().collect(),
             ram,
-            devices: vm.devices.record()?,
+            devices,
             disks,
-            vcpus: vm.vcpus.records()?,
-            pic_master: irqchip(&vm.vm_fd, KVM_IRQCHIP_PIC_MASTER)?,
-            pic_slave: irqchip(&vm.vm_fd, KVM_IRQCHIP_PIC_SLAVE)?,
-            ioapic: irqchip(&vm.vm_fd, KVM_IRQCHIP_IOAPIC)?,
-            pit: vm.vm_fd.get_pit2()?,
-            clock: vm.vm_fd.get_clock()?,
+            vcpus: interrupts.vcpus,
+            pic_master: interrupts.pic_master,
+            pic_slave: interrupts.pic_slave,
+            ioapic: interrupts.ioapic,
+            pit: interrupts.pit,
+            clock: interrupts.clock,
             host,
         };
         validate_manifest(&manifest, offset)?;
@@ -512,8 +647,10 @@ pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state
     validate_manifest(&manifest, fs::metadata(&ram_path)?.len())?;
     let (current, caps) = host(ctx)?;
     validate_host(&manifest, &current)?;
+    validate_pit(&manifest.pit)?;
     for record in &manifest.vcpus {
         record.validate(&caps)?;
+        LapicTimer::from_record(record)?;
     }
     let mut spec = manifest.spec.clone();
     let restored_disks = RestoredDisks::new()?;
@@ -585,32 +722,33 @@ pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state
                 copied += n as u64;
             }
         }
+        stop_pit(&vm_fd, &manifest.pit)?;
+        let mut fds = Vec::new();
+        let mut lapics = BTreeMap::new();
+        for record in &manifest.vcpus {
+            let fd = vm_fd.create_vcpu(record.id.0 as u64)?;
+            lapics.insert(record.id, record.restore(&fd, &caps)?);
+            fds.push((record.id, fd));
+        }
+        vm_fd.set_clock(&kvm_clock_data {
+            clock: manifest.clock.clock,
+            flags: 0,
+            ..Default::default()
+        })?;
         vm_fd.set_irqchip(&manifest.pic_master)?;
         vm_fd.set_irqchip(&manifest.pic_slave)?;
         vm_fd.set_irqchip(&manifest.ioapic)?;
-        vm_fd.set_pit2(&manifest.pit)?;
         let mut devices = Devices::restore(&manifest.devices, &spec, &vm_fd, memory.view(), &map)?;
-        // Restore must remain quiescent even if a backend's construction starts
-        // a worker. No vCPU is spawned before the device barrier is confirmed.
         devices.pause()?;
-        let vcpus = (|| -> Result<_> {
-            let mut fds = Vec::new();
-            for record in &manifest.vcpus {
-                let fd = vm_fd.create_vcpu(record.id.0 as u64)?;
-                record.restore(&fd, &caps)?;
-                fds.push((record.id, fd));
-            }
-            let vcpus = spawn_vcpus(fds, &devices, &caps)?;
-            let clock = kvm_clock_data {
-                clock: manifest.clock.clock,
-                flags: 0,
-                ..Default::default()
-            };
-            vm_fd.set_clock(&clock)?;
-            Ok(vcpus)
-        })();
-        match vcpus {
-            Ok(vcpus) => Ok((vcpus, devices)),
+        match spawn_vcpus(fds, &devices, &caps) {
+            Ok(vcpus) => Ok((
+                vcpus,
+                devices,
+                Timers::Deferred {
+                    pit: manifest.pit,
+                    lapics,
+                },
+            )),
             Err(error) => {
                 drop(devices);
                 Err(error)
@@ -618,13 +756,14 @@ pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state
         }
     })();
     match resources {
-        Ok((vcpus, devices)) => Ok(Vm::from_restored(
+        Ok((vcpus, devices, timers)) => Ok(Vm::from_restored(
             vcpus,
             devices,
             vm_fd,
             memory,
             spec,
             restored_disks,
+            timers,
         )),
         Err(error) => {
             drop(vm_fd);
@@ -636,7 +775,165 @@ pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+    use crate::vcpu::tests::TimerGuest;
+
+    fn pit_record(count: u32) -> kvm_pit_state2 {
+        let mut pit = kvm_pit_state2::default();
+        for channel in &mut pit.channels {
+            channel.mode = 0xff;
+        }
+        pit.channels[0].mode = 3;
+        pit.channels[0].count = count;
+        pit.channels[0].gate = 1;
+        pit
+    }
+
+    fn route_pit(guest: &TimerGuest) -> Result<()> {
+        let mut ioapic = irqchip(&guest.vm, KVM_IRQCHIP_IOAPIC)?;
+        unsafe {
+            ioapic.chip.ioapic.redirtbl[0].bits = 0x41 | (1 << 15);
+        }
+        guest.vm.set_irqchip(&ioapic)?;
+        Ok(())
+    }
+
+    fn remote_irr(guest: &TimerGuest) -> Result<bool> {
+        let chip = irqchip(&guest.vm, KVM_IRQCHIP_IOAPIC)?;
+        Ok(unsafe { chip.chip.ioapic.redirtbl[0].bits & (1 << 14) != 0 })
+    }
+
+    fn pit_visible(guest: &TimerGuest) -> Result<bool> {
+        let lapic = guest.fd.get_lapic()?;
+        Ok([0x120, 0x220].into_iter().any(|offset| {
+            u32::from_le_bytes(std::array::from_fn(|i| lapic.regs[offset + i] as u8)) & 2 != 0
+        }))
+    }
+
+    #[test]
+    fn pit_classification_rejects_opaque_one_shot_completion() {
+        for mode in 0..=0xff {
+            let mut pit = pit_record(100);
+            pit.channels[0].mode = mode;
+            assert_eq!(validate_pit(&pit).is_ok(), matches!(mode, 2 | 3 | 0xff));
+            pit.flags = kvm_bindings::KVM_PIT_FLAGS_HPET_LEGACY;
+            assert!(validate_pit(&pit).is_ok());
+        }
+    }
+
+    #[test]
+    fn kvm_pit_quiescence_closes_the_lapic_ioapic_capture_race() -> Result<()> {
+        let guest = TimerGuest::new()?;
+        route_pit(&guest)?;
+        let pit = pit_record(60_000);
+        guest.vm.set_pit2(&pit)?;
+        stop_pit(&guest.vm, &pit)?;
+        let visible = pit_visible(&guest)?;
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(remote_irr(&guest)?, visible);
+        assert_eq!(pit_visible(&guest)?, visible);
+        for _ in 0..3 {
+            stop_pit(&guest.vm, &pit)?;
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(
+                remote_irr(&guest)?,
+                visible,
+                "repeated HPET-legacy stop must not restart PIT"
+            );
+        }
+        install_pit(&guest.vm, &pit)?;
+        let until = Instant::now() + Duration::from_secs(2);
+        while !remote_irr(&guest)? && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(remote_irr(&guest)?);
+        stop_pit(&guest.vm, &pit)?;
+        assert!(pit_visible(&guest)?);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(remote_irr(&guest)?, pit_visible(&guest)?);
+        Ok(())
+    }
+
+    #[test]
+    fn kvm_pit_restore_preserves_visible_pending_and_periodic_eoi_progress() -> Result<()> {
+        let source = TimerGuest::new()?;
+        route_pit(&source)?;
+        let pit = pit_record(20_000);
+        source.vm.set_pit2(&pit)?;
+        let until = Instant::now() + Duration::from_secs(2);
+        while !remote_irr(&source)? && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        stop_pit(&source.vm, &pit)?;
+        assert!(remote_irr(&source)? && pit_visible(&source)?);
+        let record = source.record()?;
+        let chips = [
+            KVM_IRQCHIP_PIC_MASTER,
+            KVM_IRQCHIP_PIC_SLAVE,
+            KVM_IRQCHIP_IOAPIC,
+        ]
+        .map(|id| irqchip(&source.vm, id))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+        let mut restored = TimerGuest::new()?;
+        source.copy_ram(&restored)?;
+        stop_pit(&restored.vm, &pit)?;
+        let timer = record.restore(&restored.fd, &restored.caps)?;
+        for chip in &chips {
+            restored.vm.set_irqchip(chip)?;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(remote_irr(&restored)? && pit_visible(&restored)?);
+        assert_eq!(restored.count(0x41)?, 0);
+        restored.run_until(0x41, 1)?;
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if restored.step()? == 0x80 {
+                break;
+            }
+            ensure!(Instant::now() < until, "restored EOI timed out");
+        }
+        assert!(
+            !remote_irr(&restored)?,
+            "restored EOI must acknowledge PIT remote IRR"
+        );
+        let (reports, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let TimerGuest {
+            vm,
+            fd,
+            caps,
+            memory,
+        } = restored;
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_count = count.clone();
+        let handle = crate::vcpu::VcpuHandle::spawn(VcpuId(0), fd, caps, reports, move |exit| {
+            if matches!(exit, crate::vcpu::IoExit::PioWrite(0x81, _)) {
+                worker_count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(None)
+        })?;
+        handle.arm_timer(timer)?;
+        install_pit(&vm, &pit)?;
+        handle.run();
+        let until = Instant::now() + Duration::from_secs(2);
+        while count.load(Ordering::SeqCst) < 2 && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        handle.park();
+        let saved = handle.record()?;
+        assert!(
+            count.load(Ordering::SeqCst) >= 2,
+            "periodic PIT must continue after restored EOI"
+        );
+        assert_eq!(saved.id, VcpuId(0));
+        assert!(rx.try_recv().is_ok());
+        drop(handle);
+        drop(vm);
+        drop(memory);
+        Ok(())
+    }
 
     #[test]
     fn dense_vcpu_ids_are_valid() {
