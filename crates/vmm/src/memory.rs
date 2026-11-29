@@ -990,6 +990,24 @@ impl Registered {
         Ok(())
     }
 
+    /// Terminal reclamation attempts deletion exactly once. On failure only
+    /// one mapping reference is retained, not the registration or VM handle.
+    fn reclaim(mut self) -> io::Result<()> {
+        if let Err(error) = self.delete() {
+            self.retain_after_failed_delete();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn retain_after_failed_delete(&mut self) {
+        // A vCPU fd can keep the VM alive after every VM fd closes. Without
+        // successful deletion there is no safe lifetime bound for this mapping.
+        std::mem::forget(Arc::clone(&self.backed.mapping));
+        // This terminal path must not retry the ioctl in Drop or retain twice.
+        self.vm = None;
+    }
+
     /// Deletes from the original VM, not an accidentally supplied different VM.
     /// The borrowed argument is retained for compatibility with the shell API.
     pub fn unregister(mut self, _vm: &VmFd) -> Result<(Backed, SlotId), Failed<Registered>> {
@@ -1010,10 +1028,7 @@ impl Registered {
 impl Drop for Registered {
     fn drop(&mut self) {
         if let Err(error) = self.delete() {
-            // A vCPU fd may keep the VM alive even after all VM fds close. There
-            // is no safe lifetime bound after deletion failure; never unmap a
-            // live slot's backing. Successful teardown never takes this path.
-            std::mem::forget(Arc::clone(&self.backed.mapping));
+            self.retain_after_failed_delete();
             logger::error_unlimited!("failed to delete KVM memory slot {:?}: {error}", self.slot);
         }
     }
@@ -1026,6 +1041,107 @@ pub struct MemoryView(GuestMemoryAtomic<GuestMemoryMmap>);
 impl MemoryView {
     pub fn memory(&self) -> GuestMemoryLoadGuard<GuestMemoryMmap> {
         self.0.memory()
+    }
+}
+
+/// Process-local access handles, with no KVM slot deletion authority. Dropping
+/// these handles only releases mapping and retained VM-fd references.
+/// This is not a read-only snapshot lease or a cross-process mapping capability.
+pub(crate) struct LocalMemoryHandles {
+    view: MemoryView,
+    vm: Arc<OwnedFd>,
+}
+
+impl LocalMemoryHandles {
+    pub(crate) fn view(&self) -> MemoryView {
+        self.view.clone()
+    }
+}
+
+/// Exclusive cleanup authority for the original VM's slots. Every registration
+/// retains its mapping and VM fd until deletion succeeds; local handles may be
+/// dropped first. Ordinary Drop keeps Registered's safe, synchronous fallback.
+/// The runtime must move this owner to a reclamation task for potentially slow
+/// ioctls, not drop it on the main loop. This owner is never a post-handover local
+/// release: mapping rebind and transfer of cleanup authority are not implemented.
+#[must_use]
+pub(crate) struct MemoryRegistrationOwner {
+    realized: BTreeMap<RegionId, Registered>,
+}
+
+/// Reclamation results are data for the shell, independent of lifecycle facts.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub(crate) struct MemoryReclaimReport {
+    pub(crate) errors: Vec<MemoryReclaimError>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MemoryReclaimError {
+    pub(crate) region: RegionId,
+    pub(crate) slot: SlotId,
+    pub(crate) message: String,
+}
+
+impl MemoryRegistrationOwner {
+    /// Run on the shell's reclamation task after execution is quiesced. Attempt
+    /// every slot in region-id order, including after earlier deletion failures.
+    /// Failed slots keep exactly one mapping reference via Registered's fallback;
+    /// stale MemoryViews remain valid regardless of deletion success or failure.
+    pub(crate) fn reclaim(self) -> MemoryReclaimReport {
+        let mut report = MemoryReclaimReport::default();
+        for (region, registered) in self.realized {
+            let slot = registered.slot;
+            if let Err(error) = registered.reclaim() {
+                report.errors.push(MemoryReclaimError {
+                    region,
+                    slot,
+                    message: error.to_string(),
+                });
+            }
+        }
+        report
+    }
+}
+
+/// An uncommitted, reversible ownership split. The source export must retain
+/// this complete value until abort or a future real commit. Private fields keep
+/// records, slot allocation and registrations paired with their original handles.
+/// No transfer, mapping rebind, or execution authority is established by splitting.
+#[must_use]
+pub(crate) struct MemoryHandoverParts {
+    local: LocalMemoryHandles,
+    registrations: MemoryRegistrationOwner,
+    map: AddressMap,
+    ledger: GpaLedger,
+    layout: MemoryLayout,
+    slots: SlotIds,
+}
+
+impl MemoryHandoverParts {
+    pub(crate) fn local(&self) -> &LocalMemoryHandles {
+        &self.local
+    }
+
+    /// Abort by moving back the exact original resources, without replay,
+    /// mapping allocation, KVM registration, or publication of a new generation.
+    pub(crate) fn reassemble(self) -> GuestMemory {
+        GuestMemory {
+            map: self.map,
+            ledger: self.ledger,
+            layout: self.layout,
+            realized: self.registrations.realized,
+            slots: self.slots,
+            view: self.local.view,
+            vm: self.local.vm,
+        }
+    }
+
+    /// Separate local release from normal registration reclamation. Consuming
+    /// the reversible parts discards their records; this is not a handover commit
+    /// or proof that the original VM no longer references these process mappings.
+    pub(crate) fn into_owners(self) -> (LocalMemoryHandles, MemoryRegistrationOwner) {
+        (self.local, self.registrations)
     }
 }
 
@@ -1144,6 +1260,32 @@ impl GuestMemory {
 
     pub fn record(&self) -> (&AddressMap, &GpaLedger, &MemoryLayout) {
         (&self.map, &self.ledger, &self.layout)
+    }
+
+    /// Only splits host-local ownership. AnonymousPrivate backing cannot yet
+    /// support live handover: wire transport and mapping rebind remain future work.
+    pub(crate) fn into_handover_parts(self) -> MemoryHandoverParts {
+        MemoryHandoverParts {
+            local: LocalMemoryHandles {
+                view: self.view,
+                vm: self.vm,
+            },
+            registrations: MemoryRegistrationOwner {
+                realized: self.realized,
+            },
+            map: self.map,
+            ledger: self.ledger,
+            layout: self.layout,
+            slots: self.slots,
+        }
+    }
+
+    /// Explicit normal teardown for the runtime's reclamation task. Local handle
+    /// release never unregisters slots; the separate owner attempts every delete.
+    pub(crate) fn reclaim(self) -> MemoryReclaimReport {
+        let (local, registrations) = self.into_handover_parts().into_owners();
+        drop(local);
+        registrations.reclaim()
     }
 }
 
