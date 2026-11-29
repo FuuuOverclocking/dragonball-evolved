@@ -881,10 +881,6 @@ impl Devices {
         self.local().bus.clone()
     }
 
-    pub fn press_power_button(&mut self) -> Result<()> {
-        self.local().bus.press_power_button()
-    }
-
     /// Reapply after restoring KVM IRQ context, before opening vCPU admission.
     pub fn restore_sci_level(&self) -> Result<()> {
         self.local().bus.restore_sci_level()
