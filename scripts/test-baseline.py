@@ -423,7 +423,10 @@ class Vmm:
 
 def check_phase(vmm, phase):
     info = vmm.api.request("GET", "/v1/")
-    require(isinstance(info, dict) and info.get("state") == phase,
+    expected = {"phase": phase}
+    if phase in ("running", "paused"):
+        expected = {"phase": "owned", "guest": {"phase": phase}}
+    require(isinstance(info, dict) and info.get("state") == expected,
             f"expected instance phase {phase}, received {info!r}")
 
 
@@ -439,9 +442,9 @@ def configure(vmm, kernel, initrd, disk, read_only):
     vmm.api.request("POST", "/v1/disks", {"id": "baseline", "path": str(disk),
                                           "read_only": read_only, "root": False})
     vmm.api.request("POST", "/v1/build-vm")
-    check_phase(vmm, "built")
+    check_phase(vmm, "paused")
     console = vmm.attach_console()
-    vmm.api.request("POST", "/v1/start-vm")
+    vmm.api.request("POST", RESUME)
     check_phase(vmm, "running")
     fields = console.expect("READY", vmm.timeout)
     expected = {"cpus": "2", "acpi": "4", "ecam": "1", "pci": "virtio-pci", "disk": "vda",
@@ -812,10 +815,17 @@ class HarnessTests(unittest.TestCase):
 
     def test_phase_checks_use_instance_state(self):
         vmm = Mock()
-        for phase in ("configuring", "built", "running", "paused"):
-            vmm.api.request.return_value = {"state": phase}
+        for phase, state in (
+            ("configuring", {"phase": "configuring"}),
+            ("stopping", {"phase": "stopping"}),
+            ("error_held", {"phase": "error_held"}),
+            ("running", {"phase": "owned", "guest": {"phase": "running"}}),
+            ("paused", {"phase": "owned", "guest": {"phase": "paused"}}),
+        ):
+            vmm.api.request.return_value = {"state": state}
             check_phase(vmm, phase)
-        for info in (None, {}, {"phase": "paused"}, {"state": "running"}):
+        for info in (None, {}, {"phase": "paused"},
+                     {"state": {"phase": "owned", "guest": {"phase": "running"}}}):
             with self.subTest(info=info):
                 vmm.api.request.return_value = info
                 with self.assertRaises(Failure):

@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+//! Compile-checked transfer ownership boundary for a future implementation.
+//! Not connected to the external API: transport and commit establishment remain
+//! Unsupported, and retirement, activation and assist revocation are placeholders.
+#![allow(dead_code)] // Only this unwired transfer POC has intentionally unused types.
 
 use std::marker::PhantomData;
 
@@ -169,11 +172,11 @@ pub(crate) struct FinalExport<S, M> {
     assist: Option<AssistOwner<M>>,
     original: PhantomData<S>,
 }
+type RunningQuiescence<M> =
+    Result<(FinalExport<state::Running, M>, Result<()>), (QuiescenceHeld<M>, anyhow::Error)>;
+
 impl<M, P> ExportSource<state::Running, M, P> {
-    pub(crate) fn final_quiesce(
-        self,
-    ) -> Result<(FinalExport<state::Running, M>, Result<()>), (QuiescenceHeld<M>, anyhow::Error)>
-    {
+    pub(crate) fn final_quiesce(self) -> RunningQuiescence<M> {
         let Self {
             machine,
             session,
@@ -239,10 +242,10 @@ impl<S, M> FinalExport<S, M> {
     pub(crate) fn commit(
         self,
         proof: CommitProof<M>,
-    ) -> Result<LocalRelease, (Self, CommitProof<M>, anyhow::Error)> {
+    ) -> Result<LocalRelease, (Box<Self>, CommitProof<M>, anyhow::Error)> {
         if self.session.key != proof.key {
             return Err((
-                self,
+                Box::new(self),
                 proof,
                 anyhow::anyhow!("commit proof session mismatch"),
             ));
@@ -349,7 +352,7 @@ impl LocalRelease {
 
 pub(crate) struct Receiving;
 pub(crate) struct Staged {
-    resources: ResourceSet,
+    resources: Box<ResourceSet>,
 }
 #[must_use]
 pub(crate) struct Incoming<M, P> {
@@ -406,10 +409,13 @@ impl Incoming<Precopy, Staged> {
         ))
     }
 }
+type TakeoverResult<M> =
+    Result<Machine<state::Paused>, (Incoming<M, Staged>, TakeoverProof<M>, anyhow::Error)>;
+
 fn activate_incoming<M>(
     incoming: Incoming<M, Staged>,
     proof: TakeoverProof<M>,
-) -> Result<Machine<state::Paused>, (Incoming<M, Staged>, TakeoverProof<M>, anyhow::Error)> {
+) -> TakeoverResult<M> {
     let _ = (&incoming, &proof);
     unimplemented!(
         "establish target ownership and quiescence using real takeover, not a fresh permit"

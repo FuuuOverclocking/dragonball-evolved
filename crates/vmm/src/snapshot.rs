@@ -421,9 +421,27 @@ fn validate_external_disk(path: &Path, content: &DiskContent) -> Result<()> {
     Ok(())
 }
 
+/// Reading an already-open backend inode grants no writes, flushes or raw fd access.
+struct SnapshotDiskRead(File);
+impl SnapshotDiskRead {
+    fn metadata(&self) -> std::io::Result<fs::Metadata> {
+        self.0.metadata()
+    }
+}
+impl Read for SnapshotDiskRead {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(bytes)
+    }
+}
+impl Seek for SnapshotDiskRead {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(position)
+    }
+}
+
 /// Capture only the inode owned by the paused backend. A cloned File shares
 /// its cursor, so reset it for every save; backend requests use positional I/O.
-fn capture_disk(mut input: File, destination: &Path) -> Result<u64> {
+fn capture_disk(mut input: SnapshotDiskRead, destination: &Path) -> Result<u64> {
     let meta = input.metadata()?;
     input.seek(SeekFrom::Start(0))?;
     let mut output = new_file(destination)?;
@@ -508,7 +526,7 @@ pub(crate) struct FrozenRecord {
 
 pub(crate) struct SnapshotReadLease {
     memory: crate::memory::MemoryView,
-    disks: Vec<File>,
+    disks: Vec<SnapshotDiskRead>,
     machine: MachineId,
     epoch: OperationEpoch,
 }
@@ -573,7 +591,8 @@ fn freeze_record(
         .spec
         .disks
         .iter()
-        .map(|disk| vm.devices.snapshot_file(&disk.id))
+        // Devices::record already flushed; the file writer receives only read capabilities.
+        .map(|disk| vm.devices.snapshot_file(&disk.id).map(SnapshotDiskRead))
         .collect::<Result<_>>()?;
     let manifest = Manifest {
         version: FORMAT_VERSION,
@@ -936,7 +955,10 @@ mod tests {
         assert_eq!(fs::read(&path)?, b"new-disk");
         for index in 0..2 {
             let destination = owner.directory.join(format!("captured-{index}.raw"));
-            assert_eq!(capture_disk(opened.try_clone()?, &destination)?, 8);
+            assert_eq!(
+                capture_disk(SnapshotDiskRead(opened.try_clone()?), &destination)?,
+                8
+            );
             assert_eq!(fs::read(destination)?, b"old-disk");
         }
         Ok(())
