@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use api::boot::BootConfig;
 use api::disk::DiskConfig;
-use api::lifecycle::SnapshotConfig;
+use api::lifecycle::{LifecyclePolicy, SnapshotConfig};
 use api::machine::ConsoleConfig;
 
 #[derive(
@@ -18,24 +18,58 @@ pub struct RequestId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Configuring,
-    Built,
-    Running,
-    Pausing,
-    Paused,
+    Importing,
+    Owned(GuestPhase),
     Stopping,
-    Stopped,
+    ErrorHeld,
 }
 
-impl From<Phase> for api::instance_info::VmState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestPhase {
+    Running,
+    Paused,
+    Busy(BusyKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyKind {
+    Pausing,
+    Snapshotting,
+    Freezing,
+}
+
+impl From<Phase> for api::instance_info::VmmState {
     fn from(phase: Phase) -> Self {
         match phase {
             Phase::Configuring => Self::Configuring,
-            Phase::Built => Self::Built,
-            Phase::Running => Self::Running,
-            Phase::Pausing => Self::Pausing,
-            Phase::Paused => Self::Paused,
+            Phase::Importing => Self::Importing,
+            Phase::Owned(guest) => Self::Owned {
+                guest: guest.into(),
+            },
             Phase::Stopping => Self::Stopping,
-            Phase::Stopped => Self::Stopped,
+            Phase::ErrorHeld => Self::ErrorHeld,
+        }
+    }
+}
+
+impl From<GuestPhase> for api::instance_info::GuestState {
+    fn from(guest: GuestPhase) -> Self {
+        match guest {
+            GuestPhase::Running => Self::Running,
+            GuestPhase::Paused => Self::Paused,
+            GuestPhase::Busy(kind) => Self::Busy {
+                operation: kind.into(),
+            },
+        }
+    }
+}
+
+impl From<BusyKind> for api::instance_info::BusyOperation {
+    fn from(kind: BusyKind) -> Self {
+        match kind {
+            BusyKind::Pausing => Self::Pausing,
+            BusyKind::Snapshotting => Self::Snapshotting,
+            BusyKind::Freezing => Self::Freezing,
         }
     }
 }
@@ -43,12 +77,15 @@ impl From<Phase> for api::instance_info::VmState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Configure(ConfigEdit),
+    SetLifecyclePolicy(LifecyclePolicy),
     Build,
     Start,
     Pause,
     Resume,
     SaveSnapshot(SnapshotConfig),
     RestoreSnapshot(SnapshotConfig),
+    PressPowerButton,
+    PowerOffVm,
     ShutdownVmm,
 }
 
@@ -64,7 +101,8 @@ pub enum ConfigEdit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VcpuReport {
     Parked,
-    Stop(StopReason),
+    Event(GuestExitEvent),
+    Fault(VcpuFault),
     Exited,
 }
 
@@ -74,15 +112,18 @@ pub enum Input {
     Vcpu(VcpuId, VcpuReport),
 }
 
-/// Declaration order is diagnostic priority. Join is max: associative,
-/// commutative, and idempotent. A Stop cannot disappear behind a Parked report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum StopReason {
-    GuestReset,
-    GuestPowerOff,
-    HostRequest,
-    GuestCrash,
-    VcpuFault { vcpu: VcpuId, fault: VcpuFault },
+pub enum GuestExitEvent {
+    Reset,
+    PowerOff,
+    Crash,
+}
+
+/// Host signals currently enter through ShutdownVmm, just like API shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HostStopTrigger {
+    PowerOffVm,
+    ShutdownVmm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,242 +135,254 @@ pub enum VcpuFault {
     ThreadGone,
 }
 
-impl StopReason {
-    pub fn join(self, other: Self) -> Self {
-        self.max(other)
-    }
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FaultFact {
+    Vcpu { vcpu: VcpuId, fault: VcpuFault },
+    Backend { id: String, message: String },
+    Worker { id: String, message: String },
+    Task { message: String },
+    PauseTimeout,
+    StoppingTimeout,
+    InconsistentState { message: String },
 }
 
-/// Membership is retained separately from awaiting: a known vCPU can report a
-/// legitimate Stop *after* Parked or Exited. Unknown identities are ignored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PauseTally {
-    members: BTreeSet<VcpuId>,
-    awaiting: BTreeSet<VcpuId>,
-    stop: Option<StopReason>,
+/// A finite join-semilattice: union is associative, commutative and idempotent.
+/// Ordering only makes diagnostics deterministic; no fact replaces another.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExitFacts {
+    pub host_triggers: BTreeSet<HostStopTrigger>,
+    pub guest_events: BTreeSet<GuestExitEvent>,
+    pub faults: BTreeSet<FaultFact>,
 }
 
-pub enum PauseVerdict {
-    Pending(PauseTally),
-    Parked(AllParked),
-    Stop(StopReason),
-}
-
-impl PauseTally {
-    pub fn new(vcpus: BTreeSet<VcpuId>) -> Self {
-        Self {
-            members: vcpus.clone(),
-            awaiting: vcpus,
-            stop: None,
-        }
-    }
-
-    pub fn record(mut self, vcpu: VcpuId, report: VcpuReport) -> Self {
-        if !self.members.contains(&vcpu) {
-            return self;
-        }
-        match report {
-            VcpuReport::Parked => {
-                self.awaiting.remove(&vcpu);
-            }
-            VcpuReport::Stop(reason) => {
-                self.stop = Some(self.stop.map_or(reason, |r| r.join(reason)))
-            }
-            VcpuReport::Exited => {
-                let reason = StopReason::VcpuFault {
-                    vcpu,
-                    fault: VcpuFault::ThreadGone,
-                };
-                self.stop = Some(self.stop.map_or(reason, |r| r.join(reason)));
-            }
-        }
+impl ExitFacts {
+    pub fn merge(mut self, other: Self) -> Self {
+        self.host_triggers.extend(other.host_triggers);
+        self.guest_events.extend(other.guest_events);
+        self.faults.extend(other.faults);
         self
     }
 
-    pub fn verdict(self) -> PauseVerdict {
-        if let Some(reason) = self.stop {
-            PauseVerdict::Stop(reason)
-        } else if self.awaiting.is_empty() {
-            PauseVerdict::Parked(AllParked(()))
-        } else {
-            PauseVerdict::Pending(self)
+    /// Expected thread exits add no fault. Unexpected exits are ThreadGone.
+    pub fn from_vcpu_report(vcpu: VcpuId, report: VcpuReport) -> Self {
+        match report {
+            VcpuReport::Event(event) => event.into(),
+            VcpuReport::Fault(fault) => FaultFact::Vcpu { vcpu, fault }.into(),
+            VcpuReport::Parked | VcpuReport::Exited => Self::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExitTally {
-    members: BTreeSet<VcpuId>,
-    awaiting: BTreeSet<VcpuId>,
-    reason: StopReason,
-}
-
-pub enum ExitVerdict {
-    Pending(ExitTally),
-    Exited(AllExited, StopReason),
-}
-
-impl ExitTally {
-    pub fn new(vcpus: BTreeSet<VcpuId>, reason: StopReason) -> Self {
+impl From<HostStopTrigger> for ExitFacts {
+    fn from(trigger: HostStopTrigger) -> Self {
         Self {
-            members: vcpus.clone(),
-            awaiting: vcpus,
-            reason,
+            host_triggers: [trigger].into(),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<GuestExitEvent> for ExitFacts {
+    fn from(event: GuestExitEvent) -> Self {
+        Self {
+            guest_events: [event].into(),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<FaultFact> for ExitFacts {
+    fn from(fault: FaultFact) -> Self {
+        Self {
+            faults: [fault].into(),
+            ..Self::default()
+        }
+    }
+}
+
+pub fn should_error_hold(facts: &ExitFacts, policy: &LifecyclePolicy) -> bool {
+    policy.error_hold
+        && (!facts.faults.is_empty() || facts.guest_events.contains(&GuestExitEvent::Crash))
+}
+
+pub fn derive_exit_code(facts: &ExitFacts) -> i32 {
+    if !facts.faults.is_empty() || facts.guest_events.contains(&GuestExitEvent::Crash) {
+        1
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResourceId {
+    Vcpu(VcpuId),
+    Device(String),
+    Pit,
+    Task(u64),
+}
+
+/// Completion is reported data, not a proof of actual parking, draining or joining.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceReport {
+    Observed(ExitFacts),
+    Completed(ExitFacts),
+}
+
+/// Shared pause/freeze/stop bookkeeping, with phase-specific reports supplied by
+/// the shell. Membership survives completion so late facts are still retained.
+/// Unknown identities are ignored. Reports commute and are idempotent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Convergence {
+    members: BTreeSet<ResourceId>,
+    awaiting: BTreeSet<ResourceId>,
+    facts: ExitFacts,
+}
+
+impl Convergence {
+    pub fn new(members: BTreeSet<ResourceId>, facts: ExitFacts) -> Self {
+        Self {
+            awaiting: members.clone(),
+            members,
+            facts,
         }
     }
 
-    pub fn record(mut self, vcpu: VcpuId, report: VcpuReport) -> Self {
-        if !self.members.contains(&vcpu) {
+    pub fn record(mut self, resource: ResourceId, report: ResourceReport) -> Self {
+        if !self.members.contains(&resource) {
             return self;
         }
-        match report {
-            VcpuReport::Exited => {
-                self.awaiting.remove(&vcpu);
+        let facts = match report {
+            ResourceReport::Observed(facts) => facts,
+            ResourceReport::Completed(facts) => {
+                self.awaiting.remove(&resource);
+                facts
             }
-            VcpuReport::Stop(reason) => self.reason = self.reason.join(reason),
-            VcpuReport::Parked => {}
-        }
+        };
+        self.merge_facts(facts)
+    }
+
+    /// Records process-wide triggers and faults, such as policy timeouts.
+    pub fn merge_facts(mut self, facts: ExitFacts) -> Self {
+        self.facts = self.facts.merge(facts);
         self
     }
 
-    pub fn verdict(self) -> ExitVerdict {
-        if self.awaiting.is_empty() {
-            ExitVerdict::Exited(AllExited(()), self.reason)
-        } else {
-            ExitVerdict::Pending(self)
-        }
+    pub fn members(&self) -> &BTreeSet<ResourceId> {
+        &self.members
+    }
+
+    pub fn awaiting(&self) -> &BTreeSet<ResourceId> {
+        &self.awaiting
+    }
+
+    pub fn facts(&self) -> &ExitFacts {
+        &self.facts
+    }
+
+    /// Only a data predicate. The shell must establish its own completion proof.
+    pub fn is_complete(&self) -> bool {
+        self.awaiting.is_empty()
+    }
+
+    pub fn into_facts(self) -> ExitFacts {
+        self.facts
     }
 }
-
-pub struct AllParked(());
-pub struct AllExited(());
 
 pub mod rules {
-    use api::lifecycle::SnapshotConfig;
+    use api::lifecycle::{LifecyclePolicy, SnapshotConfig};
 
-    use super::{ConfigEdit, Op};
+    use super::{BusyKind, ConfigEdit, GuestPhase, HostStopTrigger, Op, Phase};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Rejection {
-        NotBuilt,
-        AlreadyStarted,
+        NotOwned,
+        RequiresOwned,
+        AlreadyOwned,
         ConfigFrozen,
+        Importing,
         Busy,
         UseResume,
         ShuttingDown,
+        ErrorHeld,
         RequiresPaused,
+        RequiresRunning,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum FromConfiguring {
+    pub enum Action {
         Edit(ConfigEdit),
-        Build { then_start: bool },
-        Restore(SnapshotConfig),
-        Exit,
-        Reject(Rejection),
-    }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FromBuilt {
+        SetLifecyclePolicy(LifecyclePolicy),
+        /// Build finishes in Owned/Paused with no retained startup origin.
+        Build,
+        /// Configuring-only build-and-run shortcut.
         Start,
-        Done,
-        Stop,
-        Reject(Rejection),
-    }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FromRunning {
+        Restore(SnapshotConfig),
         Pause,
-        Done,
-        Stop,
-        Reject(Rejection),
-    }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FromPausing {
-        Join,
-        Stop,
-        Reject(Rejection),
-    }
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum FromPaused {
+        JoinPause,
         Resume,
         Save(SnapshotConfig),
+        /// Inject and reply, without waiting for guest cooperation.
+        PressPowerButton,
+        BeginStopping(HostStopTrigger),
+        /// An idempotent shutdown still contributes its trigger to ExitFacts.
+        RecordStopTrigger(HostStopTrigger),
+        /// Includes ErrorHeld: exit without applying error_hold again.
+        Exit(HostStopTrigger),
         Done,
-        Stop,
-        Reject(Rejection),
-    }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FromStopping {
-        Done,
-        Reject(Rejection),
     }
 
-    pub fn configuring(op: Op) -> FromConfiguring {
-        use FromConfiguring::*;
-        match op {
-            Op::Configure(edit) => Edit(edit),
-            Op::Build => Build { then_start: false },
-            Op::Start => Build { then_start: true },
-            Op::RestoreSnapshot(config) => Restore(config),
-            Op::ShutdownVmm => Exit,
-            _ => Reject(Rejection::NotBuilt),
-        }
-    }
-    pub fn built(op: &Op) -> FromBuilt {
-        use FromBuilt::*;
-        match op {
-            Op::Start => Start,
-            Op::Build => Done,
-            Op::ShutdownVmm => Stop,
-            Op::Configure(_) | Op::RestoreSnapshot(_) => Reject(Rejection::ConfigFrozen),
-            Op::SaveSnapshot(_) => Reject(Rejection::RequiresPaused),
-            _ => Reject(Rejection::NotBuilt),
-        }
-    }
-    pub fn running(op: &Op) -> FromRunning {
-        use FromRunning::*;
-        match op {
-            Op::Pause => Pause,
-            Op::Start | Op::Resume => Done,
-            Op::ShutdownVmm => Stop,
-            Op::Configure(_) | Op::RestoreSnapshot(_) => Reject(Rejection::ConfigFrozen),
-            Op::Build => Reject(Rejection::AlreadyStarted),
-            Op::SaveSnapshot(_) => Reject(Rejection::RequiresPaused),
-        }
-    }
-    pub fn pausing(op: &Op) -> FromPausing {
-        match op {
-            Op::Pause => FromPausing::Join,
-            Op::ShutdownVmm => FromPausing::Stop,
-            _ => FromPausing::Reject(Rejection::Busy),
-        }
-    }
-    pub fn paused(op: &Op) -> FromPaused {
-        use FromPaused::*;
-        match op {
-            Op::Resume => Resume,
-            Op::Pause => Done,
-            Op::ShutdownVmm => Stop,
-            Op::SaveSnapshot(config) => Save(config.clone()),
-            Op::Start => Reject(Rejection::UseResume),
-            Op::Build => Reject(Rejection::AlreadyStarted),
-            Op::Configure(_) | Op::RestoreSnapshot(_) => Reject(Rejection::ConfigFrozen),
-        }
-    }
-    pub fn stopping(op: &Op) -> FromStopping {
-        match op {
-            Op::ShutdownVmm => FromStopping::Done,
-            _ => FromStopping::Reject(Rejection::ShuttingDown),
+    pub fn admit(phase: Phase, op: Op) -> Result<Action, Rejection> {
+        use GuestPhase::{Busy, Paused, Running};
+        use Phase::{Configuring, ErrorHeld, Importing, Owned, Stopping};
+
+        match (phase, op) {
+            (_, Op::ShutdownVmm) => {
+                let trigger = HostStopTrigger::ShutdownVmm;
+                Ok(match phase {
+                    Owned(_) => Action::BeginStopping(trigger),
+                    Stopping => Action::RecordStopTrigger(trigger),
+                    Configuring | Importing | ErrorHeld => Action::Exit(trigger),
+                })
+            }
+            (Owned(_), Op::PowerOffVm) => Ok(Action::BeginStopping(HostStopTrigger::PowerOffVm)),
+            (_, Op::PowerOffVm) => Err(Rejection::RequiresOwned),
+            (Configuring, Op::Configure(edit)) => Ok(Action::Edit(edit)),
+            (Configuring, Op::SetLifecyclePolicy(policy)) => Ok(Action::SetLifecyclePolicy(policy)),
+            (Configuring, Op::Build) => Ok(Action::Build),
+            (Configuring, Op::Start) => Ok(Action::Start),
+            (Configuring, Op::RestoreSnapshot(config)) => Ok(Action::Restore(config)),
+            (Configuring, _) => Err(Rejection::NotOwned),
+            (Importing, _) => Err(Rejection::Importing),
+            (Owned(Busy(BusyKind::Pausing)), Op::Pause) => Ok(Action::JoinPause),
+            (Owned(Busy(_)), _) => Err(Rejection::Busy),
+            (Owned(_), Op::Configure(_) | Op::SetLifecyclePolicy(_) | Op::RestoreSnapshot(_)) => {
+                Err(Rejection::ConfigFrozen)
+            }
+            (Owned(_), Op::Build) => Err(Rejection::AlreadyOwned),
+            (Owned(_), Op::Start) => Err(Rejection::UseResume),
+            (Owned(Running), Op::Pause) => Ok(Action::Pause),
+            (Owned(Paused), Op::Pause) | (Owned(Running), Op::Resume) => Ok(Action::Done),
+            (Owned(Paused), Op::Resume) => Ok(Action::Resume),
+            (Owned(Paused), Op::SaveSnapshot(config)) => Ok(Action::Save(config)),
+            (Owned(Running), Op::SaveSnapshot(_)) => Err(Rejection::RequiresPaused),
+            (Owned(Running), Op::PressPowerButton) => Ok(Action::PressPowerButton),
+            (Owned(Paused), Op::PressPowerButton) => Err(Rejection::RequiresRunning),
+            (Stopping, _) => Err(Rejection::ShuttingDown),
+            (ErrorHeld, _) => Err(Rejection::ErrorHeld),
         }
     }
 }
 
-pub fn stray_report(vcpu: VcpuId, report: VcpuReport) -> Option<StopReason> {
+/// A thread exit outside expected teardown is a fault, not a normal guest event.
+pub fn stray_report(vcpu: VcpuId, report: VcpuReport) -> ExitFacts {
     match report {
-        VcpuReport::Parked => None,
-        VcpuReport::Stop(reason) => Some(reason),
-        VcpuReport::Exited => Some(StopReason::VcpuFault {
+        VcpuReport::Exited => FaultFact::Vcpu {
             vcpu,
             fault: VcpuFault::ThreadGone,
-        }),
+        }
+        .into(),
+        _ => ExitFacts::from_vcpu_report(vcpu, report),
     }
 }
 
@@ -337,131 +390,216 @@ pub fn stray_report(vcpu: VcpuId, report: VcpuReport) -> Option<StopReason> {
 mod tests {
     use super::*;
 
-    fn ids() -> BTreeSet<VcpuId> {
-        [VcpuId(0), VcpuId(1)].into()
+    fn ids() -> BTreeSet<ResourceId> {
+        [
+            ResourceId::Vcpu(VcpuId(0)),
+            ResourceId::Vcpu(VcpuId(1)),
+            ResourceId::Device("disk0".into()),
+            ResourceId::Pit,
+            ResourceId::Task(7),
+        ]
+        .into()
     }
 
     #[test]
-    fn stop_join_laws() {
-        let reasons = [
-            StopReason::GuestReset,
-            StopReason::GuestPowerOff,
-            StopReason::HostRequest,
-            StopReason::GuestCrash,
-            StopReason::VcpuFault {
+    fn exit_facts_merge_laws() {
+        let facts = [
+            ExitFacts::from(GuestExitEvent::Reset),
+            ExitFacts::from(GuestExitEvent::PowerOff),
+            ExitFacts::from(HostStopTrigger::ShutdownVmm),
+            ExitFacts::from(GuestExitEvent::Crash),
+            ExitFacts::from(FaultFact::Vcpu {
                 vcpu: VcpuId(0),
                 fault: VcpuFault::ThreadGone,
-            },
+            }),
         ];
-        for a in reasons {
-            for b in reasons {
-                assert_eq!(a.join(a), a);
-                assert_eq!(a.join(b), b.join(a));
-                for c in reasons {
-                    assert_eq!(a.join(b).join(c), a.join(b.join(c)));
+        for a in &facts {
+            for b in &facts {
+                assert_eq!(a.clone().merge(a.clone()), *a);
+                assert_eq!(a.clone().merge(b.clone()), b.clone().merge(a.clone()));
+                for c in &facts {
+                    assert_eq!(
+                        a.clone().merge(b.clone()).merge(c.clone()),
+                        a.clone().merge(b.clone().merge(c.clone()))
+                    );
                 }
             }
         }
+        let normal = facts[0]
+            .clone()
+            .merge(facts[1].clone())
+            .merge(facts[2].clone());
+        let policy = LifecyclePolicy {
+            error_hold: true,
+            ..LifecyclePolicy::default()
+        };
+        assert_eq!(derive_exit_code(&normal), 0);
+        assert!(!should_error_hold(&normal, &policy));
+        for abnormal in &facts[3..] {
+            let merged = normal.clone().merge(abnormal.clone());
+            assert_eq!(derive_exit_code(&merged), 1);
+            assert!(should_error_hold(&merged, &policy));
+            assert!(!should_error_hold(&merged, &LifecyclePolicy::default()));
+        }
     }
 
     #[test]
-    fn pause_fold_is_commutative_and_idempotent() {
+    fn convergence_fold_is_commutative_and_idempotent() {
         let reports = [
-            (VcpuId(0), VcpuReport::Parked),
-            (VcpuId(0), VcpuReport::Stop(StopReason::GuestPowerOff)),
-            (VcpuId(1), VcpuReport::Exited),
-            (VcpuId(99), VcpuReport::Stop(StopReason::GuestCrash)),
+            (
+                ResourceId::Vcpu(VcpuId(0)),
+                ResourceReport::Completed(ExitFacts::default()),
+            ),
+            (
+                ResourceId::Vcpu(VcpuId(0)),
+                ResourceReport::Observed(GuestExitEvent::PowerOff.into()),
+            ),
+            (
+                ResourceId::Device("disk0".into()),
+                ResourceReport::Completed(
+                    FaultFact::Backend {
+                        id: "disk0".into(),
+                        message: "flush failed".into(),
+                    }
+                    .into(),
+                ),
+            ),
+            (
+                ResourceId::Vcpu(VcpuId(99)),
+                ResourceReport::Observed(GuestExitEvent::Crash.into()),
+            ),
         ];
-        for a in reports {
-            for b in reports {
-                let tally = PauseTally::new(ids());
+        for (a_id, a) in &reports {
+            for (b_id, b) in &reports {
+                let tally = Convergence::new(ids(), ExitFacts::default());
                 assert_eq!(
-                    tally.clone().record(a.0, a.1).record(b.0, b.1),
-                    tally.clone().record(b.0, b.1).record(a.0, a.1)
+                    tally
+                        .clone()
+                        .record(a_id.clone(), a.clone())
+                        .record(b_id.clone(), b.clone()),
+                    tally
+                        .clone()
+                        .record(b_id.clone(), b.clone())
+                        .record(a_id.clone(), a.clone())
                 );
                 assert_eq!(
-                    tally.clone().record(a.0, a.1),
-                    tally.record(a.0, a.1).record(a.0, a.1)
+                    tally.clone().record(a_id.clone(), a.clone()),
+                    tally
+                        .record(a_id.clone(), a.clone())
+                        .record(a_id.clone(), a.clone())
                 );
             }
         }
     }
 
     #[test]
-    fn stop_after_parked_or_exited_is_retained_but_unknown_is_absorbed() {
-        let tally = PauseTally::new(ids())
-            .record(VcpuId(0), VcpuReport::Parked)
-            .record(VcpuId(0), VcpuReport::Stop(StopReason::GuestPowerOff));
-        assert!(matches!(
-            tally.verdict(),
-            PauseVerdict::Stop(StopReason::GuestPowerOff)
-        ));
-        let tally = ExitTally::new(ids(), StopReason::HostRequest)
-            .record(VcpuId(0), VcpuReport::Exited)
-            .record(VcpuId(0), VcpuReport::Stop(StopReason::GuestCrash))
+    fn facts_after_completion_are_retained_but_unknown_is_absorbed() {
+        let expected = ExitFacts::from(HostStopTrigger::PowerOffVm)
+            .merge(HostStopTrigger::ShutdownVmm.into())
+            .merge(GuestExitEvent::PowerOff.into())
+            .merge(GuestExitEvent::Crash.into())
+            .merge(
+                FaultFact::Backend {
+                    id: "disk0".into(),
+                    message: "flush failed".into(),
+                }
+                .into(),
+            );
+        let tally = Convergence::new(ids(), HostStopTrigger::PowerOffVm.into())
             .record(
-                VcpuId(99),
-                VcpuReport::Stop(StopReason::VcpuFault {
-                    vcpu: VcpuId(99),
-                    fault: VcpuFault::ThreadGone,
-                }),
+                ResourceId::Vcpu(VcpuId(0)),
+                ResourceReport::Completed(GuestExitEvent::PowerOff.into()),
             )
-            .record(VcpuId(1), VcpuReport::Exited);
-        assert!(matches!(
-            tally.verdict(),
-            ExitVerdict::Exited(_, StopReason::GuestCrash)
-        ));
-    }
-
-    #[test]
-    fn exit_fold_laws() {
-        let events = [
-            VcpuReport::Parked,
-            VcpuReport::Exited,
-            VcpuReport::Stop(StopReason::GuestCrash),
-        ];
-        for a in events {
-            for b in events {
-                let tally = ExitTally::new(ids(), StopReason::GuestReset);
-                assert_eq!(
-                    tally.clone().record(VcpuId(0), a).record(VcpuId(0), b),
-                    tally.clone().record(VcpuId(0), b).record(VcpuId(0), a)
-                );
-                assert_eq!(
-                    tally.clone().record(VcpuId(0), a),
-                    tally.record(VcpuId(0), a).record(VcpuId(0), a)
-                );
-            }
-        }
+            .record(
+                ResourceId::Vcpu(VcpuId(0)),
+                ResourceReport::Observed(GuestExitEvent::Crash.into()),
+            )
+            .record(
+                ResourceId::Vcpu(VcpuId(99)),
+                ResourceReport::Completed(FaultFact::PauseTimeout.into()),
+            )
+            .record(
+                ResourceId::Device("disk0".into()),
+                ResourceReport::Completed(
+                    FaultFact::Backend {
+                        id: "disk0".into(),
+                        message: "flush failed".into(),
+                    }
+                    .into(),
+                ),
+            )
+            .merge_facts(HostStopTrigger::ShutdownVmm.into());
+        assert!(!tally.is_complete());
+        assert_eq!(tally.members(), &ids());
+        assert_eq!(tally.awaiting().len(), 3);
+        let tally = tally
+            .record(
+                ResourceId::Vcpu(VcpuId(1)),
+                ResourceReport::Completed(ExitFacts::default()),
+            )
+            .record(
+                ResourceId::Pit,
+                ResourceReport::Completed(ExitFacts::default()),
+            )
+            .record(
+                ResourceId::Task(7),
+                ResourceReport::Completed(ExitFacts::default()),
+            );
+        assert!(tally.is_complete());
+        assert_eq!(tally.facts(), &expected);
+        assert_eq!(tally.into_facts(), expected);
     }
 
     #[test]
     fn snapshot_and_retry_admission() {
-        use rules::*;
+        use rules::{Action, Rejection, admit};
         let config = SnapshotConfig {
             path: "/snapshot".into(),
         };
-        let save = Op::SaveSnapshot(config.clone());
-        assert!(matches!(paused(&save), FromPaused::Save(_)));
-        assert!(matches!(
-            running(&save),
-            FromRunning::Reject(Rejection::RequiresPaused)
-        ));
-        assert!(matches!(
-            configuring(Op::RestoreSnapshot(config)),
-            FromConfiguring::Restore(_)
-        ));
-        assert_eq!(paused(&Op::Start), FromPaused::Reject(Rejection::UseResume));
-        assert_eq!(pausing(&Op::Pause), FromPausing::Join);
-        assert_eq!(running(&Op::Start), FromRunning::Done);
-        assert_eq!(stopping(&Op::ShutdownVmm), FromStopping::Done);
-        assert!(matches!(
-            PauseTally::new(BTreeSet::new()).verdict(),
-            PauseVerdict::Parked(_)
-        ));
-        assert!(matches!(
-            ExitTally::new(BTreeSet::new(), StopReason::HostRequest).verdict(),
-            ExitVerdict::Exited(_, _)
-        ));
+        let paused = Phase::Owned(GuestPhase::Paused);
+        let running = Phase::Owned(GuestPhase::Running);
+        assert_eq!(
+            admit(paused, Op::SaveSnapshot(config.clone())),
+            Ok(Action::Save(config.clone()))
+        );
+        assert_eq!(
+            admit(running, Op::SaveSnapshot(config.clone())),
+            Err(Rejection::RequiresPaused)
+        );
+        assert_eq!(
+            admit(Phase::Configuring, Op::RestoreSnapshot(config.clone())),
+            Ok(Action::Restore(config))
+        );
+        assert_eq!(admit(Phase::Configuring, Op::Build), Ok(Action::Build));
+        assert_eq!(admit(Phase::Configuring, Op::Start), Ok(Action::Start));
+        assert_eq!(admit(paused, Op::Start), Err(Rejection::UseResume));
+        assert_eq!(admit(running, Op::Start), Err(Rejection::UseResume));
+        assert_eq!(admit(paused, Op::Resume), Ok(Action::Resume));
+        assert_eq!(admit(paused, Op::Pause), Ok(Action::Done));
+        assert_eq!(
+            admit(Phase::Owned(GuestPhase::Busy(BusyKind::Pausing)), Op::Pause),
+            Ok(Action::JoinPause)
+        );
+        assert_eq!(
+            admit(running, Op::PressPowerButton),
+            Ok(Action::PressPowerButton)
+        );
+        assert_eq!(
+            admit(paused, Op::PressPowerButton),
+            Err(Rejection::RequiresRunning)
+        );
+        assert_eq!(
+            admit(Phase::Configuring, Op::PowerOffVm),
+            Err(Rejection::RequiresOwned)
+        );
+        assert_eq!(
+            admit(Phase::Stopping, Op::ShutdownVmm),
+            Ok(Action::RecordStopTrigger(HostStopTrigger::ShutdownVmm))
+        );
+        assert_eq!(
+            admit(Phase::ErrorHeld, Op::ShutdownVmm),
+            Ok(Action::Exit(HostStopTrigger::ShutdownVmm))
+        );
+        assert!(Convergence::new(BTreeSet::new(), ExitFacts::default()).is_complete());
     }
 }

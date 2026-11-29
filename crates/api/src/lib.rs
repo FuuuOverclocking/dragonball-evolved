@@ -48,8 +48,18 @@ define_schema! {
         lifecycle::RestoreSnapshot -> ApiResult<()> {
             route: POST /v1/restore-snapshot;
         }
+        lifecycle::PressPowerButton -> ApiResult<()> {
+            route: POST /v1/press-power-button;
+        }
+        lifecycle::PowerOffVm -> ApiResult<()> {
+            route: POST /v1/poweroff-vm;
+        }
         lifecycle::ShutdownVmm -> ApiResult<()> {
             route: POST /v1/shutdown-vmm;
+        }
+        lifecycle::SetLifecyclePolicy -> ApiResult<()> {
+            config: ".lifecycle.policy";
+            route: PUT /v1/lifecycle-policy;
         }
         instance_info::GetInstanceInfo -> instance_info::InstanceInfo {
             route: GET /v1/;

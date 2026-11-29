@@ -7,32 +7,42 @@ pub struct GetInstanceInfo;
 pub struct InstanceInfo {
     pub id: String,
     pub version: String,
-    pub state: VmState,
+    pub state: VmmState,
+}
+
+/// Process ownership and lifecycle; a guest state exists only while owned.
+#[api_macros::api_type]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum VmmState {
+    #[default]
+    Configuring,
+    Importing,
+    Owned {
+        guest: GuestState,
+    },
+    Stopping,
+    ErrorHeld,
 }
 
 #[api_macros::api_type]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum VmState {
-    /// No VM yet; configuration ops are accepted.
-    #[default]
-    Configuring,
-
-    /// VM built, vCPUs parked at the boot entry; the guest has not run.
-    Built,
-
-    /// The guest is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum GuestState {
     Running,
-
-    /// Waiting for every vCPU to park.
-    Pausing,
-
-    /// Every vCPU is parked.
+    /// vCPUs and device activity are quiesced, including immediately after Build.
     Paused,
+    Busy {
+        operation: BusyOperation,
+    },
+}
 
-    /// Waiting for every vCPU thread to exit.
-    Stopping,
-
-    /// VM resources are released; the VMM is exiting.
-    Stopped,
+/// Owned-only transitions; irreversible teardown is VmmState::Stopping instead.
+#[api_macros::api_type]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BusyOperation {
+    Pausing,
+    Snapshotting,
+    Freezing,
 }
