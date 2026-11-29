@@ -692,14 +692,35 @@ fn worker(
                 }
             }
         }
+        let run = std::ptr::from_mut(fd.get_kvm_run());
         let result = match fd.run() {
             Ok(VcpuExit::IoIn(port, data)) => {
                 pending_io = true;
-                io(IoExit::PioRead(port, data))
+                // SAFETY: only the owner reads disjoint IO metadata after KVM_RUN returns.
+                let size = unsafe { (*run).__bindgen_anon_1.io.size } as usize;
+                'items: {
+                    for item in data.chunks_mut(size) {
+                        match io(IoExit::PioRead(port, item)) {
+                            Ok(None) => {}
+                            terminal => break 'items terminal,
+                        }
+                    }
+                    Ok(None)
+                }
             }
             Ok(VcpuExit::IoOut(port, data)) => {
                 pending_io = true;
-                io(IoExit::PioWrite(port, data))
+                // SAFETY: only the owner reads disjoint IO metadata after KVM_RUN returns.
+                let size = unsafe { (*run).__bindgen_anon_1.io.size } as usize;
+                'items: {
+                    for item in data.chunks(size) {
+                        match io(IoExit::PioWrite(port, item)) {
+                            Ok(None) => {}
+                            terminal => break 'items terminal,
+                        }
+                    }
+                    Ok(None)
+                }
             }
             Ok(VcpuExit::MmioRead(addr, data)) => {
                 pending_io = true;

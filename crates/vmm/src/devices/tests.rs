@@ -1253,6 +1253,141 @@ fn pit_chips(guest: &crate::vcpu::tests::TimerGuest) -> Vec<kvm_bindings::kvm_ir
 }
 
 #[test]
+fn kvm_worker_pio_batches_preserve_pit_item_width_and_order() {
+    use crate::lifecycle::{StopReason, VcpuId, VcpuReport};
+    use crate::vcpu::{IoExit, VcpuHandle};
+
+    for (instruction, count, write) in [
+        (&[0xf3, 0x6c][..], 2, false),
+        (&[0x66, 0xf3, 0x6d][..], 1, false),
+        (&[0xf3, 0x6e][..], 2, true),
+    ] {
+        let path = TempPath::new("sock");
+        let (mut guest, map, memory) = pit_fixture(&path);
+        let mut devices = Devices::new(&spec(&path), &guest.vm, memory.view(), &map).unwrap();
+        devices.pause().unwrap();
+        let bus = devices.io_bus();
+        program_pit(&mut guest, &bus, 0, 0x1234);
+        bus.pio_write(0x61, &[0]).unwrap();
+        bus.pio_write(0x43, &[0xb0]).unwrap();
+        if !write {
+            bus.pio_write(0x42, &[0x34]).unwrap();
+            bus.pio_write(0x42, &[0x12]).unwrap();
+            bus.pio_write(0x43, &[0x80]).unwrap();
+            assert_eq!(
+                devices.record().unwrap().pit.channels[2].count_latch,
+                Some(pit::CountLatch::Word(0x1234))
+            );
+        }
+        let mut code = vec![0xfc];
+        code.extend_from_slice(instruction);
+        code.extend_from_slice(&[0x89, 0x0d, 0x10, 0x60, 0, 0]);
+        code.extend_from_slice(&[0x89, if write { 0x35 } else { 0x3d }, 0x14, 0x60, 0, 0]);
+        code.extend_from_slice(&[0xe6, 0x80]);
+        guest.memory.write_slice(&code, GuestAddress(0)).unwrap();
+        guest
+            .memory
+            .write_slice(
+                if write {
+                    &[0x34, 0x12, 0xa5, 0xa5]
+                } else {
+                    &[0xa5; 4]
+                },
+                GuestAddress(0x6000),
+            )
+            .unwrap();
+        let mut regs = guest.fd.get_regs().unwrap();
+        regs.rip = 0;
+        regs.rcx = count;
+        regs.rdx = 0x42;
+        regs.rdi = 0x6000;
+        regs.rsi = 0x6000;
+        guest.fd.set_regs(&regs).unwrap();
+        let (reports, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done, completion) = std::sync::mpsc::channel();
+        let mut items = Vec::new();
+        let handle = VcpuHandle::spawn(VcpuId(0), guest.fd, guest.caps, reports, move |exit| {
+            match exit {
+                IoExit::PioRead(0x42, data) => {
+                    bus.pio_read(0x42, data)?;
+                    items.push(data.to_vec());
+                }
+                IoExit::PioWrite(0x42, data) => {
+                    bus.pio_write(0x42, data)?;
+                    items.push(data.to_vec());
+                }
+                IoExit::PioWrite(0x80, _) => {
+                    done.send(std::mem::take(&mut items))?;
+                    return Ok(Some(StopReason::GuestPowerOff));
+                }
+                _ => anyhow::bail!("unexpected PIO batch guest exit"),
+            }
+            Ok(None)
+        })
+        .unwrap();
+        handle.run();
+        let items = completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(handle);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (VcpuId(0), VcpuReport::Stop(StopReason::GuestPowerOff))
+        );
+        assert_eq!(rx.try_recv().unwrap(), (VcpuId(0), VcpuReport::Exited));
+        let expected = if count == 2 { [0x34, 0x12] } else { [0xff; 2] };
+        assert_eq!(
+            items,
+            if count == 2 {
+                vec![vec![0x34], vec![0x12]]
+            } else {
+                vec![vec![0xff; 2]]
+            }
+        );
+        let mut actual = [0; 4];
+        memory
+            .view()
+            .memory()
+            .read_slice(&mut actual, GuestAddress(0x6000))
+            .unwrap();
+        assert_eq!(actual, [expected[0], expected[1], 0xa5, 0xa5]);
+        assert_eq!(
+            memory
+                .view()
+                .memory()
+                .read_obj::<u32>(GuestAddress(0x6010))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            memory
+                .view()
+                .memory()
+                .read_obj::<u32>(GuestAddress(0x6014))
+                .unwrap(),
+            0x6002
+        );
+        let channel = devices.record().unwrap().pit.channels[2].clone();
+        assert_eq!(channel.access, pit::Access::Word);
+        assert_eq!(channel.gate, pit::Gate::Low);
+        assert_eq!(
+            channel.count,
+            pit::CountState::Loaded(pit::Counter::Armed {
+                reload: 0x1234,
+                phase: 0
+            })
+        );
+        assert_eq!(
+            channel.count_latch,
+            if count == 1 {
+                Some(pit::CountLatch::Word(0x1234))
+            } else {
+                None
+            }
+        );
+        assert_eq!(channel.read_phase, pit::ReadPhase::First);
+    }
+}
+
+#[test]
 fn userspace_pit_one_shot_snapshot_before_and_after_completion_never_refires() {
     let source_path = TempPath::new("sock");
     let (mut source, map, memory) = pit_fixture(&source_path);
