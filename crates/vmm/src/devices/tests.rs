@@ -1262,7 +1262,7 @@ fn pit_chips(guest: &crate::vcpu::tests::TimerGuest) -> Vec<kvm_bindings::kvm_ir
 
 #[test]
 fn kvm_worker_pio_batches_preserve_pit_item_width_and_order() {
-    use crate::lifecycle::{StopReason, VcpuId, VcpuReport};
+    use crate::lifecycle::{GuestExitEvent, VcpuId, VcpuReport};
     use crate::vcpu::{IoExit, VcpuHandle};
 
     for (instruction, count, write) in [
@@ -1326,7 +1326,7 @@ fn kvm_worker_pio_batches_preserve_pit_item_width_and_order() {
                 }
                 IoExit::PioWrite(0x80, _) => {
                     done.send(std::mem::take(&mut items))?;
-                    return Ok(Some(StopReason::GuestPowerOff));
+                    return Ok(Some(GuestExitEvent::PowerOff));
                 }
                 _ => anyhow::bail!("unexpected PIO batch guest exit"),
             }
@@ -1335,10 +1335,10 @@ fn kvm_worker_pio_batches_preserve_pit_item_width_and_order() {
         .unwrap();
         handle.run();
         let items = completion.recv_timeout(Duration::from_secs(5)).unwrap();
-        drop(handle);
+        handle.join().unwrap();
         assert_eq!(
             rx.try_recv().unwrap(),
-            (VcpuId(0), VcpuReport::Stop(StopReason::GuestPowerOff))
+            (VcpuId(0), VcpuReport::Event(GuestExitEvent::PowerOff))
         );
         assert_eq!(rx.try_recv().unwrap(), (VcpuId(0), VcpuReport::Exited));
         let expected = if count == 2 { [0x34, 0x12] } else { [0xff; 2] };

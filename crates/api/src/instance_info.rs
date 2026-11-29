@@ -8,6 +8,16 @@ pub struct InstanceInfo {
     pub id: String,
     pub version: String,
     pub state: VmmState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<DiagnosticScene>,
+}
+
+#[api_macros::api_type]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticScene {
+    pub freeze_confirmed: bool,
+    pub residual_task: bool,
+    pub resources_reclaimed: bool,
 }
 
 /// Process ownership and lifecycle; a guest state exists only while owned.

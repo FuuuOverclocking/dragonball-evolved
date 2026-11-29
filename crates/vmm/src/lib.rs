@@ -40,31 +40,34 @@ pub fn start(ctx: ProcessContext) -> Result<VmmClient> {
 async fn vmm_main(mut server: VmmServer, ctx: ProcessContext) -> VmmExitStatus {
     // Threads spawned after this inherit the filter, including vCPU workers.
     seccomp::apply().context("install VMM seccomp filter")?;
-    let mut machine = lifecycle::Machine::Configuring(Default::default());
+    let ctx = Arc::new(ctx);
+    let mut runtime = lifecycle::Runtime::new(ctx.clone());
     let mut requests_open = true;
     loop {
-        let input = tokio::select! {
-            biased;
-            report = machine.next_report() => report.map(|(id, report)| lifecycle::Input::Vcpu(id, report)),
+        let control = tokio::select! {
             request = server.recv(), if requests_open => match request {
-                Some(request) => server.dispatch(request, &machine, &ctx),
-                // Disable the closed channel, but keep processing vCPU
-                // reports. A pending future inside this arm would wedge the
-                // whole loop after the final API sender was dropped.
-                None => { requests_open = false; None },
+                Some(request) => match server.dispatch(request, &runtime.vmm, &ctx) {
+                    Some(input) => runtime.input(input),
+                    _ => lifecycle::LoopControl::Continue,
+                },
+                None => { requests_open = false; lifecycle::LoopControl::Continue },
+            },
+            event = runtime.next_event() => match event {
+                lifecycle::RuntimeEvent::Task(event) => runtime.completed(event),
+                lifecycle::RuntimeEvent::Retained(scene) => runtime.retained(scene),
+                lifecycle::RuntimeEvent::Report(id, report) => runtime.input(lifecycle::Input::Vcpu(id, report)),
+                lifecycle::RuntimeEvent::ReportsClosed => runtime.reports_closed(),
+                lifecycle::RuntimeEvent::Deadline => runtime.timeout(),
             },
         };
-        let Some(input) = input else { continue };
-        let (next, replies) = machine.step(input, &ctx);
-        machine = next;
-        server.complete(replies);
-        if let lifecycle::Machine::Stopped(reason) = &machine {
+        server.complete(runtime.take_replies());
+        if let lifecycle::LoopControl::Exit(facts) = control {
+            logger::info_unlimited!("VMM exit facts: {facts:?}");
             server.finish();
-            return match reason {
-                lifecycle::StopReason::VcpuFault { vcpu, fault } => {
-                    Err(anyhow::anyhow!("vCPU {} fault: {fault:?}", vcpu.0))
-                }
-                _ => Ok(()),
+            return if lifecycle::derive_exit_code(&facts) == 0 {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("VMM exited with faults: {facts:?}"))
             };
         }
     }

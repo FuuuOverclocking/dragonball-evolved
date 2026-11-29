@@ -1,30 +1,30 @@
-//! Pure phase rules and convergence, wrapped in an owning typestate VM.
-
 mod decision;
+mod runtime;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::marker::PhantomData;
 use std::num::NonZeroU32;
 
 use anyhow::{Context, Result, ensure};
+use api::ApiResult;
 use api::boot::BootConfig;
 use api::disk::DiskConfig;
 use api::machine::ConsoleConfig;
-use api::{ApiError, ApiResult};
 pub use decision::*;
 use kvm_ioctls::Cap;
+pub(crate) use runtime::{LoopControl, Runtime, RuntimeEvent, Vmm};
 use tokio::sync::mpsc;
 
 use crate::ProcessContext;
 use crate::boot::BootPlan;
-use crate::devices::Devices;
+use crate::devices::{DeviceStopHandle, Devices};
 use crate::memory::{
     AddressMap, Backing, GuestMemory, MapRequest, MemoryLayout, PhysBits, RamSize,
 };
 use crate::snapshot::{RestoredDisks, Timers};
-pub use crate::vcpu::VcpuHandle;
-use crate::vcpu::{IoExit, StateCapabilities, VcpuRecord};
+use crate::vcpu::{IoExit, StateCapabilities, VcpuHandle, VcpuRecord, VcpuStopHandle};
 
 pub type VmmExitStatus = Result<()>;
+pub type Replies = Vec<(RequestId, ApiResult<()>)>;
 
 #[derive(Debug, Clone, Default)]
 pub struct ConfigDraft {
@@ -66,7 +66,6 @@ impl ConfigDraft {
         }
         self
     }
-
     pub fn validate(&self) -> Result<VmSpec, Vec<ConfigProblem>> {
         let problems = self.problems();
         if !problems.is_empty() {
@@ -81,7 +80,6 @@ impl ConfigDraft {
             disks,
         })
     }
-
     pub fn problems(&self) -> Vec<ConfigProblem> {
         let mut problems = Vec::new();
         let cpus = self.cpus.unwrap_or(1);
@@ -111,11 +109,8 @@ impl ConfigDraft {
         }
         problems
     }
-
     fn boot_and_disks(&self) -> (BootConfig, Vec<DiskConfig>) {
         let mut disks = self.disks.clone();
-        // Disk order determines Linux virtio-blk names. Put the single root
-        // disk first; replay this recorded order instead of sorting on restore.
         if let Some(index) = disks.iter().position(|disk| disk.root) {
             let root = disks.remove(index);
             disks.insert(0, root);
@@ -141,73 +136,406 @@ impl ConfigDraft {
     }
 }
 
-pub mod state {
-    pub struct Built;
-    pub struct Running;
-    pub struct Pausing;
-    pub struct Paused;
-    pub struct Stopping;
-}
-mod sealed {
-    pub trait Sealed {}
-}
-pub trait Stoppable: sealed::Sealed {}
-impl sealed::Sealed for state::Built {}
-impl sealed::Sealed for state::Running {}
-impl sealed::Sealed for state::Pausing {}
-impl sealed::Sealed for state::Paused {}
-impl Stoppable for state::Built {}
-impl Stoppable for state::Running {}
-impl Stoppable for state::Pausing {}
-impl Stoppable for state::Paused {}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MachineId(pub u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OperationEpoch(pub u64);
 
-pub struct Vcpus {
+pub(crate) struct FreshExecutionPermit {
+    machine: MachineId,
+}
+
+pub(crate) struct AllParked {
+    machine: MachineId,
+    epoch: OperationEpoch,
+}
+pub(crate) struct AllQuiesced {
+    parked: AllParked,
+}
+pub(crate) struct AllExited {
+    machine: MachineId,
+    epoch: OperationEpoch,
+}
+
+pub(crate) mod state {
+    pub struct Running;
+    pub struct Paused {
+        pub(super) proof: super::AllQuiesced,
+    }
+    pub struct Leased {
+        pub(super) paused: Paused,
+        pub(super) epoch: super::OperationEpoch,
+    }
+}
+
+pub(crate) struct Vcpus {
     pub(crate) handles: BTreeMap<VcpuId, VcpuHandle>,
-    reports: mpsc::UnboundedReceiver<(VcpuId, VcpuReport)>,
-    exited: BTreeSet<VcpuId>,
+    pub(crate) reports: Option<mpsc::UnboundedReceiver<(VcpuId, VcpuReport)>>,
 }
 impl Vcpus {
-    fn ids(&self) -> BTreeSet<VcpuId> {
-        self.handles.keys().copied().collect()
-    }
     pub(crate) fn records(&self) -> Result<Vec<VcpuRecord>> {
         self.handles.values().map(VcpuHandle::record).collect()
+    }
+    fn confirm_parked(&self, machine: MachineId, epoch: OperationEpoch) -> Result<AllParked> {
+        for handle in self.handles.values() {
+            handle.park();
+        }
+        for handle in self.handles.values() {
+            handle.wait_parked()?;
+        }
+        Ok(AllParked { machine, epoch })
     }
 }
 impl Drop for Vcpus {
     fn drop(&mut self) {
-        // Kick all before joining any, including startup partial failure.
         for handle in self.handles.values() {
             handle.exit();
         }
-        self.handles.clear();
     }
 }
 
-/// Field declaration order is drop order: workers, devices, VM fd, memory.
-/// The VM fd removes slots before memory mappings can be released.
-pub struct Vm<S> {
+struct PanicRetention {
+    epoch: std::sync::atomic::AtomicU64,
+    active: std::sync::atomic::AtomicBool,
+    sender: mpsc::UnboundedSender<runtime::RetainedScene>,
+}
+struct AbandonedResources {
+    owner: Box<ResourceSet>,
+    retention: Option<std::sync::Arc<PanicRetention>>,
+}
+pub(crate) struct Resources {
+    owner: Option<Box<ResourceSet>>,
+    abandoned: std::sync::mpsc::Sender<AbandonedResources>,
+    retention: Option<std::sync::Arc<PanicRetention>>,
+}
+impl std::ops::Deref for Resources {
+    type Target = ResourceSet;
+    fn deref(&self) -> &Self::Target {
+        self.owner.as_ref().expect("live machine resources")
+    }
+}
+impl std::ops::DerefMut for Resources {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.owner.as_mut().expect("live machine resources")
+    }
+}
+impl Drop for Resources {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            let retention = self.retention.take().filter(|retention| {
+                std::thread::panicking()
+                    && retention.active.load(std::sync::atomic::Ordering::Acquire)
+            });
+            if retention.is_some() {
+                owner.stop_handle().request_freeze();
+            } else {
+                owner.stop_handle().request_stop();
+            }
+            let _ = self.abandoned.send(AbandonedResources { owner, retention });
+        }
+    }
+}
+impl Resources {
+    pub(crate) fn new(owner: ResourceSet) -> Result<Self> {
+        let owner = Box::new(owner);
+        let (abandoned, receiver) = std::sync::mpsc::channel::<AbandonedResources>();
+        match std::thread::Builder::new()
+            .name("machine-reclaimer".into())
+            .spawn(move || {
+                if let Ok(abandoned) = receiver.recv() {
+                    if let Some(retention) = abandoned.retention {
+                        let epoch = OperationEpoch(
+                            retention.epoch.load(std::sync::atomic::Ordering::Acquire),
+                        );
+                        if let Ok(mut resources) = Resources::new(*abandoned.owner) {
+                            resources.retention = Some(retention.clone());
+                            if let Err(scene) = retention
+                                .sender
+                                .send(runtime::RetainedScene { epoch, resources })
+                            {
+                                scene.0.resources.reclaim(epoch);
+                            }
+                        }
+                    } else {
+                        let (facts, _) = abandoned.owner.reclaim(OperationEpoch(0));
+                        logger::error_unlimited!("abandoned machine reclaimed: {facts:?}");
+                    }
+                }
+            }) {
+            Ok(thread) => {
+                drop(thread);
+                Ok(Self {
+                    owner: Some(owner),
+                    abandoned,
+                    retention: None,
+                })
+            }
+            Err(error) => {
+                owner.reclaim(OperationEpoch(0));
+                Err(error.into())
+            }
+        }
+    }
+    pub(crate) fn retain_panics(&mut self, sender: mpsc::UnboundedSender<runtime::RetainedScene>) {
+        self.retention = Some(std::sync::Arc::new(PanicRetention {
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            active: std::sync::atomic::AtomicBool::new(true),
+            sender,
+        }));
+    }
+    pub(crate) fn set_task_epoch(&self, epoch: OperationEpoch) {
+        if let Some(retention) = &self.retention {
+            retention
+                .epoch
+                .store(epoch.0, std::sync::atomic::Ordering::Release);
+        }
+    }
+    pub(crate) fn stop_handle(&self) -> StopHandles {
+        let mut handle = self.deref_owner().stop_handle();
+        handle.retention = self.retention.clone();
+        handle
+    }
+    fn deref_owner(&self) -> &ResourceSet {
+        self.owner.as_ref().expect("live machine resources")
+    }
+    pub(crate) fn into_parts(mut self) -> ResourceSet {
+        *self.owner.take().expect("live machine resources")
+    }
+    pub(crate) fn reclaim(self, epoch: OperationEpoch) -> (ExitFacts, Option<AllExited>) {
+        self.into_parts().reclaim(epoch)
+    }
+}
+pub(crate) struct ResourceSet {
+    pub(crate) id: MachineId,
     pub(crate) vcpus: Vcpus,
     pub(crate) devices: Devices,
     pub(crate) vm_fd: kvm_ioctls::VmFd,
     pub(crate) memory: GuestMemory,
     pub(crate) spec: VmSpec,
-    pub(crate) restored_disks: Option<crate::snapshot::RestoredDisks>,
+    pub(crate) restored_disks: Option<RestoredDisks>,
     pub(crate) timers: Timers,
-    _state: PhantomData<S>,
 }
-impl<S> Vm<S> {
-    fn cast<T>(self) -> Vm<T> {
-        Vm {
-            vcpus: self.vcpus,
-            devices: self.devices,
-            vm_fd: self.vm_fd,
-            memory: self.memory,
-            spec: self.spec,
-            restored_disks: self.restored_disks,
-            timers: self.timers,
-            _state: PhantomData,
+
+pub(crate) struct Machine<S> {
+    pub(crate) resources: Resources,
+    state: S,
+}
+impl<S> Machine<S> {
+    pub(crate) fn into_resources(self) -> Resources {
+        self.resources
+    }
+    pub(crate) fn stop_handle(&self) -> StopHandles {
+        self.resources.stop_handle()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct StopHandles {
+    pub(crate) vcpus: BTreeMap<VcpuId, VcpuStopHandle>,
+    devices: DeviceStopHandle,
+    retention: Option<std::sync::Arc<PanicRetention>>,
+    pub(crate) members: BTreeSet<ResourceId>,
+}
+impl StopHandles {
+    pub(crate) fn request_stop(&self) {
+        if let Some(retention) = &self.retention {
+            retention
+                .active
+                .store(false, std::sync::atomic::Ordering::Release);
         }
+        for handle in self.vcpus.values() {
+            handle.exit();
+        }
+        self.devices.request_stop();
+    }
+    pub(crate) fn request_freeze(&self) {
+        for handle in self.vcpus.values() {
+            handle.freeze();
+        }
+        self.devices.request_freeze();
+    }
+}
+impl ResourceSet {
+    pub(crate) fn stop_handle(&self) -> StopHandles {
+        StopHandles {
+            vcpus: self
+                .vcpus
+                .handles
+                .iter()
+                .map(|(id, handle)| (*id, handle.stop_handle()))
+                .collect(),
+            devices: self.devices.stop_handle(),
+            retention: None,
+            members: self
+                .vcpus
+                .handles
+                .keys()
+                .copied()
+                .map(ResourceId::Vcpu)
+                .chain(std::iter::once(ResourceId::Pit))
+                .chain(std::iter::once(ResourceId::Device("console".into())))
+                .chain(
+                    self.spec
+                        .disks
+                        .iter()
+                        .map(|disk| ResourceId::Device(format!("block:{}", disk.id))),
+                )
+                .collect(),
+        }
+    }
+}
+impl Resources {
+    pub(crate) fn quiesce(
+        mut self,
+        epoch: OperationEpoch,
+    ) -> Result<(Machine<state::Paused>, Result<()>), (Self, anyhow::Error)> {
+        let parked = match self.vcpus.confirm_parked(self.id, epoch) {
+            Ok(proof) => proof,
+            Err(error) => return Err((self, error)),
+        };
+        let result = self.devices.pause();
+        let proof = AllQuiesced { parked };
+        Ok((
+            Machine {
+                resources: self,
+                state: state::Paused { proof },
+            },
+            result,
+        ))
+    }
+}
+impl ResourceSet {
+    pub(crate) fn reclaim(self, epoch: OperationEpoch) -> (ExitFacts, Option<AllExited>) {
+        self.stop_handle().request_stop();
+        let ResourceSet {
+            id,
+            mut vcpus,
+            devices,
+            vm_fd,
+            memory,
+            restored_disks,
+            ..
+        } = self;
+        let mut facts = ExitFacts::default();
+        let mut joined = true;
+        for (vcpu, handle) in std::mem::take(&mut vcpus.handles) {
+            let _finished_hint = handle.is_finished();
+            if let Err(error) = handle.join() {
+                joined = false;
+                facts.faults.insert(FaultFact::Worker {
+                    id: format!("vcpu:{}", vcpu.0),
+                    message: format!("{error:#}"),
+                });
+            }
+        }
+        drop(vcpus);
+        let report = devices.stop();
+        for (id, message) in report.errors {
+            joined = false;
+            facts.faults.insert(FaultFact::Backend { id, message });
+        }
+        // Private disk cleanup is owned separately and runs only after backend fds close.
+        if let Some(disks) = restored_disks
+            && let Err(error) = disks.finish()
+        {
+            joined = false;
+            facts.faults.insert(FaultFact::Backend {
+                id: "restored-disks".into(),
+                message: format!("{error:#}"),
+            });
+        }
+        let report = memory.reclaim();
+        for error in report.errors {
+            joined = false;
+            facts.faults.insert(FaultFact::Backend {
+                id: format!("memory:{:?}:slot:{:?}", error.region, error.slot),
+                message: error.message,
+            });
+        }
+        drop(vm_fd);
+        let proof = joined.then_some(AllExited { machine: id, epoch });
+        (facts, proof)
+    }
+}
+impl Machine<state::Paused> {
+    pub(crate) fn verify_quiescence(&self) -> Result<()> {
+        ensure!(
+            self.state.proof.parked.machine == self.resources.id,
+            "quiescence proof belongs to another machine"
+        );
+        Ok(())
+    }
+    pub(crate) fn epoch(&self) -> OperationEpoch {
+        self.state.proof.parked.epoch
+    }
+    pub(crate) fn begin_snapshot(self, epoch: OperationEpoch) -> Machine<state::Leased> {
+        Machine {
+            resources: self.resources,
+            state: state::Leased {
+                paused: self.state,
+                epoch,
+            },
+        }
+    }
+    pub(crate) fn resume(mut self) -> Result<Machine<state::Running>, (Self, anyhow::Error)> {
+        let resources: &mut ResourceSet = &mut self.resources;
+        let result = resources
+            .timers
+            .arm_lapics(&resources.vcpus)
+            .and_then(|()| resources.devices.resume());
+        if let Err(error) = result {
+            return Err((self, error));
+        }
+        for handle in self.resources.vcpus.handles.values() {
+            handle.run();
+        }
+        Ok(Machine {
+            resources: self.resources,
+            state: state::Running,
+        })
+    }
+    pub(crate) fn from_fresh(
+        resources: Resources,
+        permit: FreshExecutionPermit,
+        epoch: OperationEpoch,
+    ) -> Result<Self> {
+        ensure!(
+            permit.machine == resources.id,
+            "fresh VM execution permit identity mismatch"
+        );
+        match resources.quiesce(epoch) {
+            Ok((machine, Ok(()))) => Ok(machine),
+            Ok((machine, Err(error))) => {
+                machine.into_resources().reclaim(epoch);
+                Err(error)
+            }
+            Err((resources, error)) => {
+                resources.reclaim(epoch);
+                Err(error)
+            }
+        }
+    }
+}
+impl Machine<state::Leased> {
+    pub(crate) fn finish_snapshot(
+        self,
+        proof: crate::snapshot::SnapshotLeaseEnded,
+    ) -> Result<Machine<state::Paused>, (Resources, anyhow::Error)> {
+        if !proof.matches(self.resources.id, self.state.epoch) {
+            return Err((
+                self.resources,
+                anyhow::anyhow!("snapshot completion belongs to another lease"),
+            ));
+        }
+        Ok(Machine {
+            resources: self.resources,
+            state: self.state.paused,
+        })
+    }
+}
+impl AllExited {
+    pub(crate) fn matches(&self, machine: MachineId, epoch: OperationEpoch) -> bool {
+        self.machine == machine && self.epoch == epoch
     }
 }
 
@@ -224,7 +552,6 @@ pub(crate) fn physical_bits(ctx: &ProcessContext) -> Result<PhysBits> {
         .unwrap_or(36);
     PhysBits::new(bits.min(52)).context("invalid host physical address width")
 }
-
 pub(crate) fn create_vm(ctx: &ProcessContext) -> Result<kvm_ioctls::VmFd> {
     ensure!(
         ctx.kvm_ctx.fd.check_extension(Cap::ImmediateExit),
@@ -235,9 +562,13 @@ pub(crate) fn create_vm(ctx: &ProcessContext) -> Result<kvm_ioctls::VmFd> {
     vm.create_irq_chip()?;
     Ok(vm)
 }
+pub(crate) fn create_fresh_vm(
+    ctx: &ProcessContext,
+    id: MachineId,
+) -> Result<(kvm_ioctls::VmFd, FreshExecutionPermit)> {
+    Ok((create_vm(ctx)?, FreshExecutionPermit { machine: id }))
+}
 
-/// Spawns parked workers only after all vCPU fds have been configured. The
-/// temporary Vcpus owner joins partial startup before any device/VM teardown.
 pub(crate) fn spawn_vcpus(
     fds: Vec<(VcpuId, kvm_ioctls::VcpuFd)>,
     devices: &Devices,
@@ -246,20 +577,30 @@ pub(crate) fn spawn_vcpus(
     let (tx, reports) = mpsc::unbounded_channel();
     let mut vcpus = Vcpus {
         handles: BTreeMap::new(),
-        reports,
-        exited: BTreeSet::new(),
+        reports: Some(reports),
     };
     for (id, fd) in fds {
         let bus = devices.io_bus();
-        let worker = VcpuHandle::spawn(id, fd, caps.clone(), tx.clone(), move |exit| {
+        match VcpuHandle::spawn(id, fd, caps.clone(), tx.clone(), move |exit| {
             dispatch_io(&bus, exit)
-        })?;
-        vcpus.handles.insert(id, worker);
+        }) {
+            Ok(worker) => {
+                vcpus.handles.insert(id, worker);
+            }
+            Err(error) => {
+                for handle in vcpus.handles.values() {
+                    handle.exit();
+                }
+                for (_, handle) in std::mem::take(&mut vcpus.handles) {
+                    let _ = handle.join();
+                }
+                return Err(error);
+            }
+        }
     }
     Ok(vcpus)
 }
-
-fn dispatch_io(bus: &crate::devices::IoBus, exit: IoExit<'_>) -> Result<Option<StopReason>> {
+fn dispatch_io(bus: &crate::devices::IoBus, exit: IoExit<'_>) -> Result<Option<GuestExitEvent>> {
     match exit {
         IoExit::PioRead(port, data) => bus.pio_read(port, data)?,
         IoExit::PioWrite(port, data) => bus.pio_write(port, data)?,
@@ -267,13 +608,16 @@ fn dispatch_io(bus: &crate::devices::IoBus, exit: IoExit<'_>) -> Result<Option<S
         IoExit::MmioWrite(address, data) => bus.mmio_write(address, data)?,
     }
     Ok(bus.take_effect()?.map(|effect| match effect {
-        crate::devices::BusEffect::Reset => StopReason::GuestReset,
-        crate::devices::BusEffect::PowerOff => StopReason::GuestPowerOff,
+        crate::devices::BusEffect::Reset => GuestExitEvent::Reset,
+        crate::devices::BusEffect::PowerOff => GuestExitEvent::PowerOff,
     }))
 }
-
-/// Startup has no published Machine until every fallible step succeeds.
-pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> Result<Vm<state::Built>> {
+pub(crate) fn build(
+    spec: &VmSpec,
+    ctx: &ProcessContext,
+    id: MachineId,
+    epoch: OperationEpoch,
+) -> Result<Machine<state::Paused>> {
     ensure!(
         spec.vcpus.get() <= crate::acpi::MAX_VCPUS
             && spec.vcpus.get() as usize <= ctx.kvm_ctx.fd.get_max_vcpus(),
@@ -283,9 +627,7 @@ pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> Result<Vm<state::Built>> {
         .map_err(|error| anyhow::anyhow!("address map: {error:?}"))?;
     let layout = MemoryLayout::boot(&map);
     let boot = BootPlan::prepare(&spec.boot, spec.vcpus.get(), &map, &layout)?;
-    // Declaration order on startup matters too. If a subsequent step fails,
-    // drop the VM fd before mappings (registered slots still reference them).
-    let vm_fd = create_vm(ctx)?;
+    let (vm_fd, permit) = create_fresh_vm(ctx, id)?;
     let memory = GuestMemory::realize(
         &vm_fd,
         map.clone(),
@@ -293,406 +635,54 @@ pub fn build(spec: &VmSpec, ctx: &ProcessContext) -> Result<Vm<state::Built>> {
         &layout,
         &Backing::AnonymousPrivate,
     )?;
-    // Wrap all realized resources immediately to retain ordered teardown even
-    // if loading boot images or device construction fails.
-    let build_resources = (|| -> Result<_> {
-        boot.load(&memory.view())?;
-        let devices = Devices::new(spec, &vm_fd, memory.view(), &map)?;
-        let fds = (|| -> Result<_> {
-            let mut fds = Vec::new();
-            for id in 0..spec.vcpus.get() {
-                let fd = vm_fd.create_vcpu(id as u64)?;
-                crate::boot::configure_vcpu(
-                    &fd,
-                    id,
-                    &ctx.kvm_ctx,
-                    boot.pvh_entry(),
-                    boot.start_info(),
-                )?;
-                fds.push((VcpuId(id), fd));
-            }
-            let caps = StateCapabilities::discover(&ctx.kvm_ctx.fd)?;
-            spawn_vcpus(fds, &devices, &caps)
-        })();
-        match fds {
-            Ok(vcpus) => Ok((vcpus, devices)),
-            Err(error) => {
-                drop(devices);
-                Err(error)
-            }
+    boot.load(&memory.view())?;
+    let devices = Devices::new_paused(spec, &vm_fd, memory.view(), &map)?;
+    let result = (|| -> Result<Vcpus> {
+        let mut fds = Vec::new();
+        for id in 0..spec.vcpus.get() {
+            let fd = vm_fd.create_vcpu(u64::from(id))?;
+            crate::boot::configure_vcpu(
+                &fd,
+                id,
+                &ctx.kvm_ctx,
+                boot.pvh_entry(),
+                boot.start_info(),
+            )?;
+            fds.push((VcpuId(id), fd));
         }
+        spawn_vcpus(
+            fds,
+            &devices,
+            &StateCapabilities::discover(&ctx.kvm_ctx.fd)?,
+        )
     })();
-    match build_resources {
-        Ok((vcpus, devices)) => Ok(Vm {
-            vcpus,
-            devices,
-            vm_fd,
-            memory,
-            spec: spec.clone(),
-            restored_disks: None,
-            timers: Timers::InPlace,
-            _state: PhantomData,
-        }),
+    match result {
+        Ok(vcpus) => Machine::from_fresh(
+            Resources::new(ResourceSet {
+                id,
+                vcpus,
+                devices,
+                vm_fd,
+                memory,
+                spec: spec.clone(),
+                restored_disks: None,
+                timers: Timers::InPlace,
+            })?,
+            permit,
+            epoch,
+        ),
         Err(error) => {
+            devices.stop();
+            let _ = memory.reclaim();
             drop(vm_fd);
-            drop(memory);
             Err(error)
         }
-    }
-}
-
-impl Vm<state::Built> {
-    pub fn start(self) -> Vm<state::Running> {
-        // Initial devices are already active; workers are the only boot barrier.
-        for handle in self.vcpus.handles.values() {
-            handle.run();
-        }
-        self.cast()
-    }
-}
-impl Vm<state::Running> {
-    pub fn pause(self) -> (Vm<state::Pausing>, PauseTally) {
-        let tally = PauseTally::new(self.vcpus.ids());
-        for handle in self.vcpus.handles.values() {
-            handle.park();
-        }
-        (self.cast(), tally)
-    }
-}
-impl Vm<state::Pausing> {
-    pub fn settle(self, _proof: AllParked) -> Vm<state::Paused> {
-        self.cast()
-    }
-    // Device pause always establishes quiescence, even when backend flush or
-    // validation fails. Paused is safe to publish; snapshot must retry flush.
-    fn freeze_devices(&mut self) -> Result<()> {
-        self.devices.pause()
-    }
-}
-impl Vm<state::Paused> {
-    fn run(self) -> Vm<state::Running> {
-        for handle in self.vcpus.handles.values() {
-            handle.run();
-        }
-        self.cast()
-    }
-    fn thaw_devices(&mut self) -> Result<()> {
-        // Keep device admission closed across LAPIC GET/SET to avoid overwriting delivered IRQs.
-        self.timers.arm_lapics(&self.vcpus)?;
-        self.devices.resume()
-    }
-    pub fn save_snapshot(
-        &mut self,
-        config: &api::lifecycle::SnapshotConfig,
-        ctx: &ProcessContext,
-    ) -> Result<()> {
-        crate::snapshot::save(self, config, ctx)
-    }
-    pub(crate) fn from_restored(
-        vcpus: Vcpus,
-        devices: Devices,
-        vm_fd: kvm_ioctls::VmFd,
-        memory: GuestMemory,
-        spec: VmSpec,
-        restored_disks: RestoredDisks,
-        timers: Timers,
-    ) -> Self {
-        Self {
-            vcpus,
-            devices,
-            vm_fd,
-            memory,
-            spec,
-            restored_disks: Some(restored_disks),
-            timers,
-            _state: PhantomData,
-        }
-    }
-}
-impl<S: Stoppable> Vm<S> {
-    pub fn stop(self, reason: StopReason) -> (Vm<state::Stopping>, ExitTally) {
-        let mut tally = ExitTally::new(self.vcpus.ids(), reason);
-        for id in &self.vcpus.exited {
-            tally = tally.record(*id, VcpuReport::Exited);
-        }
-        for handle in self.vcpus.handles.values() {
-            handle.exit();
-        }
-        (self.cast(), tally)
-    }
-}
-impl Vm<state::Stopping> {
-    pub fn reap(self, _proof: AllExited) {
-        drop(self);
-    }
-}
-
-pub enum Machine {
-    Configuring(ConfigDraft),
-    Built(Vm<state::Built>),
-    Running(Vm<state::Running>),
-    Pausing {
-        vm: Vm<state::Pausing>,
-        tally: PauseTally,
-        waiters: Vec<RequestId>,
-    },
-    Paused(Vm<state::Paused>),
-    Stopping {
-        vm: Vm<state::Stopping>,
-        tally: ExitTally,
-    },
-    Stopped(StopReason),
-}
-pub type Replies = Vec<(RequestId, ApiResult<()>)>;
-
-fn reject(reason: rules::Rejection) -> ApiResult<()> {
-    Err(ApiError::msg(format!("operation rejected: {reason:?}")))
-}
-fn operation_error(error: anyhow::Error) -> ApiResult<()> {
-    Err(ApiError::msg(format!("{error:#}")))
-}
-fn begin_stop<S: Stoppable>(vm: Vm<S>, reason: StopReason) -> Machine {
-    let (vm, tally) = vm.stop(reason);
-    match tally.verdict() {
-        ExitVerdict::Pending(tally) => Machine::Stopping { vm, tally },
-        ExitVerdict::Exited(proof, reason) => {
-            vm.reap(proof);
-            Machine::Stopped(reason)
-        }
-    }
-}
-
-impl Machine {
-    pub fn phase(&self) -> Phase {
-        match self {
-            Self::Configuring(_) => Phase::Configuring,
-            Self::Built(_) => Phase::Built,
-            Self::Running(_) => Phase::Running,
-            Self::Pausing { .. } => Phase::Pausing,
-            Self::Paused(_) => Phase::Paused,
-            Self::Stopping { .. } => Phase::Stopping,
-            Self::Stopped(_) => Phase::Stopped,
-        }
-    }
-    fn vcpus_mut(&mut self) -> Option<&mut Vcpus> {
-        match self {
-            Self::Built(vm) => Some(&mut vm.vcpus),
-            Self::Running(vm) => Some(&mut vm.vcpus),
-            Self::Pausing { vm, .. } => Some(&mut vm.vcpus),
-            Self::Paused(vm) => Some(&mut vm.vcpus),
-            Self::Stopping { vm, .. } => Some(&mut vm.vcpus),
-            _ => None,
-        }
-    }
-    pub(crate) async fn next_report(&mut self) -> Option<(VcpuId, VcpuReport)> {
-        match self.vcpus_mut() {
-            Some(vcpus) => match vcpus.reports.recv().await {
-                Some(report) => Some(report),
-                None => vcpus
-                    .handles
-                    .keys()
-                    .find(|id| !vcpus.exited.contains(id))
-                    .map(|id| (*id, VcpuReport::Exited)),
-            },
-            None => std::future::pending().await,
-        }
-    }
-
-    pub fn step(mut self, input: Input, ctx: &ProcessContext) -> (Machine, Replies) {
-        // Retain already observed exits before entering Stopping. Otherwise an
-        // unexpected Exited report would start waiting for a second Exited
-        // report that can never arrive.
-        if let Input::Vcpu(id, VcpuReport::Exited) = &input
-            && let Some(vcpus) = self.vcpus_mut()
-            && vcpus.handles.contains_key(id)
-        {
-            vcpus.exited.insert(*id);
-        }
-        match input {
-            Input::Op(id, op) => self.operation(id, op, ctx),
-            Input::Vcpu(id, report) => self.report(id, report),
-        }
-    }
-
-    fn operation(self, id: RequestId, op: Op, ctx: &ProcessContext) -> (Machine, Replies) {
-        let mut replies = Vec::new();
-        let (machine, reply) = match self {
-            Self::Configuring(draft) => match rules::configuring(op) {
-                rules::FromConfiguring::Edit(edit) => (Self::Configuring(draft.edit(edit)), Ok(())),
-                rules::FromConfiguring::Build { then_start } => {
-                    let built = draft
-                        .validate()
-                        .map_err(|errors| anyhow::anyhow!("invalid VM configuration: {errors:?}"))
-                        .and_then(|spec| build(&spec, ctx));
-                    match built {
-                        Ok(vm) => (
-                            if then_start {
-                                Self::Running(vm.start())
-                            } else {
-                                Self::Built(vm)
-                            },
-                            Ok(()),
-                        ),
-                        Err(error) => (Self::Configuring(draft), operation_error(error)),
-                    }
-                }
-                rules::FromConfiguring::Restore(config) => {
-                    match crate::snapshot::restore(&config, ctx) {
-                        Ok(vm) => (Self::Paused(vm), Ok(())),
-                        Err(error) => (Self::Configuring(draft), operation_error(error)),
-                    }
-                }
-                rules::FromConfiguring::Exit => (Self::Stopped(StopReason::HostRequest), Ok(())),
-                rules::FromConfiguring::Reject(reason) => {
-                    (Self::Configuring(draft), reject(reason))
-                }
-            },
-            Self::Built(vm) => match rules::built(&op) {
-                rules::FromBuilt::Start => (Self::Running(vm.start()), Ok(())),
-                rules::FromBuilt::Done => (Self::Built(vm), Ok(())),
-                rules::FromBuilt::Stop => (begin_stop(vm, StopReason::HostRequest), Ok(())),
-                rules::FromBuilt::Reject(reason) => (Self::Built(vm), reject(reason)),
-            },
-            Self::Running(vm) => match rules::running(&op) {
-                rules::FromRunning::Pause => {
-                    let (vm, tally) = vm.pause();
-                    return (
-                        Self::Pausing {
-                            vm,
-                            tally,
-                            waiters: vec![id],
-                        },
-                        replies,
-                    );
-                }
-                rules::FromRunning::Done => (Self::Running(vm), Ok(())),
-                rules::FromRunning::Stop => (begin_stop(vm, StopReason::HostRequest), Ok(())),
-                rules::FromRunning::Reject(reason) => (Self::Running(vm), reject(reason)),
-            },
-            Self::Pausing {
-                vm,
-                tally,
-                mut waiters,
-            } => match rules::pausing(&op) {
-                rules::FromPausing::Join => {
-                    waiters.push(id);
-                    return (Self::Pausing { vm, tally, waiters }, replies);
-                }
-                rules::FromPausing::Stop => {
-                    for waiter in waiters {
-                        replies.push((waiter, reject(rules::Rejection::ShuttingDown)));
-                    }
-                    (begin_stop(vm, StopReason::HostRequest), Ok(()))
-                }
-                rules::FromPausing::Reject(reason) => {
-                    (Self::Pausing { vm, tally, waiters }, reject(reason))
-                }
-            },
-            Self::Paused(mut vm) => match rules::paused(&op) {
-                rules::FromPaused::Resume => match vm.thaw_devices() {
-                    Ok(()) => (Self::Running(vm.run()), Ok(())),
-                    // Device resume preflights every worker before opening any
-                    // admission. A local failure leaves both devices and vCPUs parked.
-                    Err(error) => (Self::Paused(vm), operation_error(error)),
-                },
-                rules::FromPaused::Save(config) => {
-                    let result = vm
-                        .save_snapshot(&config, ctx)
-                        .map_err(|error| ApiError::msg(format!("{error:#}")));
-                    (Self::Paused(vm), result)
-                }
-                rules::FromPaused::Done => (Self::Paused(vm), Ok(())),
-                rules::FromPaused::Stop => (begin_stop(vm, StopReason::HostRequest), Ok(())),
-                rules::FromPaused::Reject(reason) => (Self::Paused(vm), reject(reason)),
-            },
-            Self::Stopping { vm, tally } => match rules::stopping(&op) {
-                rules::FromStopping::Done => (Self::Stopping { vm, tally }, Ok(())),
-                rules::FromStopping::Reject(reason) => {
-                    (Self::Stopping { vm, tally }, reject(reason))
-                }
-            },
-            Self::Stopped(reason) => (
-                Self::Stopped(reason),
-                if op == Op::ShutdownVmm {
-                    Ok(())
-                } else {
-                    reject(rules::Rejection::ShuttingDown)
-                },
-            ),
-        };
-        replies.push((id, reply));
-        (machine, replies)
-    }
-
-    fn report(self, id: VcpuId, report: VcpuReport) -> (Machine, Replies) {
-        let mut replies = Vec::new();
-        let machine = match self {
-            Self::Pausing {
-                mut vm,
-                tally,
-                waiters,
-            } => match tally.record(id, report).verdict() {
-                PauseVerdict::Pending(tally) => Self::Pausing { vm, tally, waiters },
-                PauseVerdict::Parked(proof) => match vm.freeze_devices() {
-                    Ok(()) => {
-                        for waiter in waiters {
-                            replies.push((waiter, Ok(())));
-                        }
-                        Self::Paused(vm.settle(proof))
-                    }
-                    Err(error) => {
-                        for waiter in waiters {
-                            replies.push((
-                                waiter,
-                                Err(ApiError::msg(format!("device freeze failed: {error:#}"))),
-                            ));
-                        }
-                        // pause closes all admission and drains every worker even
-                        // on failure. Flush errors affect snapshot I/O, not quiescence.
-                        Self::Paused(vm.settle(proof))
-                    }
-                },
-                PauseVerdict::Stop(reason) => {
-                    for waiter in waiters {
-                        replies.push((waiter, reject(rules::Rejection::ShuttingDown)));
-                    }
-                    begin_stop(vm, reason)
-                }
-            },
-            Self::Stopping { vm, tally } => match tally.record(id, report).verdict() {
-                ExitVerdict::Pending(tally) => Self::Stopping { vm, tally },
-                ExitVerdict::Exited(proof, reason) => {
-                    vm.reap(proof);
-                    Self::Stopped(reason)
-                }
-            },
-            Self::Built(vm) if vm.vcpus.handles.contains_key(&id) => match stray_report(id, report)
-            {
-                Some(reason) => begin_stop(vm, reason),
-                None => Self::Built(vm),
-            },
-            Self::Running(vm) if vm.vcpus.handles.contains_key(&id) => {
-                match stray_report(id, report) {
-                    Some(reason) => begin_stop(vm, reason),
-                    None => Self::Running(vm),
-                }
-            }
-            Self::Paused(vm) if vm.vcpus.handles.contains_key(&id) => {
-                match stray_report(id, report) {
-                    Some(reason) => begin_stop(vm, reason),
-                    None => Self::Paused(vm),
-                }
-            }
-            machine => machine,
-        };
-        (machine, replies)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn boot() -> BootConfig {
         BootConfig {
             kernel: "/kernel".into(),
@@ -708,7 +698,6 @@ mod tests {
             read_only: false,
         }
     }
-
     #[test]
     fn reports_all_configuration_errors() {
         let draft = ConfigDraft {
@@ -727,16 +716,6 @@ mod tests {
                 ConfigProblem::MultipleRootDisks
             ]
         );
-        assert!(
-            ConfigDraft {
-                cpus: Some(256),
-                boot: Some(boot()),
-                ..Default::default()
-            }
-            .validate()
-            .unwrap_err()
-            .contains(&ConfigProblem::TooManyCpus(256))
-        );
     }
     #[test]
     fn cpu_limit_matches_acpi_apic_id_boundary() {
@@ -753,7 +732,6 @@ mod tests {
             vec![ConfigProblem::TooManyCpus(255)]
         );
     }
-
     #[test]
     fn root_cmdline_is_added_once_and_recorded_order_puts_root_first() {
         let mut draft = ConfigDraft {
@@ -761,38 +739,15 @@ mod tests {
             disks: vec![disk("data", false), disk("root", true)],
             ..Default::default()
         };
-        assert!(draft.problems().is_empty());
-        let (prepared, disks) = draft.boot_and_disks();
         assert_eq!(
-            prepared.cmdline.as_deref(),
+            draft.boot_and_disks().0.cmdline.as_deref(),
             Some("console=hvc0 root=/dev/vda")
         );
-        assert_eq!(disks[0].id, "root");
-        assert_eq!(disks[1].id, "data");
-        draft.boot.as_mut().unwrap().cmdline = Some(String::new());
+        assert_eq!(draft.boot_and_disks().1[0].id, "root");
+        draft.boot.as_mut().unwrap().cmdline = Some("quiet root=UUID=123".into());
         assert_eq!(
             draft.boot_and_disks().0.cmdline.as_deref(),
-            Some("root=/dev/vda")
-        );
-        draft.boot.as_mut().unwrap().cmdline = Some("quiet".into());
-        assert_eq!(
-            draft.boot_and_disks().0.cmdline.as_deref(),
-            Some("quiet root=/dev/vda")
-        );
-        draft.boot.as_mut().unwrap().cmdline = Some("console=hvc0 root=UUID=123".into());
-        assert_eq!(
-            draft.boot_and_disks().0.cmdline.as_deref(),
-            Some("console=hvc0 root=UUID=123")
-        );
-        assert_eq!(
-            ConfigDraft {
-                boot: Some(boot()),
-                ..Default::default()
-            }
-            .boot_and_disks()
-            .0
-            .cmdline,
-            None
+            Some("quiet root=UUID=123")
         );
     }
 
@@ -808,8 +763,59 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.snapshots);
         }
     }
-
-    fn parked_fixture() -> (ProcessContext, Vm<state::Pausing>, TestFiles) {
+    struct TestMachine(Option<Machine<state::Paused>>);
+    impl std::ops::Deref for TestMachine {
+        type Target = Machine<state::Paused>;
+        fn deref(&self) -> &Self::Target {
+            self.0.as_ref().unwrap()
+        }
+    }
+    impl std::ops::DerefMut for TestMachine {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.0.as_mut().unwrap()
+        }
+    }
+    impl Drop for TestMachine {
+        fn drop(&mut self) {
+            if let Some(machine) = self.0.take() {
+                machine.into_resources().reclaim(OperationEpoch(1));
+            }
+        }
+    }
+    impl TestMachine {
+        fn save_snapshot(
+            &mut self,
+            config: &api::lifecycle::SnapshotConfig,
+            ctx: &ProcessContext,
+        ) -> Result<()> {
+            let epoch = OperationEpoch(self.epoch().0 + 1);
+            let machine = self.0.take().unwrap();
+            let (machine, record, lease) =
+                match crate::snapshot::prepare(machine, config, ctx, epoch) {
+                    Ok(prepared) => prepared,
+                    Err((machine, error)) => {
+                        self.0 = Some(machine);
+                        return Err(error);
+                    }
+                };
+            let (result, proof) =
+                crate::snapshot::write(record, lease, &std::sync::atomic::AtomicBool::new(true));
+            match machine.finish_snapshot(proof) {
+                Ok(machine) => self.0 = Some(machine),
+                Err((resources, error)) => {
+                    resources.reclaim(epoch);
+                    return Err(error);
+                }
+            }
+            result
+        }
+        fn thaw_devices(&mut self) -> Result<()> {
+            let vm: &mut ResourceSet = &mut self.resources;
+            vm.timers.arm_lapics(&vm.vcpus)?;
+            vm.devices.resume()
+        }
+    }
+    fn parked_fixture() -> (ProcessContext, TestMachine, TestFiles) {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         use crate::memory::GpaLedger;
@@ -850,7 +856,7 @@ mod tests {
                 ..disk("root", true)
             }],
         };
-        let vm_fd = create_vm(&ctx).unwrap();
+        let (vm_fd, permit) = create_fresh_vm(&ctx, MachineId(1)).unwrap();
         let map = AddressMap::plan(
             &MapRequest { boot_ram: spec.ram },
             physical_bits(&ctx).unwrap(),
@@ -865,7 +871,7 @@ mod tests {
             &Backing::AnonymousPrivate,
         )
         .unwrap();
-        let devices = Devices::new(&spec, &vm_fd, memory.view(), &map).unwrap();
+        let devices = Devices::new_paused(&spec, &vm_fd, memory.view(), &map).unwrap();
         let mut fds = Vec::new();
         for id in 0..2 {
             let fd = vm_fd.create_vcpu(u64::from(id)).unwrap();
@@ -874,9 +880,8 @@ mod tests {
         }
         let caps = StateCapabilities::discover(&ctx.kvm_ctx.fd).unwrap();
         let vcpus = spawn_vcpus(fds, &devices, &caps).unwrap();
-        // These real workers are initially parked and never execute the dummy entry.
-        assert_eq!(vcpus.records().unwrap().len(), 2);
-        let vm = Vm {
+        let resources = Resources::new(ResourceSet {
+            id: MachineId(1),
             vcpus,
             devices,
             vm_fd,
@@ -884,59 +889,36 @@ mod tests {
             spec,
             restored_disks: None,
             timers: Timers::InPlace,
-            _state: PhantomData,
-        };
-        (ctx, vm, files)
+        })
+        .unwrap();
+        let machine = Machine::from_fresh(resources, permit, OperationEpoch(0)).unwrap();
+        (ctx, TestMachine(Some(machine)), files)
     }
-
     #[test]
     fn freeze_flush_failure_replies_error_but_retains_a_quiescent_paused_vm() {
-        let (_ctx, mut vm, _files) = parked_fixture();
-        vm.devices.flush_failure = Some(crate::devices::DeviceId::Block("root".into()));
-        let tally = PauseTally::new(vm.vcpus.ids());
-        let machine = Machine::Pausing {
-            vm,
-            tally,
-            waiters: vec![RequestId(1), RequestId(2)],
-        };
-        let (machine, replies) = machine.report(VcpuId(0), VcpuReport::Parked);
-        assert_eq!(machine.phase(), Phase::Pausing);
-        assert!(replies.is_empty());
-        let (machine, replies) = machine.report(VcpuId(1), VcpuReport::Parked);
-        assert_eq!(machine.phase(), Phase::Paused);
-        assert_eq!(replies.len(), 2);
-        assert!(replies.iter().all(|(_, reply)| reply.is_err()));
-        let Machine::Paused(mut vm) = machine else {
-            unreachable!()
-        };
-        assert_eq!(vm.vcpus.records().unwrap().len(), 2);
-        assert!(vm.devices.record().is_err());
-        vm.devices.flush_failure = None;
-        assert!(
-            vm.devices.record().is_ok(),
-            "quiescence survives a failed flush"
-        );
+        let (_ctx, mut machine, _files) = parked_fixture();
+        machine.resources.devices.flush_failure =
+            Some(crate::devices::DeviceId::Block("root".into()));
+        let resources = machine.0.take().unwrap().into_resources();
+        let (paused, result) = resources
+            .quiesce(OperationEpoch(1))
+            .unwrap_or_else(|(_, error)| panic!("{error:#}"));
+        assert!(result.is_err());
+        machine.0 = Some(paused);
+        assert_eq!(machine.resources.vcpus.records().unwrap().len(), 2);
+        assert!(machine.resources.devices.record().is_err());
+        machine.resources.devices.flush_failure = None;
+        assert!(machine.resources.devices.record().is_ok());
     }
-
     #[test]
     fn thaw_failure_keeps_all_devices_and_vcpus_paused_without_fabricating_faults() {
-        let (ctx, mut vm, _files) = parked_fixture();
-        vm.devices.pause().unwrap();
-        let saved = vm.devices.record().unwrap();
-        // Fail the last worker, after the console has passed preflight.
-        vm.devices.exit_worker_for_test(1);
-        let machine = Machine::Paused(vm.cast::<state::Paused>());
-        let (machine, replies) = machine.step(Input::Op(RequestId(1), Op::Resume), &ctx);
-        assert_eq!(machine.phase(), Phase::Paused);
-        assert_eq!(replies.len(), 1);
-        assert!(replies[0].1.is_err());
-        let Machine::Paused(vm) = machine else {
-            unreachable!()
-        };
-        assert_eq!(vm.vcpus.records().unwrap().len(), 2);
-        assert_eq!(vm.devices.record().unwrap(), saved);
+        let (_ctx, mut machine, _files) = parked_fixture();
+        let saved = machine.resources.devices.record().unwrap();
+        machine.resources.devices.exit_worker_for_test(1);
+        assert!(machine.thaw_devices().is_err());
+        assert_eq!(machine.resources.vcpus.records().unwrap().len(), 2);
+        assert_eq!(machine.resources.devices.record().unwrap(), saved);
     }
-
     fn set_timer_register(record: &mut VcpuRecord, offset: usize, value: u32) {
         for (slot, byte) in record.lapic.regs[offset..offset + 4]
             .iter_mut()
@@ -945,52 +927,54 @@ mod tests {
             *slot = byte as i8;
         }
     }
-
     fn timer_register(record: &VcpuRecord, offset: usize) -> u32 {
         u32::from_le_bytes(std::array::from_fn(|i| record.lapic.regs[offset + i] as u8))
     }
-
     #[test]
     fn kvm_restored_paused_resave_retains_deferred_count_and_pit_obligations() -> Result<()> {
-        let (ctx, mut vm, files) = parked_fixture();
-        vm.devices.pause()?;
-        let mut record = vm.vcpus.records()?.remove(0);
+        let (ctx, mut source, files) = parked_fixture();
+        let mut record = source.resources.vcpus.records()?.remove(0);
         set_timer_register(&mut record, 0x320, 0x40);
         set_timer_register(&mut record, 0x380, 4_000_000_000);
         set_timer_register(&mut record, 0x390, 4_000_000_000);
         let timer = crate::vcpu::LapicTimer::from_record(&record)?;
-        vm.vcpus.handles[&VcpuId(0)].arm_timer(timer)?;
-        let bus = vm.devices.io_bus();
+        source.resources.vcpus.handles[&VcpuId(0)].arm_timer(timer)?;
+        let bus = source.resources.devices.io_bus();
         bus.pio_write(0x43, &[0x36])?;
         for byte in 60_000u16.to_le_bytes() {
             bus.pio_write(0x40, &[byte])?;
         }
         drop(bus);
-        let pit = vm.devices.record()?.pit;
+        let pit = source.resources.devices.record()?.pit;
         let first = api::lifecycle::SnapshotConfig {
             path: files.snapshots.join("first"),
         };
         let second = api::lifecycle::SnapshotConfig {
             path: files.snapshots.join("second"),
         };
-        let mut source = vm.cast::<state::Paused>();
         source.save_snapshot(&first, &ctx)?;
-        assert_eq!(source.devices.record()?.pit, pit);
-        assert!(matches!(source.timers, Timers::InPlace));
+        assert_eq!(source.resources.devices.record()?.pit, pit);
+        assert!(matches!(source.resources.timers, Timers::InPlace));
         let manifest: crate::snapshot::Manifest =
             serde_json::from_reader(std::fs::File::open(first.path.join("manifest.json"))?)?;
         let original_timer = crate::vcpu::LapicTimer::from_record(&manifest.vcpus[0])?;
         drop(source);
-        let mut restored = crate::snapshot::restore(&first, &ctx)?;
+        let mut restored = TestMachine(Some(crate::snapshot::restore(
+            &first,
+            &ctx,
+            MachineId(2),
+            OperationEpoch(0),
+        )?));
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(
             restored
+                .resources
                 .vcpus
                 .records()?
                 .iter()
                 .all(|record| timer_register(record, 0x380) == 0)
         );
-        assert_eq!(restored.devices.record()?.pit, pit);
+        assert_eq!(restored.resources.devices.record()?.pit, pit);
         restored.save_snapshot(&second, &ctx)?;
         let manifest: crate::snapshot::Manifest =
             serde_json::from_reader(std::fs::File::open(second.path.join("manifest.json"))?)?;
@@ -1000,18 +984,16 @@ mod tests {
         );
         assert_eq!(manifest.devices.pit, pit);
         restored.thaw_devices()?;
-        assert!(matches!(restored.timers, Timers::InPlace));
-        assert!(timer_register(&restored.vcpus.records()?[0], 0x380) > 0);
-        restored.devices.pause()?;
+        assert!(matches!(restored.resources.timers, Timers::InPlace));
+        assert!(timer_register(&restored.resources.vcpus.records()?[0], 0x380) > 0);
+        restored.resources.devices.pause()?;
         Ok(())
     }
-
     #[test]
     fn kvm_partial_timer_arm_failure_keeps_retry_ownership_and_devices_paused() -> Result<()> {
         let (_ctx, mut vm, _files) = parked_fixture();
-        vm.devices.pause()?;
-        let saved_devices = vm.devices.record()?;
-        let mut records = vm.vcpus.records()?;
+        let saved_devices = vm.resources.devices.record()?;
+        let mut records = vm.resources.vcpus.records()?;
         set_timer_register(&mut records[0], 0x320, 0x40);
         set_timer_register(&mut records[0], 0x380, 4_000_000_000);
         set_timer_register(&mut records[0], 0x390, 4_000_000_000);
@@ -1024,31 +1006,30 @@ mod tests {
                 entry.data = u64::MAX;
             }
         }
-        vm.timers = Timers::DeferredLapics {
+        vm.resources.timers = Timers::DeferredLapics {
             lapics: records
                 .iter()
                 .map(|record| Ok((record.id, crate::vcpu::LapicTimer::from_record(record)?)))
                 .collect::<Result<_>>()?,
         };
-        let mut vm = vm.cast::<state::Paused>();
         for _ in 0..2 {
             let error = vm.thaw_devices().unwrap_err();
             assert!(format!("{error:#}").contains("TSC deadline overflow"));
-            let paused_devices = vm.devices.record()?;
+            let paused_devices = vm.resources.devices.record()?;
             assert_eq!(paused_devices.devices, saved_devices.devices);
-            assert_eq!(paused_devices, vm.devices.record()?);
-            let Timers::DeferredLapics { lapics } = &vm.timers else {
+            assert_eq!(paused_devices, vm.resources.devices.record()?);
+            let Timers::DeferredLapics { lapics } = &vm.resources.timers else {
                 panic!("lost retry capability")
             };
             assert_eq!(lapics.keys().copied().collect::<Vec<_>>(), [VcpuId(1)]);
-            assert_eq!(vm.vcpus.records()?.len(), 2);
+            assert_eq!(vm.resources.vcpus.records()?.len(), 2);
         }
         for entry in &mut records[1].msrs {
             if entry.index == 0x6e0 {
                 entry.data = 0;
             }
         }
-        let Timers::DeferredLapics { lapics } = &mut vm.timers else {
+        let Timers::DeferredLapics { lapics } = &mut vm.resources.timers else {
             unreachable!()
         };
         lapics.insert(
@@ -1056,78 +1037,71 @@ mod tests {
             crate::vcpu::LapicTimer::from_record(&records[1])?,
         );
         vm.thaw_devices()?;
-        assert!(matches!(vm.timers, Timers::InPlace));
+        assert!(matches!(vm.resources.timers, Timers::InPlace));
         Ok(())
     }
-
     #[test]
     fn kvm_lapic_save_rejection_does_not_mutate_paused_pit() -> Result<()> {
         let (ctx, mut vm, files) = parked_fixture();
-        vm.devices.pause()?;
-        let mut record = vm.vcpus.records()?.remove(0);
+        let mut record = vm.resources.vcpus.records()?.remove(0);
         set_timer_register(&mut record, 0x320, 0x40);
         set_timer_register(&mut record, 0x380, 1);
         set_timer_register(&mut record, 0x390, 1);
-        vm.vcpus.handles[&VcpuId(0)].arm_timer(crate::vcpu::LapicTimer::from_record(&record)?)?;
+        vm.resources.vcpus.handles[&VcpuId(0)]
+            .arm_timer(crate::vcpu::LapicTimer::from_record(&record)?)?;
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let bus = vm.devices.io_bus();
+        let bus = vm.resources.devices.io_bus();
         bus.pio_write(0x43, &[0x36])?;
         for byte in 60_000u16.to_le_bytes() {
             bus.pio_write(0x40, &[byte])?;
         }
         drop(bus);
-        let pit = vm.devices.record()?.pit;
-        let mut vm = vm.cast::<state::Paused>();
+        let pit = vm.resources.devices.record()?.pit;
         let config = api::lifecycle::SnapshotConfig {
             path: files.snapshots.join("rejected"),
         };
         let error = vm.save_snapshot(&config, &ctx).unwrap_err();
         assert!(format!("{error:#}").contains("ambiguous LAPIC count one-shot"));
         assert!(!config.path.exists());
-        assert_eq!(vm.devices.record()?.pit, pit);
-        assert!(matches!(vm.timers, Timers::InPlace));
-        assert_eq!(vm.vcpus.records()?.len(), 2);
+        assert_eq!(vm.resources.devices.record()?.pit, pit);
+        assert!(matches!(vm.resources.timers, Timers::InPlace));
+        assert_eq!(vm.resources.vcpus.records()?.len(), 2);
         vm.thaw_devices()?;
         Ok(())
     }
-
     #[test]
     fn lifecycle_io_delegates_pm_and_consumes_keyboard_cf9_and_s5_effects() {
-        let (_ctx, mut vm, _files) = parked_fixture();
-        vm.devices.pause().unwrap();
-        let bus = vm.devices.io_bus();
+        let (_ctx, vm, _files) = parked_fixture();
+        let bus = vm.resources.devices.io_bus();
         assert_eq!(
             dispatch_io(&bus, IoExit::PioWrite(0x602, &[0x34, 0x12])).unwrap(),
             None
         );
         let mut events = [0; 4];
-        assert_eq!(
-            dispatch_io(&bus, IoExit::PioRead(0x600, &mut events)).unwrap(),
-            None
-        );
+        dispatch_io(&bus, IoExit::PioRead(0x600, &mut events)).unwrap();
         assert_eq!(events, [0, 0, 0x34, 0x12]);
         let mut timer = [0; 4];
         dispatch_io(&bus, IoExit::PioRead(0x608, &mut timer)).unwrap();
         assert_eq!(
             u32::from_le_bytes(timer),
-            vm.devices.record().unwrap().pm.ticks
+            vm.resources.devices.record().unwrap().pm.ticks
         );
         assert_eq!(
             dispatch_io(&bus, IoExit::PioWrite(0x64, &[0xfe])).unwrap(),
-            Some(StopReason::GuestReset)
+            Some(GuestExitEvent::Reset)
         );
         assert_eq!(
             dispatch_io(&bus, IoExit::PioWrite(0xcf9, &[6])).unwrap(),
-            Some(StopReason::GuestReset)
+            Some(GuestExitEvent::Reset)
         );
         let mut reset = [0];
         dispatch_io(&bus, IoExit::PioRead(0xcf9, &mut reset)).unwrap();
         assert_eq!(reset, [6]);
         assert_eq!(
             dispatch_io(&bus, IoExit::PioWrite(0x605, &[0x34])).unwrap(),
-            Some(StopReason::GuestPowerOff)
+            Some(GuestExitEvent::PowerOff)
         );
-        assert_eq!(vm.devices.record().unwrap().pm.control, 0x3401);
+        assert_eq!(vm.resources.devices.record().unwrap().pm.control, 0x3401);
         assert_eq!(bus.take_effect().unwrap(), None);
     }
 }

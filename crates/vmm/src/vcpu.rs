@@ -88,9 +88,14 @@ enum Mode {
     Exit,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("vCPU parking interrupted by explicit exit")]
+pub(crate) struct ParkInterrupted;
+
 enum Inspection {
     Record(mpsc::Sender<Result<VcpuRecord>>),
     ArmTimer(LapicTimer, mpsc::Sender<Result<()>>),
+    ConfirmParked(mpsc::Sender<Result<()>>),
 }
 
 impl Inspection {
@@ -101,6 +106,16 @@ impl Inspection {
             }
             Self::ArmTimer(_, reply) => {
                 let _ = reply.send(Err(anyhow!("{message}")));
+            }
+            Self::ConfirmParked(reply) => {
+                let error = if message == "vCPU exited before inspection"
+                    || message == "vCPU is not available for inspection"
+                {
+                    ParkInterrupted.into()
+                } else {
+                    anyhow!("{message}")
+                };
+                let _ = reply.send(Err(error));
             }
         }
     }
@@ -167,6 +182,10 @@ pub(crate) struct VcpuStopHandle {
 impl VcpuStopHandle {
     pub(crate) fn park(&self) {
         self.shared.set_mode(Mode::Park);
+    }
+
+    pub(crate) fn freeze(&self) {
+        self.shared.set_mode(Mode::Frozen(InspectionState::Ready));
     }
 
     pub(crate) fn exit(&self) {
@@ -692,6 +711,26 @@ impl VcpuHandle {
         rx.recv().context("vCPU state reply disconnected")?
     }
 
+    pub(crate) fn wait_parked(&self) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let mut control = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if control.mode == Mode::Exit {
+            return Err(ParkInterrupted.into());
+        }
+        ensure!(
+            control.mode == Mode::Park && control.tid.is_some(),
+            "vCPU cannot confirm ordinary parking"
+        );
+        control.inspect.push_back(Inspection::ConfirmParked(tx));
+        drop(control);
+        self.shared.wake.notify_one();
+        rx.recv().context("vCPU park confirmation disconnected")?
+    }
+
     /// Blocking timer preparation for a shell task; frozen workers reject it.
     pub(crate) fn arm_timer(&self, timer: LapicTimer) -> Result<()> {
         let (tx, rx) = mpsc::channel();
@@ -731,6 +770,13 @@ fn inspect(id: VcpuId, fd: &VcpuFd, caps: &StateCapabilities, mode: Mode, reques
         | Mode::Faulted(InspectionState::Ready) => match request {
             Inspection::Record(reply) => {
                 let _ = reply.send(VcpuRecord::capture(id, fd, caps));
+            }
+            Inspection::ConfirmParked(reply) => {
+                let _ = reply.send(if mode == Mode::Park {
+                    Ok(())
+                } else {
+                    Err(anyhow!("terminally frozen vCPU is not resumably parked"))
+                });
             }
             Inspection::ArmTimer(timer, reply) => {
                 let result = if mode == Mode::Park {

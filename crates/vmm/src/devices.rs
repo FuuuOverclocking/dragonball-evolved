@@ -339,7 +339,8 @@ enum RunState {
 #[derive(Clone, Copy)]
 enum StopRequest {
     Open,
-    Requested,
+    Freeze,
+    Exit,
 }
 
 // Condvar notifications without its mutex can race a waiter. Bounded idle waits
@@ -362,13 +363,12 @@ impl Control {
     }
 
     fn request_stop(&self) {
-        self.stop
-            .store(StopRequest::Requested as u8, Ordering::Release);
+        self.stop.store(StopRequest::Exit as u8, Ordering::Release);
         self.wake.notify_all();
     }
 
     fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Acquire) == StopRequest::Requested as u8
+        self.stop.load(Ordering::Acquire) != StopRequest::Open as u8
     }
 }
 
@@ -571,7 +571,7 @@ impl DeviceReclaimer {
                 report.capture(&id, block.flush().context("flush backend on stop"));
             }
         }
-        drop(handles);
+        let _ = handles.close();
         let cleaned = cleanup.finish();
         report.completed.extend(cleaned.completed);
         report.errors.extend(cleaned.errors);
@@ -580,6 +580,32 @@ impl DeviceReclaimer {
 
     fn into_local_handles(self) -> (DeviceLocalHandles, DeviceCleanup) {
         (self.handles, self.cleanup)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DeviceStopHandle {
+    controls: Vec<Arc<Control>>,
+}
+
+impl DeviceStopHandle {
+    pub(crate) fn request_stop(&self) {
+        for control in &self.controls {
+            control.request_stop();
+        }
+    }
+
+    pub(crate) fn request_freeze(&self) {
+        for control in &self.controls {
+            control
+                .stop
+                .fetch_max(StopRequest::Freeze as u8, Ordering::AcqRel);
+            control.wake.notify_all();
+            if let Ok(mut state) = control.state.try_lock() {
+                *state = RunState::Paused;
+                control.wake.notify_all();
+            }
+        }
     }
 }
 
@@ -604,7 +630,27 @@ impl Drop for Devices {
 }
 
 impl Devices {
+    #[cfg(test)]
     pub fn new(spec: &VmSpec, vm: &VmFd, memory: MemoryView, map: &AddressMap) -> Result<Self> {
+        Self::new_with_state(spec, vm, memory, map, RunState::Running)
+    }
+
+    pub(crate) fn new_paused(
+        spec: &VmSpec,
+        vm: &VmFd,
+        memory: MemoryView,
+        map: &AddressMap,
+    ) -> Result<Self> {
+        Self::new_with_state(spec, vm, memory, map, RunState::Paused)
+    }
+
+    fn new_with_state(
+        spec: &VmSpec,
+        vm: &VmFd,
+        memory: MemoryView,
+        map: &AddressMap,
+        initial_state: RunState,
+    ) -> Result<Self> {
         validate_map(map)?;
         let allocations = plan(spec)?;
         let records: Vec<_> = allocations
@@ -620,6 +666,11 @@ impl Devices {
                 )
             })
             .collect();
+        let now = Instant::now();
+        let mut pm = Pm::new(now);
+        pm.pause(now);
+        let mut pit = Pit::new(now);
+        pit.pause(now);
         Self::realize(
             spec,
             vm,
@@ -629,9 +680,9 @@ impl Devices {
             None,
             PlatformRecord::default(),
             PlatformState::default(),
-            Pm::new(Instant::now()),
-            Pit::new(Instant::now()),
-            RunState::Running,
+            pm,
+            pit,
+            initial_state,
         )
     }
 
@@ -813,17 +864,28 @@ impl Devices {
         &mut self.owner.as_mut().expect("live device owner").handles
     }
 
+    pub(crate) fn stop_handle(&self) -> DeviceStopHandle {
+        DeviceStopHandle {
+            controls: std::iter::once(self.local().pit.control.clone())
+                .chain(
+                    self.local()
+                        .workers
+                        .iter()
+                        .map(|worker| worker.control.clone()),
+                )
+                .collect(),
+        }
+    }
+
     pub fn io_bus(&self) -> Arc<IoBus> {
         self.local().bus.clone()
     }
 
-    #[allow(dead_code)] // Runtime Running admission is wired by the lifecycle owner.
     pub fn press_power_button(&mut self) -> Result<()> {
         self.local().bus.press_power_button()
     }
 
     /// Reapply after restoring KVM IRQ context, before opening vCPU admission.
-    #[allow(dead_code)] // Explicit post-IRQ-context replay boundary for runtime.
     pub fn restore_sci_level(&self) -> Result<()> {
         self.local().bus.restore_sci_level()
     }
@@ -887,6 +949,9 @@ impl DeviceLocalHandles {
 
     /// A committed source must close local resources without touching transferred backends.
     pub(crate) fn close(mut self) -> DeviceStopReport {
+        if self.pit.thread.is_none() && self.workers.iter().all(|worker| worker.thread.is_none()) {
+            return DeviceStopReport::default();
+        }
         let report = self.stop_local_execution();
         // External bus clones also pin local fds; runtime must release them as
         // part of its vCPU barrier. They cannot admit new I/O once stop is requested.

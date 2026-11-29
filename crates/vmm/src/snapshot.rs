@@ -22,7 +22,10 @@ use vm_memory::{Bytes, GuestAddress};
 
 use crate::ProcessContext;
 use crate::devices::{Devices, DevicesRecord};
-use crate::lifecycle::{VcpuId, Vcpus, Vm, VmSpec, create_vm, spawn_vcpus, state};
+use crate::lifecycle::{
+    Machine, MachineId, OperationEpoch, ResourceSet, Resources, VcpuId, Vcpus, VmSpec,
+    create_fresh_vm, spawn_vcpus, state,
+};
 use crate::memory::{
     AddressMap, Backing, GpaLedger, Grant, GuestMemory, MemoryLayout, PhysBits, RamRegion, Window,
 };
@@ -38,9 +41,28 @@ const CHUNK: usize = 1 << 20;
 pub struct RestoredDisks {
     directory: PathBuf,
 }
-impl Drop for RestoredDisks {
+impl RestoredDisks {
+    pub(crate) fn finish(self) -> Result<()> {
+        fs::remove_dir_all(self.directory).context("remove restored private disk directory")
+    }
+}
+struct DiskPreparation(Option<RestoredDisks>);
+impl DiskPreparation {
+    fn new() -> Result<Self> {
+        Ok(Self(Some(RestoredDisks::new()?)))
+    }
+}
+impl std::ops::Deref for DiskPreparation {
+    type Target = RestoredDisks;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("private disk preparation")
+    }
+}
+impl Drop for DiskPreparation {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
+        if let Some(disks) = self.0.take() {
+            let _ = disks.finish();
+        }
     }
 }
 impl RestoredDisks {
@@ -402,7 +424,6 @@ fn validate_external_disk(path: &Path, content: &DiskContent) -> Result<()> {
 /// Capture only the inode owned by the paused backend. A cloned File shares
 /// its cursor, so reset it for every save; backend requests use positional I/O.
 fn capture_disk(mut input: File, destination: &Path) -> Result<u64> {
-    input.sync_all()?;
     let meta = input.metadata()?;
     input.seek(SeekFrom::Start(0))?;
     let mut output = new_file(destination)?;
@@ -461,7 +482,9 @@ struct InterruptRecord {
     clock: kvm_clock_data,
 }
 
-fn capture_interrupts(vm: &Vm<state::Paused>) -> Result<InterruptRecord> {
+fn capture_interrupts(machine: &Machine<state::Paused>) -> Result<InterruptRecord> {
+    machine.verify_quiescence()?;
+    let vm = &machine.resources;
     let mut vcpus = vm.vcpus.records()?;
     vm.timers.overlay(&mut vcpus)?;
     for record in &vcpus {
@@ -476,37 +499,148 @@ fn capture_interrupts(vm: &Vm<state::Paused>) -> Result<InterruptRecord> {
     })
 }
 
-pub fn save(
-    vm: &mut Vm<state::Paused>,
+pub(crate) struct FrozenRecord {
+    manifest: Box<Manifest>,
+    destination: PathBuf,
+    machine: MachineId,
+    epoch: OperationEpoch,
+}
+
+pub(crate) struct SnapshotReadLease {
+    memory: crate::memory::MemoryView,
+    disks: Vec<File>,
+    machine: MachineId,
+    epoch: OperationEpoch,
+}
+
+pub(crate) type Preparation = Result<
+    (Machine<state::Leased>, FrozenRecord, SnapshotReadLease),
+    (Machine<state::Paused>, anyhow::Error),
+>;
+
+pub(crate) struct SnapshotLeaseEnded {
+    machine: MachineId,
+    epoch: OperationEpoch,
+}
+impl SnapshotLeaseEnded {
+    pub(crate) fn matches(&self, machine: MachineId, epoch: OperationEpoch) -> bool {
+        self.machine == machine && self.epoch == epoch
+    }
+}
+
+pub(crate) fn prepare(
+    machine: Machine<state::Paused>,
     config: &SnapshotConfig,
     ctx: &ProcessContext,
-) -> Result<()> {
+    epoch: OperationEpoch,
+) -> Preparation {
+    match freeze_record(&machine, config, ctx, epoch) {
+        Ok((record, lease)) => Ok((machine.begin_snapshot(epoch), record, lease)),
+        Err(error) => Err((machine, error)),
+    }
+}
+
+fn freeze_record(
+    machine: &Machine<state::Paused>,
+    config: &SnapshotConfig,
+    ctx: &ProcessContext,
+    epoch: OperationEpoch,
+) -> Result<(FrozenRecord, SnapshotReadLease)> {
+    machine.verify_quiescence()?;
+    ensure!(
+        epoch.0 >= machine.epoch().0,
+        "snapshot operation epoch predates quiescence"
+    );
     ensure!(
         fs::symlink_metadata(&config.path).is_err(),
         "snapshot destination already exists"
     );
-    let (parent, temp) = temp_dir(&config.path)?;
+    let vm = &machine.resources;
+    let devices = vm.devices.record()?;
+    let interrupts = capture_interrupts(machine)?;
+    let (host, _) = host(ctx)?;
+    let (map, ledger, layout) = vm.memory.record();
+    let mut offset = 0;
+    let mut ram = Vec::new();
+    for region in layout.regions().cloned() {
+        ram.push(RamExtent {
+            region,
+            file_offset: offset,
+        });
+        offset += region.range.len().get();
+    }
+    let disks = vm
+        .spec
+        .disks
+        .iter()
+        .map(|disk| vm.devices.snapshot_file(&disk.id))
+        .collect::<Result<_>>()?;
+    let manifest = Manifest {
+        version: FORMAT_VERSION,
+        spec: vm.spec.clone(),
+        phys_bits: host.phys_bits,
+        windows: map.windows().to_vec(),
+        grants: ledger.grants().cloned().collect(),
+        ram,
+        devices,
+        disks: Vec::new(),
+        vcpus: interrupts.vcpus,
+        pic_master: interrupts.pic_master,
+        pic_slave: interrupts.pic_slave,
+        ioapic: interrupts.ioapic,
+        clock: interrupts.clock,
+        host,
+    };
+    Ok((
+        FrozenRecord {
+            manifest: Box::new(manifest),
+            destination: config.path.clone(),
+            machine: vm.id,
+            epoch,
+        },
+        SnapshotReadLease {
+            memory: vm.memory.view(),
+            disks,
+            machine: vm.id,
+            epoch,
+        },
+    ))
+}
+
+pub(crate) fn write(
+    record: FrozenRecord,
+    lease: SnapshotReadLease,
+    goal: &std::sync::atomic::AtomicBool,
+) -> (Result<()>, SnapshotLeaseEnded) {
+    let machine = lease.machine;
+    let epoch = lease.epoch;
+    let result = write_files(record, lease, goal);
+    (result, SnapshotLeaseEnded { machine, epoch })
+}
+
+fn write_files(
+    mut record: FrozenRecord,
+    lease: SnapshotReadLease,
+    goal: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    ensure!(
+        record.machine == lease.machine && record.epoch == lease.epoch,
+        "snapshot lease identity mismatch"
+    );
+    let (parent, temp) = temp_dir(&record.destination)?;
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&temp)
         .context("create snapshot staging directory")?;
+    let mut published = false;
     let result = (|| -> Result<()> {
-        let devices = vm.devices.record()?;
-        let interrupts = capture_interrupts(vm)?;
-        let (host, _) = host(ctx)?;
-        let (map, ledger, layout) = vm.memory.record();
-        let view = vm.memory.view();
-        let guest = view.memory();
+        let guest = lease.memory.memory();
         let mut ram_file = new_file(&temp.join(RAM))?;
-        let mut ram = Vec::new();
-        let mut offset = 0u64;
         let mut buffer = vec![0; CHUNK];
-        for region in layout.regions().cloned() {
+        let mut offset = 0;
+        for extent in &record.manifest.ram {
+            let region = extent.region;
             let len = region.range.len().get();
-            ram.push(RamExtent {
-                region,
-                file_offset: offset,
-            });
             let mut copied = 0;
             while copied < len {
                 let n = (len - copied).min(CHUNK as u64) as usize;
@@ -520,54 +654,55 @@ pub fn save(
             offset += len;
         }
         ram_file.sync_all()?;
-        let mut disks = Vec::new();
-        for (index, disk) in vm.spec.disks.iter().enumerate() {
-            let input = vm.devices.snapshot_file(&disk.id)?;
+        for (index, (disk, input)) in record
+            .manifest
+            .spec
+            .disks
+            .iter()
+            .zip(lease.disks)
+            .enumerate()
+        {
             if disk.read_only {
-                disks.push(external_disk(
-                    &input
-                        .metadata()
-                        .with_context(|| format!("disk {} metadata", disk.id))?,
-                ));
+                record
+                    .manifest
+                    .disks
+                    .push(external_disk(&input.metadata()?));
             } else {
                 let name = PathBuf::from(format!("disk-{index}.raw"));
                 let len = capture_disk(input, &temp.join(&name))
                     .with_context(|| format!("capture disk {}", disk.id))?;
-                disks.push(DiskContent::Captured { file: name, len });
+                record
+                    .manifest
+                    .disks
+                    .push(DiskContent::Captured { file: name, len });
             }
         }
-        let manifest = Manifest {
-            version: FORMAT_VERSION,
-            spec: vm.spec.clone(),
-            phys_bits: host.phys_bits,
-            windows: map.windows().to_vec(),
-            grants: ledger.grants().cloned().collect(),
-            ram,
-            devices,
-            disks,
-            vcpus: interrupts.vcpus,
-            pic_master: interrupts.pic_master,
-            pic_slave: interrupts.pic_slave,
-            ioapic: interrupts.ioapic,
-            clock: interrupts.clock,
-            host,
-        };
-        validate_manifest(&manifest, offset)?;
+        validate_manifest(&record.manifest, offset)?;
         let mut file = new_file(&temp.join(MANIFEST))?;
-        serde_json::to_writer(&mut file, &manifest)?;
+        serde_json::to_writer(&mut file, &record.manifest)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         sync_dir(&temp)?;
-        publish_no_replace(&temp, &config.path)?;
-        sync_dir(&parent)
+        ensure!(goal.load(Ordering::Acquire), "snapshot publication revoked");
+        publish_no_replace(&temp, &record.destination)?;
+        published = true;
+        sync_dir(&parent)?;
+        ensure!(goal.load(Ordering::Acquire), "snapshot publication revoked");
+        Ok(())
     })();
-    if result.is_err() {
+    // Published snapshots survive cancellation; the destination may already name a replacement.
+    if result.is_err() && !published {
         let _ = fs::remove_dir_all(&temp);
     }
     result
 }
 
-pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state::Paused>> {
+pub(crate) fn restore(
+    config: &SnapshotConfig,
+    ctx: &ProcessContext,
+    id: MachineId,
+    epoch: OperationEpoch,
+) -> Result<Machine<state::Paused>> {
     let ram_path = config.path.join(RAM);
     let manifest: Manifest = serde_json::from_reader(File::open(config.path.join(MANIFEST))?)
         .context("decode snapshot manifest")?;
@@ -580,7 +715,7 @@ pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state
         LapicTimer::from_record(record)?;
     }
     let mut spec = manifest.spec.clone();
-    let restored_disks = RestoredDisks::new()?;
+    let mut restored_disks = DiskPreparation::new()?;
     for (index, (disk, content)) in spec.disks.iter_mut().zip(&manifest.disks).enumerate() {
         match content {
             DiskContent::Captured { file, len } => {
@@ -623,7 +758,7 @@ pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state
         .collect();
     let layout =
         MemoryLayout::replay(&map, &changes).map_err(|e| anyhow!("replay memory layout: {e:?}"))?;
-    let vm_fd = create_vm(ctx)?;
+    let (vm_fd, permit) = create_fresh_vm(ctx, id)?;
     let memory = GuestMemory::realize(
         &vm_fd,
         map.clone(),
@@ -665,28 +800,37 @@ pub fn restore(config: &SnapshotConfig, ctx: &ProcessContext) -> Result<Vm<state
         vm_fd.set_irqchip(&manifest.pic_slave)?;
         vm_fd.set_irqchip(&manifest.ioapic)?;
         let mut devices = Devices::restore(&manifest.devices, &spec, &vm_fd, memory.view(), &map)?;
-        devices.pause()?;
+        if let Err(error) = devices.restore_sci_level().and_then(|()| devices.pause()) {
+            devices.stop();
+            return Err(error);
+        }
         match spawn_vcpus(fds, &devices, &caps) {
             Ok(vcpus) => Ok((vcpus, devices, Timers::DeferredLapics { lapics })),
             Err(error) => {
-                drop(devices);
+                devices.stop();
                 Err(error)
             }
         }
     })();
     match resources {
-        Ok((vcpus, devices, timers)) => Ok(Vm::from_restored(
-            vcpus,
-            devices,
-            vm_fd,
-            memory,
-            spec,
-            restored_disks,
-            timers,
-        )),
+        Ok((vcpus, devices, timers)) => Machine::from_fresh(
+            Resources::new(ResourceSet {
+                id,
+                vcpus,
+                devices,
+                vm_fd,
+                memory,
+                spec,
+                restored_disks: restored_disks.0.take(),
+                timers,
+            })?,
+            permit,
+            epoch,
+        ),
         Err(error) => {
+            let _ = memory.reclaim();
             drop(vm_fd);
-            drop(memory);
+            drop(restored_disks);
             Err(error)
         }
     }
@@ -754,7 +898,7 @@ mod tests {
 
     #[test]
     fn publication_never_replaces_an_existing_directory() -> Result<()> {
-        let owner = RestoredDisks::new()?;
+        let owner = DiskPreparation::new()?;
         let source = owner.directory.join("staging");
         let destination = owner.directory.join("snapshot");
         fs::create_dir(&source)?;
@@ -782,7 +926,7 @@ mod tests {
 
     #[test]
     fn disk_capture_keeps_opened_inode_after_atomic_path_replacement() -> Result<()> {
-        let owner = RestoredDisks::new()?;
+        let owner = DiskPreparation::new()?;
         let path = owner.directory.join("disk.raw");
         new_file(&path)?.write_all(b"old-disk")?;
         let opened = File::open(&path)?;
@@ -800,7 +944,7 @@ mod tests {
 
     #[test]
     fn read_only_disk_replacement_is_rejected_even_with_matching_size_and_mtime() -> Result<()> {
-        let owner = RestoredDisks::new()?;
+        let owner = DiskPreparation::new()?;
         let path = owner.directory.join("disk.raw");
         new_file(&path)?.write_all(b"old-disk")?;
         let opened = File::open(&path)?;
@@ -1058,7 +1202,7 @@ mod tests {
             grants: vec![],
             ram: vec![],
             devices: DevicesRecord {
-                version: 3,
+                version: 4,
                 platform: Default::default(),
                 platform_state: Default::default(),
                 pm: Default::default(),

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use api::{ApiError, ApiResult, RawVmmOp, Reply, VmmOp, VmmRequest};
 use tokio::sync::mpsc;
 
-use crate::lifecycle::{ConfigEdit, Input, Machine, Op, Replies, RequestId};
+use crate::lifecycle::{ConfigEdit, Input, Op, Replies, RequestId, Vmm};
 use crate::{ProcessContext, VmmExitStatus};
 
 /// The vmm thread's end of the request channel.
@@ -34,7 +34,7 @@ impl VmmServer {
     pub(crate) fn dispatch(
         &mut self,
         request: VmmRequest,
-        machine: &Machine,
+        machine: &Vmm,
         ctx: &ProcessContext,
     ) -> Option<Input> {
         let (op, reply) = match request {
@@ -45,6 +45,9 @@ impl VmmServer {
             VmmOp::SaveSnapshot(config, reply) => (Op::SaveSnapshot(config.0), reply),
             VmmOp::RestoreSnapshot(config, reply) => (Op::RestoreSnapshot(config.0), reply),
             VmmOp::ShutdownVmm(_, reply) => (Op::ShutdownVmm, reply),
+            VmmOp::SetLifecyclePolicy(policy, reply) => (Op::SetLifecyclePolicy(policy.0), reply),
+            VmmOp::PressPowerButton(_, reply) => (Op::PressPowerButton, reply),
+            VmmOp::PowerOffVm(_, reply) => (Op::PowerOffVm, reply),
             VmmOp::SetCpus(cpus, reply) => (Op::Configure(ConfigEdit::SetCpus(cpus.0)), reply),
             VmmOp::SetMemoryMib(memory, reply) => {
                 (Op::Configure(ConfigEdit::SetMemoryMib(memory.0)), reply)
@@ -59,17 +62,19 @@ impl VmmServer {
                     id: ctx.id.clone(),
                     version: ctx.version.clone(),
                     state: machine.phase().into(),
+                    diagnostic: machine.diagnostic(),
                 });
                 return None;
             }
             VmmOp::UpdateLogger(config, reply) => {
-                reply.send(
-                    (ctx.update_logger)(config.0).map_err(|error| ApiError::msg(error.to_string())),
-                );
+                let update = ctx.update_logger;
+                std::thread::spawn(move || {
+                    reply.send(update(config.0).map_err(|error| ApiError::msg(error.to_string())))
+                });
                 return None;
             }
             VmmOp::HandoverState(_, reply) => {
-                reply.send(Err(ApiError::msg("live upgrade is outside the baseline")));
+                reply.send(Err(ApiError::msg("transfer mechanism is not implemented")));
                 return None;
             }
         };
@@ -115,7 +120,7 @@ mod tests {
     use api::logger::{LoggerConfig, UpdateLogger};
 
     use super::*;
-    use crate::lifecycle::{ConfigDraft, Phase};
+    use crate::lifecycle::{ConfigDraft, Phase, Runtime};
 
     fn context() -> Option<ProcessContext> {
         let kvm_ctx = match crate::KvmContext::from_dev_path("/dev/kvm") {
@@ -138,12 +143,14 @@ mod tests {
         let Some(ctx) = context() else { return };
         let (_tx, rx) = mpsc::unbounded_channel();
         let mut server = VmmServer::new(rx);
-        let machine = Machine::Configuring(ConfigDraft::default());
+        let mut runtime = Runtime::new(Arc::new(ctx));
+        let ctx = context().unwrap();
+        let machine = Vmm::Configuring(ConfigDraft::default());
         let (request, reply) = GetInstanceInfo.into_vmm_request();
         assert!(server.dispatch(request, &machine, &ctx).is_none());
         let info = reply.recv().unwrap();
         assert_eq!(info.id, "test");
-        assert_eq!(info.state, api::instance_info::VmState::Configuring);
+        assert_eq!(info.state, api::instance_info::VmmState::Configuring);
         let (request, reply) = UpdateLogger(LoggerConfig::default()).into_vmm_request();
         assert!(server.dispatch(request, &machine, &ctx).is_none());
         assert_eq!(
@@ -153,16 +160,22 @@ mod tests {
         let (request, reply) = Pause.into_vmm_request();
         let input = server.dispatch(request, &machine, &ctx).unwrap();
         assert!(matches!(input, Input::Op(RequestId(0), Op::Pause)));
-        let (machine, replies) = machine.step(input, &ctx);
-        server.complete(replies);
+        let Input::Op(id, op) = input else {
+            unreachable!()
+        };
+        runtime.operation(id, op);
+        server.complete(runtime.take_replies());
         assert!(reply.recv().unwrap().is_err());
         assert_eq!(machine.phase(), Phase::Configuring);
         // Dropped waiters never turn completion into a guest failure.
         let (request, reply) = Pause.into_vmm_request();
         drop(reply);
         let input = server.dispatch(request, &machine, &ctx).unwrap();
-        let (machine, replies) = machine.step(input, &ctx);
-        server.complete(replies);
+        let Input::Op(id, op) = input else {
+            unreachable!()
+        };
+        runtime.operation(id, op);
+        server.complete(runtime.take_replies());
         assert_eq!(machine.phase(), Phase::Configuring);
         assert!(server.replies.is_empty());
         for request in [
