@@ -1,6 +1,4 @@
-//! Compile-checked transfer ownership boundary for a future implementation.
-//! Not connected to the external API: transport and commit establishment remain
-//! Unsupported, and retirement, activation and assist revocation are placeholders.
+//! Future transfer mechanics are not connected to public requests.
 #![allow(dead_code)] // Only this unwired transfer POC has intentionally unused types.
 
 use std::marker::PhantomData;
@@ -62,6 +60,13 @@ fn revoke_assist<M>(assist: &mut Option<AssistOwner<M>>) -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+// Proves conflicting domain admission is closed and accepted source work is drained.
+#[must_use]
+pub(crate) struct QuiescenceAdmission<M> {
+    key: SessionKey,
+    mode: PhantomData<M>,
 }
 
 pub(crate) struct LayoutFreeze<'a> {
@@ -129,6 +134,27 @@ impl<S, M, P> ExportSource<S, M, P> {
     pub(crate) fn key(&self) -> SessionKey {
         self.session.key
     }
+    pub(crate) fn establish_final_quiescence(&mut self) -> Result<QuiescenceAdmission<M>> {
+        Err(anyhow::anyhow!(
+            "Unsupported: transfer coordinator domain admission closure and source work draining are not implemented"
+        ))
+    }
+    fn check_final_quiescence_admission(
+        self,
+        admission: QuiescenceAdmission<M>,
+    ) -> Result<Self, (QuiescenceHeld<M>, anyhow::Error)> {
+        if self.session.key != admission.key {
+            return Err((
+                QuiescenceHeld {
+                    resources: self.machine.into_resources(),
+                    key: self.session.key,
+                    assist: self.assist,
+                },
+                anyhow::anyhow!("final quiescence admission session mismatch"),
+            ));
+        }
+        Ok(self)
+    }
     pub(crate) fn layout(&self) -> LayoutFreeze<'_> {
         LayoutFreeze {
             memory: &self.machine.resources.memory,
@@ -176,12 +202,12 @@ type RunningQuiescence<M> =
     Result<(FinalExport<state::Running, M>, Result<()>), (QuiescenceHeld<M>, anyhow::Error)>;
 
 impl<M, P> ExportSource<state::Running, M, P> {
-    pub(crate) fn final_quiesce(self) -> RunningQuiescence<M> {
+    pub(crate) fn final_quiesce(self, admission: QuiescenceAdmission<M>) -> RunningQuiescence<M> {
         let Self {
             machine,
             session,
             assist,
-        } = self;
+        } = self.check_final_quiescence_admission(admission)?;
         match machine.into_resources().quiesce(session.key.epoch) {
             Ok((machine, result)) => match FinalExport::new(machine, session, assist) {
                 Ok(source) => Ok((source, result)),
@@ -201,8 +227,10 @@ impl<M, P> ExportSource<state::Running, M, P> {
 impl<M, P> ExportSource<state::Paused, M, P> {
     pub(crate) fn final_quiesce(
         self,
+        admission: QuiescenceAdmission<M>,
     ) -> Result<FinalExport<state::Paused, M>, (QuiescenceHeld<M>, anyhow::Error)> {
-        FinalExport::new(self.machine, self.session, self.assist)
+        let source = self.check_final_quiescence_admission(admission)?;
+        FinalExport::new(source.machine, source.session, source.assist)
     }
 }
 impl<S, M> FinalExport<S, M> {
