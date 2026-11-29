@@ -34,6 +34,7 @@ RAM_SIZE = 1024 * 1024
 MEMORY_MIB = 256
 SNAPSHOT_FILES = ("manifest.json", "memory.raw", "disk-0.raw")
 MASK64 = (1 << 64) - 1
+NS_PER_MS = 1_000_000
 KERNEL_CMDLINE = "console=hvc0 rdinit=/init panic=-1"
 GUEST_SOURCE = Path(__file__).resolve().with_name("guest-init.c")
 KERNEL_OPTIONS = (
@@ -538,6 +539,45 @@ def check_counter(console, value, writes):
             f"guest RAM counters discontinuous: {fields}")
 
 
+def guest_u64(fields, name):
+    text = fields.get(name, "")
+    require(isinstance(text, str) and 1 <= len(text) <= 20 and text.isascii() and text.isdecimal(),
+            f"invalid guest unsigned integer {name}: {text!r}")
+    value = int(text)
+    require(value <= MASK64, f"guest {name} exceeds u64")
+    return value
+
+
+def clock_reading(fields, minimum_ns=0):
+    require(set(fields) == {"monotonic_ns"}, f"unexpected guest clock fields: {fields}")
+    now = guest_u64(fields, "monotonic_ns")
+    require(now >= minimum_ns, "guest CLOCK_MONOTONIC moved backwards")
+    return now
+
+
+def sleep_elapsed(fields, requested_ms):
+    require(set(fields) == {"requested_ms", "elapsed_ns"} and
+            fields["requested_ms"] == str(requested_ms), f"guest sleep reply mismatch: {fields}")
+    elapsed = guest_u64(fields, "elapsed_ns")
+    # Timer rephasing and time spent paused may delay completion, but never make it early.
+    require(elapsed >= requested_ms * NS_PER_MS, "guest sleep completed early")
+    return elapsed
+
+
+def check_clock(console, minimum_ns=0, timeout=30):
+    return clock_reading(console.command("CLOCK", timeout=timeout), minimum_ns)
+
+
+def start_sleep(console, requested_ms, timeout=30):
+    console.send(f"SLEEP {requested_ms}", timeout)
+    fields = console.expect("SLEEP_BEGIN", timeout)
+    require(fields == {"requested_ms": str(requested_ms)}, f"guest sleep start mismatch: {fields}")
+
+
+def finish_sleep(console, requested_ms, timeout=30):
+    return sleep_elapsed(console.expect("SLEEP_DONE", timeout), requested_ms)
+
+
 def check_error_isolation(vmm, console):
     vmm.api.request("GET", "/v1/no-such-route", expected=(404,))
     vmm.api.request("POST", "/v1/", expected=(405,))
@@ -559,6 +599,11 @@ def baseline(args, directory):
     try:
         console = configure(first, kernel, initrd, disk, False)
         console.command("PING", "PONG")
+        clock_ns = check_clock(console, timeout=args.timeout)
+        short_sleep_ms = 20
+        start_sleep(console, short_sleep_ms, args.timeout)
+        finish_sleep(console, short_sleep_ms, args.timeout)
+        clock_ns = check_clock(console, clock_ns, args.timeout)
         check_read(console, 5)
         check_write(console, 41, 1)
         check_write(console, 42, 2)
@@ -575,6 +620,7 @@ def baseline(args, directory):
         require(not rejected_snapshot.exists(), "running SaveSnapshot created an artifact")
         check_phase(first, "running")
         console.command("PING", "PONG")
+        clock_ns = check_clock(console, clock_ns, args.timeout)
         first.api.request("POST", PAUSE)
         check_phase(first, "paused")
         console.send("COUNTER")
@@ -583,8 +629,12 @@ def baseline(args, directory):
         check_phase(first, "running")
         require(console.expect("COUNTER", args.timeout) == {"value": "3", "writes": "2"},
                 "paused guest RAM counter advanced")
+        captured_clock_ns = check_clock(console, clock_ns, args.timeout)
+        pending_sleep_ms = 2000
+        start_sleep(console, pending_sleep_ms, args.timeout)
         first.api.request("POST", PAUSE)
         check_phase(first, "paused")
+        check_parked(console, "SLEEP_DONE")
         first.api.request("POST", SAVE, {"path": str(snapshot)})
         check_phase(first, "paused")
         snapshot_hashes = check_snapshot(snapshot)
@@ -592,12 +642,14 @@ def baseline(args, directory):
         if args.check_duplicate_snapshot:
             first.api.request("POST", SAVE, {"path": str(snapshot)}, expected=(400,))
             check_phase(first, "paused")
-        # Probe only after saving, so the snapshot contains no pending test command.
+        # Save the outstanding sleep, but enqueue the console probe only after capture.
         console.send("PING")
-        check_parked(console)
+        check_parked(console, "SLEEP_DONE")
         first.api.request("POST", RESUME)
         check_phase(first, "running")
+        finish_sleep(console, pending_sleep_ms, args.timeout)
         console.expect("PONG", args.timeout)
+        clock_ns = check_clock(console, captured_clock_ns, args.timeout)
         check_counter(console, 4, 2)
         require(console.command(f"SETRAM {seed + 1}", "RAM") ==
                 {"seed": str(seed + 1), "hash": ram_hash(seed + 1)}, "post-snapshot RAM setup mismatch")
@@ -606,6 +658,7 @@ def baseline(args, directory):
         check_counter(console, 5, 3)
         original_hash = file_hash(disk)
         check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes)
+        check_clock(console, clock_ns, args.timeout)
         first.api.request("POST", PAUSE)
         check_phase(first, "paused")
         first.api.request("POST", "/v1/shutdown-vmm")
@@ -627,10 +680,13 @@ def baseline(args, directory):
         check_phase(restored, "paused")
         console = restored.attach_console()
         console.send("PING")
-        check_parked(console)
+        check_parked(console, "SLEEP_DONE")
         restored.api.request("POST", RESUME)
         check_phase(restored, "running")
+        finish_sleep(console, pending_sleep_ms, args.timeout)
         console.expect("PONG", args.timeout)
+        # Restore rolls back execution: compare with capture, not the original VM's later clock.
+        restored_clock_ns = check_clock(console, captured_clock_ns, args.timeout)
         require(console.command("RAM") == expected_ram, "restored RAM sentinel mismatch")
         check_counter(console, 4, 2)
         check_read(console, 42)
@@ -639,6 +695,7 @@ def baseline(args, directory):
         check_counter(console, 5, 3)
         check_disk_isolation(disk, snapshot, original_hash, snapshot_hashes)
         check_error_isolation(restored, console)
+        check_clock(console, restored_clock_ns, args.timeout)
         poweroff(restored, console)
     finally:
         restored.close()
@@ -672,6 +729,71 @@ class HarnessTests(unittest.TestCase):
         self.assertNotEqual(disk_record(42), disk_record(43))
         with self.assertRaises(Failure):
             disk_record(-1)
+
+    def test_timer_reply_constraints_allow_rephasing_but_reject_early_completion(self):
+        self.assertEqual(clock_reading({"monotonic_ns": "0"}), 0)
+        self.assertEqual(clock_reading({"monotonic_ns": "100"}, 100), 100)
+        self.assertEqual(clock_reading({"monotonic_ns": str(MASK64)}), MASK64)
+        with self.assertRaisesRegex(Failure, "moved backwards"):
+            clock_reading({"monotonic_ns": "99"}, 100)
+        for elapsed in (2 * NS_PER_MS, 12_000 * NS_PER_MS, MASK64):
+            self.assertEqual(sleep_elapsed({"requested_ms": "2", "elapsed_ns": str(elapsed)}, 2), elapsed)
+        with self.assertRaisesRegex(Failure, "completed early"):
+            sleep_elapsed({"requested_ms": "2", "elapsed_ns": str(2 * NS_PER_MS - 1)}, 2)
+        for text in ("", "-1", "+1", "1.0", "1x", " 1", "\u0661", str(MASK64 + 1)):
+            with self.subTest(text=text):
+                with self.assertRaises(Failure):
+                    clock_reading({"monotonic_ns": text})
+                with self.assertRaises(Failure):
+                    sleep_elapsed({"requested_ms": "2", "elapsed_ns": text}, 2)
+        for fields in ({}, {"monotonic_ns": "100", "extra": "1"}):
+            with self.assertRaises(Failure):
+                clock_reading(fields)
+        for fields in ({"elapsed_ns": str(2 * NS_PER_MS)},
+                       {"requested_ms": "1", "elapsed_ns": str(2 * NS_PER_MS)},
+                       {"requested_ms": "2", "elapsed_ns": str(2 * NS_PER_MS), "extra": "1"}):
+            with self.assertRaises(Failure):
+                sleep_elapsed(fields, 2)
+
+    def test_clock_command_checks_real_console_bytes(self):
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        console = Console(left.fileno(), left.fileno(), io.BytesIO())
+        right.sendall(b"DBEV CLOCK monotonic_ns=100\n")
+        self.assertEqual(check_clock(console, 99, 1), 100)
+        self.assertEqual(right.recv(1024), b"CLOCK\n")
+        right.sendall(b"DBEV CLOCK monotonic_ns=99\n")
+        with self.assertRaisesRegex(Failure, "moved backwards"):
+            check_clock(console, 100, 1)
+
+    def test_sleep_protocol_preserves_begin_done_and_ping_order(self):
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        console = Console(left.fileno(), left.fileno(), io.BytesIO())
+        right.sendall(b"DBEV SLEEP_BEGIN requested_ms=2\n"
+                      b"DBEV SLEEP_DONE requested_ms=2 elapsed_ns=2000000\nDBEV PONG\n")
+        start_sleep(console, 2, 1)
+        self.assertEqual(right.recv(1024), b"SLEEP 2\n")
+        self.assertEqual(finish_sleep(console, 2, 1), 2 * NS_PER_MS)
+        self.assertEqual(console.expect("PONG", 1), {})
+        right.sendall(b"DBEV SLEEP_BEGIN requested_ms=3\n")
+        with self.assertRaisesRegex(Failure, "sleep start mismatch"):
+            start_sleep(console, 2, 1)
+        right.sendall(b"DBEV PONG\nDBEV SLEEP_DONE requested_ms=2 elapsed_ns=2000000\n")
+        with self.assertRaisesRegex(Failure, "expected guest SLEEP_DONE"):
+            finish_sleep(console, 2, 1)
+
+    def test_pending_sleep_is_silent_on_a_parked_console(self):
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        console = Console(left.fileno(), left.fileno(), io.BytesIO())
+        check_parked(console, "SLEEP_DONE")
+        right.sendall(b"DBEV SLEEP_DONE requested_ms=2000 elapsed_ns=2000000000\n")
+        with self.assertRaisesRegex(Failure, "continued to execute while paused"):
+            check_parked(console, "SLEEP_DONE")
 
     def test_private_boot_copies_do_not_modify_shared_inputs(self):
         with tempfile.TemporaryDirectory(prefix="dbev-boot-copy-") as temporary:
@@ -948,6 +1070,25 @@ class HarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="dbev-init-test-") as temporary:
             output = Path(temporary) / "init"
             compile_guest(output)
+            probe = subprocess.run([str(output), "--self-test"], capture_output=True, check=True, timeout=5)
+            left, right = socket.socketpair()
+            self.addCleanup(left.close)
+            self.addCleanup(right.close)
+            right.sendall(probe.stdout)
+            console = Console(left.fileno(), left.fileno(), io.BytesIO())
+            for event in ("PONG", "COUNTER", "READ", "RAM"):
+                console.expect(event, 1)
+            for _ in range(2):
+                self.assertEqual(console.expect("ERROR", 1), {"result": "bad-command"})
+            clock_ns = clock_reading(console.expect("CLOCK", 1))
+            clock_ns = clock_reading(console.expect("CLOCK", 1), clock_ns)
+            self.assertEqual(console.expect("SLEEP_BEGIN", 1), {"requested_ms": "1"})
+            elapsed = finish_sleep(console, 1, 1)
+            clock_reading(console.expect("CLOCK", 1), clock_ns + elapsed)
+            for _ in range(9):
+                self.assertEqual(console.expect("ERROR", 1), {"result": "bad-command"})
+            self.assertEqual(console.expect("SELF_TEST", 1), {"result": "OK"})
+            self.assertEqual(console.buffer, b"")
             result = subprocess.run([str(output)], capture_output=True, check=False)
             self.assertEqual(result.returncode, 1)
             self.assertIn(b"must run as PID 1", result.stderr)
@@ -1011,7 +1152,8 @@ def main():
     baseline(args, directory)
     if args.check_read_only:
         readonly_case(args, directory)
-    print("PASS: real guest boot, console, disk, pause, cross-process snapshot/restore and poweroff", flush=True)
+    print("PASS: real guest boot, console, disk, monotonic clock, Linux sleep across pause and "
+          "cross-process snapshot/restore, and poweroff", flush=True)
     return 0
 
 

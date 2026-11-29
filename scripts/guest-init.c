@@ -22,11 +22,16 @@
 #define RAM_SIZE (1024U * 1024U)
 #define RECORD_SIZE 4096U
 #define RECORD_OFFSET 4096
+#define MAX_SLEEP_MS UINT64_C(10000)
+#define NS_PER_MS UINT64_C(1000000)
+#define NS_PER_SECOND UINT64_C(1000000000)
 
 struct guest_state {
     uint64_t counter;
     uint64_t writes;
     uint64_t seed;
+    /* This lower bound is checkpointed with the guest's execution branch. */
+    uint64_t last_clock_ns;
     volatile uint8_t *ram;
     int disk;
     bool read_only;
@@ -135,6 +140,47 @@ static void print_ram(const struct guest_state *state)
            state->seed, hash_bytes(state->ram, RAM_SIZE));
 }
 
+static int read_clock(struct guest_state *state, uint64_t *value)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+        return errno;
+    uint64_t ns = (uint64_t)now.tv_sec * NS_PER_SECOND + (uint64_t)now.tv_nsec;
+    if (ns < state->last_clock_ns)
+        return ERANGE;
+    state->last_clock_ns = ns;
+    *value = ns;
+    return 0;
+}
+
+static int sleep_milliseconds(struct guest_state *state, uint64_t milliseconds, uint64_t *elapsed)
+{
+    uint64_t start = 0;
+    int error = read_clock(state, &start);
+    if (error)
+        return error;
+    printf("DBEV SLEEP_BEGIN requested_ms=%" PRIu64 "\n", milliseconds);
+    fflush(stdout);
+    struct timespec remaining = {
+        .tv_sec = (time_t)(milliseconds / 1000),
+        .tv_nsec = (long)((milliseconds % 1000) * NS_PER_MS),
+    };
+    while (nanosleep(&remaining, &remaining) < 0) {
+        if (errno != EINTR)
+            return errno;
+    }
+    uint64_t end = 0;
+    error = read_clock(state, &end);
+    if (error)
+        return error;
+    *elapsed = end - start;
+    if (*elapsed < milliseconds * NS_PER_MS)
+        return ERANGE;
+    printf("DBEV SLEEP_DONE requested_ms=%" PRIu64 " elapsed_ns=%" PRIu64 "\n",
+           milliseconds, *elapsed);
+    return 0;
+}
+
 /* Commands are synchronous. A WRITE reply implies both direct I/O and fsync. */
 static bool dispatch(struct guest_state *state, const char *line, bool allow_poweroff)
 {
@@ -143,6 +189,18 @@ static bool dispatch(struct guest_state *state, const char *line, bool allow_pow
     int error;
     if (!strcmp(line, "PING")) {
         puts("DBEV PONG");
+    } else if (!strcmp(line, "CLOCK")) {
+        error = read_clock(state, &value);
+        if (error)
+            printf("DBEV ERROR clock errno=%d\n", error);
+        else
+            printf("DBEV CLOCK monotonic_ns=%" PRIu64 "\n", value);
+    } else if (!strncmp(line, "SLEEP ", 6) && parse_number(line + 6, &value) &&
+               value >= 1 && value <= MAX_SLEEP_MS) {
+        uint64_t elapsed = 0;
+        error = sleep_milliseconds(state, value, &elapsed);
+        if (error)
+            printf("DBEV ERROR sleep errno=%d\n", error);
     } else if (!strcmp(line, "COUNTER")) {
         state->counter++;
         printf("DBEV COUNTER value=%" PRIu64 " writes=%" PRIu64 "\n",
@@ -336,6 +394,26 @@ static int self_test(void)
     dispatch(&state, "RAM", false);
     dispatch(&state, "WRITE -1", false);
     dispatch(&state, "POWEROFF", false);
+    uint64_t clock_ns = 0;
+    ok &= read_clock(&state, &clock_ns) == 0 && state.last_clock_ns == clock_ns;
+    state.last_clock_ns = UINT64_MAX;
+    ok &= read_clock(&state, &value) == ERANGE && state.last_clock_ns == UINT64_MAX;
+    state.last_clock_ns = clock_ns;
+    dispatch(&state, "CLOCK", false);
+    dispatch(&state, "CLOCK", false);
+    uint64_t elapsed = 0;
+    ok &= sleep_milliseconds(&state, 1, &elapsed) == 0 && elapsed >= NS_PER_MS;
+    dispatch(&state, "CLOCK", false);
+    ok &= state.last_clock_ns >= clock_ns;
+    clock_ns = state.last_clock_ns;
+    const char *bad_sleep[] = {
+        "SLEEP", "SLEEP ", "SLEEP 0", "SLEEP 10001", "SLEEP -1", "SLEEP +1",
+        "SLEEP 1x", "SLEEP 1 2", "SLEEP 18446744073709551616",
+    };
+    for (size_t i = 0; i < sizeof(bad_sleep) / sizeof(bad_sleep[0]); i++) {
+        dispatch(&state, bad_sleep[i], false);
+        ok &= state.last_clock_ns == clock_ns;
+    }
     ok &= state.counter == 1 && state.writes == 1;
     close(fd);
     state.disk = -1;
