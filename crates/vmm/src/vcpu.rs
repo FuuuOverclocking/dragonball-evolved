@@ -12,7 +12,7 @@ use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::lifecycle::{StopReason, VcpuFault, VcpuId, VcpuReport};
+use crate::lifecycle::{GuestExitEvent, VcpuFault, VcpuId, VcpuReport};
 
 thread_local! {
     // Initialized before the signal is unblocked. Const TLS uses no allocation
@@ -73,9 +73,18 @@ fn signal_mask(how: i32) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectionState {
+    Ready,
+    IncompleteIo,
+    Panicked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Park,
     Run,
+    Frozen(InspectionState),
+    Faulted(InspectionState),
     Exit,
 }
 
@@ -84,25 +93,85 @@ enum Inspection {
     ArmTimer(LapicTimer, mpsc::Sender<Result<()>>),
 }
 
+impl Inspection {
+    fn reject(self, message: &str) {
+        match self {
+            Self::Record(reply) => {
+                let _ = reply.send(Err(anyhow!("{message}")));
+            }
+            Self::ArmTimer(_, reply) => {
+                let _ = reply.send(Err(anyhow!("{message}")));
+            }
+        }
+    }
+}
+
 struct Control {
     mode: Mode,
     epoch: u64,
     inspect: VecDeque<Inspection>,
+    // musl pthread_t is a non-Send pointer. This opaque token is never
+    // dereferenced, and is retired under this lock before the worker returns.
+    tid: Option<usize>,
 }
 
 struct Shared {
+    // Only mode, signal identity and queues are protected, never kernel/device IO.
     control: Mutex<Control>,
     wake: Condvar,
 }
 
-/// A handle never owns or borrows the vCPU fd. Drop requests exit and joins,
-/// including partially constructed VM teardown and unwinding of the VMM loop.
+impl Shared {
+    fn set_mode(&self, mode: Mode) {
+        let mut control = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        match control.mode {
+            Mode::Exit => return,
+            Mode::Frozen(_) | Mode::Faulted(_) if mode != Mode::Exit => return,
+            _ => {}
+        }
+        control.mode = mode;
+        control.epoch = control.epoch.wrapping_add(1);
+        self.wake.notify_one();
+        if let Some(tid) = control.tid {
+            // Hold the short control lock through the signal: the worker cannot
+            // retire its identity and return between the check and pthread_kill.
+            // The handler sets immediate_exit even before KVM_RUN is entered.
+            unsafe {
+                libc::pthread_kill(tid as libc::pthread_t, kick_signal());
+            }
+        }
+    }
+
+    fn freeze(&self, mode: Mode) {
+        let mut control = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        if control.mode != Mode::Exit {
+            control.mode = mode;
+        }
+    }
+}
+
+/// An exclusive worker owner, not an fd owner. Drop only requests exit; the
+/// thread keeps its fd and IO closure (including bus/memory owners) until exit.
+/// Explicit join is required to prove reclamation, even after an Exited report.
 pub struct VcpuHandle {
     thread: Option<JoinHandle<()>>,
-    // musl pthread_t is a non-Send pointer. This opaque token is never dereferenced;
-    // the owned join handle keeps its signal identity valid until joining.
-    tid: usize,
     shared: Arc<Shared>,
+}
+
+/// A cloneable stop-only capability, with no execution or inspection authority.
+#[derive(Clone)]
+pub(crate) struct VcpuStopHandle {
+    shared: Arc<Shared>,
+}
+
+impl VcpuStopHandle {
+    pub(crate) fn park(&self) {
+        self.shared.set_mode(Mode::Park);
+    }
+
+    pub(crate) fn exit(&self) {
+        self.shared.set_mode(Mode::Exit);
+    }
 }
 
 pub enum IoExit<'a> {
@@ -490,7 +559,7 @@ impl VcpuHandle {
         mut fd: VcpuFd,
         caps: StateCapabilities,
         reports: UnboundedSender<(VcpuId, VcpuReport)>,
-        mut io: impl for<'a> FnMut(IoExit<'a>) -> Result<Option<StopReason>> + Send + 'static,
+        mut io: impl for<'a> FnMut(IoExit<'a>) -> Result<Option<GuestExitEvent>> + Send + 'static,
     ) -> Result<Self> {
         install_handler()?;
         let shared = Arc::new(Shared {
@@ -498,6 +567,7 @@ impl VcpuHandle {
                 mode: Mode::Park,
                 epoch: 0,
                 inspect: VecDeque::new(),
+                tid: None,
             }),
             wake: Condvar::new(),
         });
@@ -506,59 +576,58 @@ impl VcpuHandle {
         let thread = thread::Builder::new()
             .name(format!("vcpu-{}", id.0))
             .spawn(move || {
-                let initialized = (|| -> Result<usize> {
+                let initialized = (|| -> Result<()> {
                     signal_mask(libc::SIG_BLOCK)?;
                     let ptr =
                         std::ptr::addr_of_mut!(fd.get_kvm_run().immediate_exit).cast::<AtomicU8>();
                     KICK_BYTE.with(|byte| byte.set(ptr));
                     signal_mask(libc::SIG_UNBLOCK)?;
-                    Ok(unsafe { libc::pthread_self() } as usize)
+                    worker_shared
+                        .control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .tid = Some(unsafe { libc::pthread_self() } as usize);
+                    Ok(())
                 })();
                 let ready = initialized.is_ok();
                 let _ = ready_tx.send(initialized);
                 if ready {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        worker(id, &mut fd, &caps, &worker_shared, &reports, &mut io)
-                    }));
-                    if result.is_err() {
-                        let _ = reports.send((
-                            id,
-                            VcpuReport::Stop(StopReason::VcpuFault {
-                                vcpu: id,
-                                fault: VcpuFault::ThreadGone,
-                            }),
-                        ));
+                    loop {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            worker(id, &mut fd, &caps, &worker_shared, &reports, &mut io)
+                        }));
+                        if result.is_ok() {
+                            break;
+                        }
+                        // The outer scope still owns the fd and IO closure. Reenter
+                        // only the faulted wait loop, never guest execution or KVM
+                        // inspection after a panic has invalidated the scene.
+                        worker_shared.freeze(Mode::Faulted(InspectionState::Panicked));
+                        let _ = reports.send((id, VcpuReport::Fault(VcpuFault::ThreadGone)));
                     }
                 }
-                {
+                let requests = {
                     let mut control = worker_shared
                         .control
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     control.mode = Mode::Exit;
-                    for request in control.inspect.drain(..) {
-                        match request {
-                            Inspection::Record(reply) => {
-                                let _ =
-                                    reply.send(Err(anyhow!("vCPU exited before state inspection")));
-                            }
-                            Inspection::ArmTimer(_, reply) => {
-                                let _ =
-                                    reply.send(Err(anyhow!("vCPU exited before timer restart")));
-                            }
-                        }
-                    }
+                    control.tid = None;
+                    std::mem::take(&mut control.inspect)
+                };
+                for request in requests {
+                    request.reject("vCPU exited before inspection");
                 }
                 let _ = signal_mask(libc::SIG_BLOCK);
                 KICK_BYTE.with(|byte| byte.set(std::ptr::null()));
                 drop(fd);
+                drop(io);
                 let _ = reports.send((id, VcpuReport::Exited));
             })
             .context("spawn vCPU worker")?;
         match ready_rx.recv().context("vCPU initialization channel") {
-            Ok(Ok(tid)) => Ok(Self {
+            Ok(Ok(())) => Ok(Self {
                 thread: Some(thread),
-                tid,
                 shared,
             }),
             error => {
@@ -571,35 +640,38 @@ impl VcpuHandle {
         }
     }
 
-    fn set_mode(&self, mode: Mode) {
-        let mut control = self
-            .shared
-            .control
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if control.mode == Mode::Exit {
-            return;
-        }
-        control.mode = mode;
-        control.epoch = control.epoch.wrapping_add(1);
-        drop(control);
-        self.shared.wake.notify_one();
-        // The handler sets immediate_exit even if the signal arrives *before*
-        // KVM_RUN. ESRCH is harmless: the thread reports Exited on return.
-        unsafe {
-            libc::pthread_kill(self.tid as libc::pthread_t, kick_signal());
-        }
-    }
     pub fn run(&self) {
-        self.set_mode(Mode::Run);
+        self.shared.set_mode(Mode::Run);
     }
     pub fn park(&self) {
-        self.set_mode(Mode::Park);
+        self.shared.set_mode(Mode::Park);
     }
     pub fn exit(&self) {
-        self.set_mode(Mode::Exit);
+        self.shared.set_mode(Mode::Exit);
     }
 
+    pub(crate) fn stop_handle(&self) -> VcpuStopHandle {
+        VcpuStopHandle {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// A scheduling hint for the reclaimer, not a proof that join succeeded.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Blocking reclamation for a shell task, never the VMM event loop.
+    pub(crate) fn join(mut self) -> Result<()> {
+        self.exit();
+        let thread = self.thread.take().context("vCPU worker already joined")?;
+        thread
+            .join()
+            .map_err(|_| anyhow!("vCPU worker panicked during reclamation"))
+    }
+
+    /// Blocking state inspection for a shell task. A frozen worker may return
+    /// diagnostic state, but never reports Parked or grants a resumable proof.
     pub fn record(&self) -> Result<VcpuRecord> {
         let (tx, rx) = mpsc::channel();
         let mut control = self
@@ -608,8 +680,11 @@ impl VcpuHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         ensure!(
-            control.mode == Mode::Park,
-            "vCPU snapshot requires a parked worker"
+            matches!(
+                control.mode,
+                Mode::Park | Mode::Frozen(_) | Mode::Faulted(_)
+            ),
+            "vCPU inspection requires a parked or frozen worker"
         );
         control.inspect.push_back(Inspection::Record(tx));
         drop(control);
@@ -617,6 +692,7 @@ impl VcpuHandle {
         rx.recv().context("vCPU state reply disconnected")?
     }
 
+    /// Blocking timer preparation for a shell task; frozen workers reject it.
     pub(crate) fn arm_timer(&self, timer: LapicTimer) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         let mut control = self
@@ -637,9 +713,35 @@ impl VcpuHandle {
 impl Drop for VcpuHandle {
     fn drop(&mut self) {
         self.exit();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // Dropping JoinHandle detaches, without destroying the worker's owners.
+    }
+}
+
+fn inspect(id: VcpuId, fd: &VcpuFd, caps: &StateCapabilities, mode: Mode, request: Inspection) {
+    match mode {
+        Mode::Frozen(InspectionState::IncompleteIo)
+        | Mode::Faulted(InspectionState::IncompleteIo) => {
+            request.reject("vCPU has incomplete terminal IO; state is not snapshot-safe");
         }
+        Mode::Faulted(InspectionState::Panicked) | Mode::Frozen(InspectionState::Panicked) => {
+            request.reject("vCPU panicked; state inspection is not trustworthy");
+        }
+        Mode::Park
+        | Mode::Frozen(InspectionState::Ready)
+        | Mode::Faulted(InspectionState::Ready) => match request {
+            Inspection::Record(reply) => {
+                let _ = reply.send(VcpuRecord::capture(id, fd, caps));
+            }
+            Inspection::ArmTimer(timer, reply) => {
+                let result = if mode == Mode::Park {
+                    timer.arm(fd)
+                } else {
+                    Err(anyhow!("frozen vCPU cannot restart its timer"))
+                };
+                let _ = reply.send(result);
+            }
+        },
+        Mode::Run | Mode::Exit => request.reject("vCPU is not available for inspection"),
     }
 }
 
@@ -649,7 +751,7 @@ fn worker(
     caps: &StateCapabilities,
     shared: &Shared,
     reports: &UnboundedSender<(VcpuId, VcpuReport)>,
-    io: &mut impl for<'a> FnMut(IoExit<'a>) -> Result<Option<StopReason>>,
+    io: &mut impl for<'a> FnMut(IoExit<'a>) -> Result<Option<GuestExitEvent>>,
 ) {
     let mut parked_epoch = 0;
     let mut pending_io = false;
@@ -669,21 +771,15 @@ fn worker(
                 match control.mode {
                     Mode::Exit => return,
                     Mode::Run => break,
-                    Mode::Park => {
-                        if parked_epoch != control.epoch {
+                    Mode::Park | Mode::Frozen(_) | Mode::Faulted(_) => {
+                        if control.mode == Mode::Park && parked_epoch != control.epoch {
                             parked_epoch = control.epoch;
                             let _ = reports.send((id, VcpuReport::Parked));
                         }
                         if let Some(request) = control.inspect.pop_front() {
+                            let mode = control.mode;
                             drop(control);
-                            match request {
-                                Inspection::Record(reply) => {
-                                    let _ = reply.send(VcpuRecord::capture(id, fd, caps));
-                                }
-                                Inspection::ArmTimer(timer, reply) => {
-                                    let _ = reply.send(timer.arm(fd));
-                                }
-                            }
+                            inspect(id, fd, caps, mode, request);
                             control = shared.control.lock().unwrap_or_else(|e| e.into_inner());
                         } else {
                             control = shared.wake.wait(control).unwrap_or_else(|e| e.into_inner());
@@ -693,7 +789,7 @@ fn worker(
             }
         }
         let run = std::ptr::from_mut(fd.get_kvm_run());
-        let result = match fd.run() {
+        let result: std::result::Result<Option<GuestExitEvent>, VcpuFault> = match fd.run() {
             Ok(VcpuExit::IoIn(port, data)) => {
                 pending_io = true;
                 // SAFETY: only the owner reads disjoint IO metadata after KVM_RUN returns.
@@ -707,6 +803,7 @@ fn worker(
                     }
                     Ok(None)
                 }
+                .map_err(|_| VcpuFault::UnhandledExit(KVM_EXIT_IO))
             }
             Ok(VcpuExit::IoOut(port, data)) => {
                 pending_io = true;
@@ -721,67 +818,62 @@ fn worker(
                     }
                     Ok(None)
                 }
+                .map_err(|_| VcpuFault::UnhandledExit(KVM_EXIT_IO))
             }
             Ok(VcpuExit::MmioRead(addr, data)) => {
                 pending_io = true;
                 io(IoExit::MmioRead(addr, data))
+                    .map_err(|_| VcpuFault::UnhandledExit(KVM_EXIT_MMIO))
             }
             Ok(VcpuExit::MmioWrite(addr, data)) => {
                 pending_io = true;
                 io(IoExit::MmioWrite(addr, data))
+                    .map_err(|_| VcpuFault::UnhandledExit(KVM_EXIT_MMIO))
             }
             Ok(VcpuExit::Intr | VcpuExit::IrqWindowOpen | VcpuExit::Hlt) => {
                 pending_io = false;
                 Ok(None)
             }
-            Ok(VcpuExit::Shutdown) => Ok(Some(StopReason::GuestReset)),
+            Ok(VcpuExit::Shutdown) => Ok(Some(GuestExitEvent::Reset)),
             Ok(VcpuExit::SystemEvent(kind, _)) => Ok(Some(match kind {
-                KVM_SYSTEM_EVENT_SHUTDOWN => StopReason::GuestPowerOff,
-                KVM_SYSTEM_EVENT_RESET => StopReason::GuestReset,
-                _ => StopReason::GuestCrash,
+                KVM_SYSTEM_EVENT_SHUTDOWN => GuestExitEvent::PowerOff,
+                KVM_SYSTEM_EVENT_RESET => GuestExitEvent::Reset,
+                _ => GuestExitEvent::Crash,
             })),
-            Ok(VcpuExit::FailEntry(reason, _)) => Ok(Some(StopReason::VcpuFault {
-                vcpu: id,
-                fault: VcpuFault::FailEntry(reason),
-            })),
+            Ok(VcpuExit::FailEntry(reason, _)) => Err(VcpuFault::FailEntry(reason)),
             Ok(VcpuExit::InternalError) => {
                 let suberror = unsafe { fd.get_kvm_run().__bindgen_anon_1.internal.suberror };
-                Ok(Some(StopReason::VcpuFault {
-                    vcpu: id,
-                    fault: VcpuFault::InternalError(suberror),
-                }))
+                Err(VcpuFault::InternalError(suberror))
             }
             Ok(_) => {
                 let reason = fd.get_kvm_run().exit_reason;
-                Ok(Some(StopReason::VcpuFault {
-                    vcpu: id,
-                    fault: VcpuFault::UnhandledExit(reason),
-                }))
+                Err(VcpuFault::UnhandledExit(reason))
             }
             Err(error) if error.errno() == libc::EINTR => {
                 pending_io = false;
                 Ok(None)
             }
             Err(error) if error.errno() == libc::EAGAIN => Ok(None),
-            Err(error) => Ok(Some(StopReason::VcpuFault {
-                vcpu: id,
-                fault: VcpuFault::RunErrno(error.errno()),
-            })),
+            Err(error) => Err(VcpuFault::RunErrno(error.errno())),
         };
-        match result {
-            Ok(None) => {}
-            reason => {
-                let reason = reason
-                    .unwrap_or(Some(StopReason::VcpuFault {
-                        vcpu: id,
-                        fault: VcpuFault::UnhandledExit(KVM_EXIT_MMIO),
-                    }))
-                    .unwrap();
-                let _ = reports.send((id, VcpuReport::Stop(reason)));
-                // Do not acknowledge a pause after a terminal correctness fault.
-                return;
-            }
-        }
+        let inspection = if pending_io {
+            InspectionState::IncompleteIo
+        } else {
+            InspectionState::Ready
+        };
+        let (mode, report) = match result {
+            Ok(None) => continue,
+            Ok(Some(event)) => (Mode::Frozen(inspection), VcpuReport::Event(event)),
+            Err(fault) => (Mode::Faulted(inspection), VcpuReport::Fault(fault)),
+        };
+        // KVM_RUN has returned, but a terminal IO instruction may be incomplete.
+        // Preserve its fd without another RUN, and reject snapshot inspection
+        // rather than presenting that scene as a successfully parked snapshot.
+        shared.freeze(mode);
+        pending_io = false;
+        let _ = reports.send((id, report));
+        // Neither park nor run can overwrite a terminal mode. Only explicit
+        // exit releases the fd; the controller decides hold versus reclamation.
     }
 }
 
@@ -1290,7 +1382,9 @@ pub(crate) mod tests {
         let capture_worker = capture_at.clone();
         let (io_ready, io_waiter) = mpsc::sync_channel(1);
         let (release, released) = mpsc::sync_channel(1);
+        let worker_memory = memory.clone();
         let handle = VcpuHandle::spawn(VcpuId(0), fd, caps.clone(), reports, move |_| {
+            let _memory = &worker_memory;
             let count = count_worker.fetch_add(1, Ordering::SeqCst) + 1;
             if count == capture_worker.load(Ordering::SeqCst) {
                 io_ready.send(())?;
@@ -1362,7 +1456,7 @@ pub(crate) mod tests {
             vm.get_irqchip(&mut chip)?;
             chips.push(chip);
         }
-        drop(handle);
+        handle.join()?;
         drop(vm);
         let restored_vm = kvm.create_vm()?;
         restored_vm.create_irq_chip()?;
@@ -1397,14 +1491,16 @@ pub(crate) mod tests {
         let (io_ready, io_waiter) = mpsc::sync_channel(1);
         let (release, released) = mpsc::sync_channel(1);
         let mut first = true;
+        let worker_memory = restored_memory.clone();
         let restored = VcpuHandle::spawn(VcpuId(0), restored_fd, caps, reports, move |_| {
+            let _memory = &worker_memory;
             if first {
                 first = false;
                 io_ready.send(())?;
                 released.recv_timeout(Duration::from_secs(5))?;
                 Ok(None)
             } else {
-                Ok(Some(StopReason::GuestPowerOff))
+                Ok(Some(GuestExitEvent::PowerOff))
             }
         })?;
         restored.run();
@@ -1427,7 +1523,10 @@ pub(crate) mod tests {
         let mut stopped = false;
         loop {
             match rx.try_recv() {
-                Ok((_, VcpuReport::Stop(StopReason::GuestPowerOff))) => stopped = true,
+                Ok((_, VcpuReport::Event(GuestExitEvent::PowerOff))) => {
+                    stopped = true;
+                    restored.exit();
+                }
                 Ok((_, VcpuReport::Exited)) => {
                     assert!(stopped);
                     break;
@@ -1437,7 +1536,7 @@ pub(crate) mod tests {
                 Err(error) => return Err(anyhow!("restored stop timeout: {error}")),
             }
         }
-        drop(restored);
+        restored.join()?;
         drop(restored_vm);
         drop(restored_memory);
         Ok(())
