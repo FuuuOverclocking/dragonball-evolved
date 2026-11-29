@@ -163,7 +163,7 @@ fn madt(vcpus: u32) -> Vec<u8> {
     body.extend_from_slice(&[1, 12, IOAPIC_ID, 0]);
     body.extend_from_slice(&(x86_64::IOAPIC_START as u32).to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes()); // First GSI.
-    for (irq, gsi, flags) in [(0u8, 2u32, 0u16), (SCI_IRQ as u8, SCI_IRQ as u32, 0xd)] {
+    for (irq, gsi, flags) in [(0u8, 0u32, 0u16), (SCI_IRQ as u8, SCI_IRQ as u32, 0xd)] {
         body.extend_from_slice(&[2, 10, 0, irq]);
         body.extend_from_slice(&gsi.to_le_bytes());
         body.extend_from_slice(&flags.to_le_bytes());
@@ -398,7 +398,7 @@ mod tests {
         offset += 12;
         assert_eq!(
             &bytes[offset..offset + 10],
-            &[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]
+            &[2, 10, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         offset += 10;
         assert_eq!(

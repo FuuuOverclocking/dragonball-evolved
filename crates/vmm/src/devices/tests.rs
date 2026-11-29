@@ -676,10 +676,23 @@ fn bus_ecam_legacy_bar_conflicts_and_platform_effects() {
         PCI32_START + 0x8000
     );
     let frozen = devices.record().unwrap();
-    assert_eq!(frozen.version, 2);
+    assert_eq!(frozen.version, 3);
     assert_eq!(frozen.platform.pm_event_port, 0x600);
     assert_eq!(frozen.platform.pm_control_port, 0x604);
     assert_eq!(frozen.platform.pm_timer_port, 0x608);
+    assert_eq!(frozen.platform.pit_counter_port, 0x40);
+    assert_eq!(frozen.platform.pit_control_port, 0x43);
+    assert_eq!(frozen.platform.speaker_port, 0x61);
+    assert_eq!(frozen.platform.pit_gsi, Gsi(0));
+    for port in [0x40, 0x41, 0x42, 0x43, 0x61] {
+        for len in [0, 2, 3, 4, 8] {
+            let mut bytes = vec![0; len];
+            bus.pio_read(port, &mut bytes).unwrap();
+            assert!(bytes.iter().all(|byte| *byte == 0xff));
+            bus.pio_write(port, &bytes).unwrap();
+            assert_eq!(devices.record().unwrap().pit, frozen.pit);
+        }
+    }
     bus.pio_read(0x608, &mut data).unwrap();
     assert_eq!(u32::from_le_bytes(data), frozen.pm.ticks);
     bus.pio_write(0x608, &[0xff; 4]).unwrap();
@@ -1133,6 +1146,330 @@ fn poisoned_first_worker_does_not_bypass_later_worker_barriers() {
         *lock(&devices.workers[1].control.state).unwrap(),
         RunState::Paused
     );
+}
+
+fn pit_fixture(
+    path: &TempPath,
+) -> (
+    crate::vcpu::tests::TimerGuest,
+    AddressMap,
+    crate::memory::GuestMemory,
+) {
+    let mut guest = crate::vcpu::tests::TimerGuest::without_kernel_pit().unwrap();
+    assert!(guest.vm.get_pit2().is_err());
+    let mut code = vec![0; 0x20000];
+    guest.memory.read_slice(&mut code, GuestAddress(0)).unwrap();
+    unsafe {
+        guest
+            .vm
+            .set_user_memory_region(kvm_bindings::kvm_userspace_memory_region {
+                slot: 0,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let (map, memory) = realized_memory(&guest.vm, &spec(path));
+    guest.memory = (*memory.view().memory()).clone();
+    guest.memory.write_slice(&code, GuestAddress(0)).unwrap();
+    let mut chip = kvm_bindings::kvm_irqchip {
+        chip_id: kvm_bindings::KVM_IRQCHIP_IOAPIC,
+        ..Default::default()
+    };
+    guest.vm.get_irqchip(&mut chip).unwrap();
+    unsafe {
+        chip.chip.ioapic.redirtbl[0].bits = 0x41 | (1 << 15);
+    }
+    guest.vm.set_irqchip(&chip).unwrap();
+    (guest, map, memory)
+}
+
+fn program_pit(guest: &mut crate::vcpu::tests::TimerGuest, bus: &IoBus, mode: u8, count: u16) {
+    let [low, high] = count.to_le_bytes();
+    guest
+        .memory
+        .write_slice(
+            &[
+                0xb0,
+                0x30 | (mode << 1),
+                0xe6,
+                0x43,
+                0xb0,
+                low,
+                0xe6,
+                0x40,
+                0xb0,
+                high,
+                0xe6,
+                0x40,
+                0xe9,
+                0xef,
+                0xfa,
+                0xff,
+                0xff,
+            ],
+            GuestAddress(0x500),
+        )
+        .unwrap();
+    let mut regs = guest.fd.get_regs().unwrap();
+    regs.rip = 0x500;
+    guest.fd.set_regs(&regs).unwrap();
+    for port in [0x43, 0x40, 0x40] {
+        match guest.fd.run().unwrap() {
+            kvm_ioctls::VcpuExit::IoOut(actual, data) => {
+                assert_eq!(actual, port);
+                bus.pio_write(actual, data).unwrap();
+            }
+            other => panic!("unexpected PIT programming exit: {other:?}"),
+        }
+        guest.fd.set_kvm_immediate_exit(1);
+        assert_eq!(guest.fd.run().unwrap_err().errno(), libc::EINTR);
+        guest.fd.set_kvm_immediate_exit(0);
+    }
+}
+
+fn visible_pit(guest: &crate::vcpu::tests::TimerGuest) -> bool {
+    let lapic = guest.fd.get_lapic().unwrap();
+    [0x120, 0x220].into_iter().any(|offset| {
+        u32::from_le_bytes(std::array::from_fn(|i| lapic.regs[offset + i] as u8)) & 2 != 0
+    })
+}
+
+fn pit_chips(guest: &crate::vcpu::tests::TimerGuest) -> Vec<kvm_bindings::kvm_irqchip> {
+    [
+        kvm_bindings::KVM_IRQCHIP_PIC_MASTER,
+        kvm_bindings::KVM_IRQCHIP_PIC_SLAVE,
+        kvm_bindings::KVM_IRQCHIP_IOAPIC,
+    ]
+    .into_iter()
+    .map(|chip_id| {
+        let mut chip = kvm_bindings::kvm_irqchip {
+            chip_id,
+            ..Default::default()
+        };
+        guest.vm.get_irqchip(&mut chip).unwrap();
+        chip
+    })
+    .collect()
+}
+
+#[test]
+fn userspace_pit_one_shot_snapshot_before_and_after_completion_never_refires() {
+    let source_path = TempPath::new("sock");
+    let (mut source, map, memory) = pit_fixture(&source_path);
+    let mut devices = Devices::new(&spec(&source_path), &source.vm, memory.view(), &map).unwrap();
+    devices.pause().unwrap();
+    program_pit(&mut source, &devices.io_bus(), 0, 60_000);
+    let saved = devices.record().unwrap();
+    assert!(matches!(
+        saved.pit.channels[0].count,
+        pit::CountState::Loaded(pit::Counter::Armed { phase: 0, .. })
+    ));
+    assert!(!visible_pit(&source));
+    let record = source.record().unwrap();
+    let chips = pit_chips(&source);
+    let restore_path = TempPath::new("sock");
+    let (mut restored, restore_map, restore_memory) = pit_fixture(&restore_path);
+    source.copy_ram(&restored).unwrap();
+    let _timer = record.restore(&restored.fd, &restored.caps).unwrap();
+    for chip in &chips {
+        restored.vm.set_irqchip(chip).unwrap();
+    }
+    let mut replay = Devices::restore(
+        &saved,
+        &spec(&restore_path),
+        &restored.vm,
+        restore_memory.view(),
+        &restore_map,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(replay.record().unwrap(), saved);
+    assert!(!visible_pit(&restored));
+    replay.resume().unwrap();
+    restored.run_until(0x41, 1).unwrap();
+    while restored.step().unwrap() != 0x80 {}
+    replay.pause().unwrap();
+    assert_eq!(restored.count(0x41).unwrap(), 1);
+    assert!(!visible_pit(&restored));
+    let completed = replay.record().unwrap();
+    assert!(matches!(
+        completed.pit.channels[0].count,
+        pit::CountState::Loaded(pit::Counter::Elapsed { .. })
+    ));
+    assert_eq!(completed.pit.publication, pit::Publication::Idle);
+    let after_path = TempPath::new("sock");
+    let (mut after, after_map, after_memory) = pit_fixture(&after_path);
+    restored.copy_ram(&after).unwrap();
+    let _timer = restored
+        .record()
+        .unwrap()
+        .restore(&after.fd, &after.caps)
+        .unwrap();
+    for chip in pit_chips(&restored) {
+        after.vm.set_irqchip(&chip).unwrap();
+    }
+    let mut after_devices = Devices::restore(
+        &completed,
+        &spec(&after_path),
+        &after.vm,
+        after_memory.view(),
+        &after_map,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(after_devices.record().unwrap(), completed);
+    after_devices.resume().unwrap();
+    let until = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < until {
+        after.step().unwrap();
+    }
+    assert_eq!(after.count(0x41).unwrap(), 1);
+    assert!(!visible_pit(&after));
+    after_devices.pause().unwrap();
+}
+
+#[test]
+fn userspace_pit_quiescence_pending_irq_eoi_and_periodic_snapshot_progress() {
+    for mode in [2, 3] {
+        let source_path = TempPath::new("sock");
+        let (mut source, map, memory) = pit_fixture(&source_path);
+        let mut devices =
+            Devices::new(&spec(&source_path), &source.vm, memory.view(), &map).unwrap();
+        devices.pause().unwrap();
+        program_pit(&mut source, &devices.io_bus(), mode, 20_000);
+        devices.resume().unwrap();
+        wait_until(|| visible_pit(&source));
+        devices.pause().unwrap();
+        let saved = devices.record().unwrap();
+        assert_eq!(saved.pit.publication, pit::Publication::Idle);
+        let record = source.record().unwrap();
+        let chips = pit_chips(&source);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(60));
+            devices.pause().unwrap();
+            assert_eq!(devices.record().unwrap(), saved);
+            assert_eq!(
+                serde_json::to_vec(&pit_chips(&source)).unwrap(),
+                serde_json::to_vec(&chips).unwrap()
+            );
+        }
+        let restored_path = TempPath::new("sock");
+        let (mut restored, restored_map, restored_memory) = pit_fixture(&restored_path);
+        source.copy_ram(&restored).unwrap();
+        let _timer = record.restore(&restored.fd, &restored.caps).unwrap();
+        for chip in &chips {
+            restored.vm.set_irqchip(chip).unwrap();
+        }
+        let encoded = serde_json::to_vec(&saved).unwrap();
+        let saved: DevicesRecord = serde_json::from_slice(&encoded).unwrap();
+        let mut replay = Devices::restore(
+            &saved,
+            &spec(&restored_path),
+            &restored.vm,
+            restored_memory.view(),
+            &restored_map,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(visible_pit(&restored));
+        assert_eq!(replay.record().unwrap(), saved);
+        restored.run_until(0x41, 1).unwrap();
+        while restored.step().unwrap() != 0x80 {}
+        assert!(!visible_pit(&restored));
+        let chip = pit_chips(&restored).pop().unwrap();
+        assert_eq!(unsafe { chip.chip.ioapic.redirtbl[0].bits & (1 << 14) }, 0);
+        replay.resume().unwrap();
+        restored.run_until(0x41, 3).unwrap();
+        replay.pause().unwrap();
+        assert_eq!(restored.count(0x41).unwrap(), 3);
+    }
+}
+
+#[test]
+fn userspace_pit_completed_one_shot_restores_pending_irq_exactly_once() {
+    let path = TempPath::new("sock");
+    let (mut source, map, memory) = pit_fixture(&path);
+    let mut devices = Devices::new(&spec(&path), &source.vm, memory.view(), &map).unwrap();
+    devices.pause().unwrap();
+    program_pit(&mut source, &devices.io_bus(), 0, 60_000);
+    devices.resume().unwrap();
+    wait_until(|| visible_pit(&source));
+    devices.pause().unwrap();
+    let saved = devices.record().unwrap();
+    assert!(matches!(
+        saved.pit.channels[0].count,
+        pit::CountState::Loaded(pit::Counter::Elapsed { .. })
+    ));
+    assert_eq!(saved.pit.publication, pit::Publication::Idle);
+    let record = source.record().unwrap();
+    let chips = pit_chips(&source);
+    let restored_path = TempPath::new("sock");
+    let (mut restored, restored_map, restored_memory) = pit_fixture(&restored_path);
+    source.copy_ram(&restored).unwrap();
+    let _timer = record.restore(&restored.fd, &restored.caps).unwrap();
+    for chip in &chips {
+        restored.vm.set_irqchip(chip).unwrap();
+    }
+    let mut replay = Devices::restore(
+        &saved,
+        &spec(&restored_path),
+        &restored.vm,
+        restored_memory.view(),
+        &restored_map,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(replay.record().unwrap(), saved);
+    assert!(visible_pit(&restored));
+    restored.run_until(0x41, 1).unwrap();
+    while restored.step().unwrap() != 0x80 {}
+    assert!(!visible_pit(&restored));
+    replay.resume().unwrap();
+    let until = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < until {
+        restored.step().unwrap();
+    }
+    assert_eq!(restored.count(0x41).unwrap(), 1);
+    assert!(!visible_pit(&restored));
+    replay.pause().unwrap();
+}
+
+#[test]
+fn pit_worker_exit_poison_and_drop_preserve_all_device_barriers() {
+    for poison in [false, true] {
+        let path = TempPath::new("sock");
+        let vm = Kvm::new().unwrap().create_vm().unwrap();
+        vm.create_irq_chip().unwrap();
+        let (map, memory) = realized_memory(&vm, &spec(&path));
+        let mut devices = Devices::new(&spec(&path), &vm, memory.view(), &map).unwrap();
+        devices.pause().unwrap();
+        if poison {
+            let pit = devices.pit.device.clone();
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let _guard = pit.lock().unwrap();
+                    panic!("injected PIT poison");
+                })
+                .is_err()
+            );
+            assert!(devices.pause().is_err());
+            assert!(devices.record().is_err());
+        } else {
+            *lock(&devices.pit.control.state).unwrap() = RunState::Stopping;
+            devices.pit.control.wake.notify_all();
+            devices.pit.thread.take().unwrap().join().unwrap();
+            *lock(&devices.pit.control.state).unwrap() = RunState::Paused;
+        }
+        assert!(devices.resume().is_err());
+        for worker in &devices.workers {
+            assert_eq!(*lock(&worker.control.state).unwrap(), RunState::Paused);
+        }
+        assert!(lock(&devices.bus.pm).unwrap().paused_record().is_ok());
+        let start = Instant::now();
+        drop(devices);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(!path.0.exists());
+    }
 }
 
 #[test]

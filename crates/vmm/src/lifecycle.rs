@@ -233,10 +233,6 @@ pub(crate) fn create_vm(ctx: &ProcessContext) -> Result<kvm_ioctls::VmFd> {
     let vm = ctx.kvm_ctx.fd.create_vm()?;
     vm.set_tss_address(crate::memory::x86_64::KVM_TSS_START as usize)?;
     vm.create_irq_chip()?;
-    vm.create_pit2(kvm_bindings::kvm_pit_config {
-        flags: kvm_bindings::KVM_PIT_SPEAKER_DUMMY,
-        ..Default::default()
-    })?;
     Ok(vm)
 }
 
@@ -383,16 +379,7 @@ impl Vm<state::Paused> {
     fn thaw_devices(&mut self) -> Result<()> {
         // Keep device admission closed across LAPIC GET/SET to avoid overwriting delivered IRQs.
         self.timers.arm_lapics(&self.vcpus)?;
-        self.devices.resume()?;
-        if let Err(error) = self.timers.arm_pit(&self.vm_fd) {
-            return match self.devices.pause() {
-                Ok(()) => Err(error),
-                Err(freeze) => {
-                    Err(error.context(format!("device refreeze also failed: {freeze:#}")))
-                }
-            };
-        }
-        Ok(())
+        self.devices.resume()
     }
     pub fn save_snapshot(
         &mut self,
@@ -973,11 +960,13 @@ mod tests {
         set_timer_register(&mut record, 0x390, 4_000_000_000);
         let timer = crate::vcpu::LapicTimer::from_record(&record)?;
         vm.vcpus.handles[&VcpuId(0)].arm_timer(timer)?;
-        let mut pit = vm.vm_fd.get_pit2()?;
-        pit.flags = 0;
-        pit.channels[0].mode = 3;
-        pit.channels[0].count = 60_000;
-        vm.vm_fd.set_pit2(&pit)?;
+        let bus = vm.devices.io_bus();
+        bus.pio_write(0x43, &[0x36])?;
+        for byte in 60_000u16.to_le_bytes() {
+            bus.pio_write(0x40, &[byte])?;
+        }
+        drop(bus);
+        let pit = vm.devices.record()?.pit;
         let first = api::lifecycle::SnapshotConfig {
             path: files.snapshots.join("first"),
         };
@@ -986,7 +975,7 @@ mod tests {
         };
         let mut source = vm.cast::<state::Paused>();
         source.save_snapshot(&first, &ctx)?;
-        assert_eq!(source.vm_fd.get_pit2()?.flags, 0);
+        assert_eq!(source.devices.record()?.pit, pit);
         assert!(matches!(source.timers, Timers::InPlace));
         let manifest: crate::snapshot::Manifest =
             serde_json::from_reader(std::fs::File::open(first.path.join("manifest.json"))?)?;
@@ -1001,10 +990,7 @@ mod tests {
                 .iter()
                 .all(|record| timer_register(record, 0x380) == 0)
         );
-        assert_ne!(
-            restored.vm_fd.get_pit2()?.flags & kvm_bindings::KVM_PIT_FLAGS_HPET_LEGACY,
-            0
-        );
+        assert_eq!(restored.devices.record()?.pit, pit);
         restored.save_snapshot(&second, &ctx)?;
         let manifest: crate::snapshot::Manifest =
             serde_json::from_reader(std::fs::File::open(second.path.join("manifest.json"))?)?;
@@ -1012,12 +998,11 @@ mod tests {
             crate::vcpu::LapicTimer::from_record(&manifest.vcpus[0])?,
             original_timer
         );
-        assert_eq!(manifest.pit.flags, 0);
-        assert_eq!(manifest.pit.channels[0].mode, 3);
+        assert_eq!(manifest.devices.pit, pit);
         restored.thaw_devices()?;
         assert!(matches!(restored.timers, Timers::InPlace));
         assert!(timer_register(&restored.vcpus.records()?[0], 0x380) > 0);
-        assert_eq!(restored.vm_fd.get_pit2()?.flags, 0);
+        restored.devices.pause()?;
         Ok(())
     }
 
@@ -1039,10 +1024,7 @@ mod tests {
                 entry.data = u64::MAX;
             }
         }
-        let mut pit = vm.vm_fd.get_pit2()?;
-        pit.channels[0].mode = 0xff;
-        vm.timers = Timers::Deferred {
-            pit,
+        vm.timers = Timers::DeferredLapics {
             lapics: records
                 .iter()
                 .map(|record| Ok((record.id, crate::vcpu::LapicTimer::from_record(record)?)))
@@ -1055,7 +1037,7 @@ mod tests {
             let paused_devices = vm.devices.record()?;
             assert_eq!(paused_devices.devices, saved_devices.devices);
             assert_eq!(paused_devices, vm.devices.record()?);
-            let Timers::Deferred { lapics, .. } = &vm.timers else {
+            let Timers::DeferredLapics { lapics } = &vm.timers else {
                 panic!("lost retry capability")
             };
             assert_eq!(lapics.keys().copied().collect::<Vec<_>>(), [VcpuId(1)]);
@@ -1066,7 +1048,7 @@ mod tests {
                 entry.data = 0;
             }
         }
-        let Timers::Deferred { lapics, .. } = &mut vm.timers else {
+        let Timers::DeferredLapics { lapics } = &mut vm.timers else {
             unreachable!()
         };
         lapics.insert(
@@ -1079,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn kvm_save_rejection_does_not_leave_source_pit_stopped() -> Result<()> {
+    fn kvm_lapic_save_rejection_does_not_mutate_paused_pit() -> Result<()> {
         let (ctx, mut vm, files) = parked_fixture();
         vm.devices.pause()?;
         let mut record = vm.vcpus.records()?.remove(0);
@@ -1088,11 +1070,13 @@ mod tests {
         set_timer_register(&mut record, 0x390, 1);
         vm.vcpus.handles[&VcpuId(0)].arm_timer(crate::vcpu::LapicTimer::from_record(&record)?)?;
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let mut pit = vm.vm_fd.get_pit2()?;
-        pit.flags = 0;
-        pit.channels[0].mode = 3;
-        pit.channels[0].count = 60_000;
-        vm.vm_fd.set_pit2(&pit)?;
+        let bus = vm.devices.io_bus();
+        bus.pio_write(0x43, &[0x36])?;
+        for byte in 60_000u16.to_le_bytes() {
+            bus.pio_write(0x40, &[byte])?;
+        }
+        drop(bus);
+        let pit = vm.devices.record()?.pit;
         let mut vm = vm.cast::<state::Paused>();
         let config = api::lifecycle::SnapshotConfig {
             path: files.snapshots.join("rejected"),
@@ -1100,7 +1084,7 @@ mod tests {
         let error = vm.save_snapshot(&config, &ctx).unwrap_err();
         assert!(format!("{error:#}").contains("ambiguous LAPIC count one-shot"));
         assert!(!config.path.exists());
-        assert_eq!(vm.vm_fd.get_pit2()?.flags, 0);
+        assert_eq!(vm.devices.record()?.pit, pit);
         assert!(matches!(vm.timers, Timers::InPlace));
         assert_eq!(vm.vcpus.records()?.len(), 2);
         vm.thaw_devices()?;

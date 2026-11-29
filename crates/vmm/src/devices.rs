@@ -5,6 +5,7 @@
 mod block;
 mod console;
 mod pci;
+mod pit;
 mod pm;
 mod queue;
 #[cfg(test)]
@@ -25,6 +26,8 @@ pub use console::ConsoleRecord;
 use kvm_ioctls::VmFd;
 pub use pci::PciRecord;
 use pci::{BAR_SIZE, Backend, PciDevice};
+pub use pit::PitRecord;
+use pit::{Pit, PitWorker};
 use pm::Pm;
 pub use pm::PmRecord;
 use serde::{Deserialize, Serialize};
@@ -78,6 +81,10 @@ pub struct PlatformRecord {
     pub pm_event_port: u16,
     pub pm_control_port: u16,
     pub pm_timer_port: u16,
+    pub pit_counter_port: u16,
+    pub pit_control_port: u16,
+    pub speaker_port: u16,
+    pub pit_gsi: Gsi,
     pub keyboard_data_port: u16,
     pub keyboard_command_port: u16,
     // Architectural alias: single-byte CF9 reset shares a byte of the CF8 latch.
@@ -106,6 +113,10 @@ impl Default for PlatformRecord {
             pm_event_port: 0x600,
             pm_control_port: 0x604,
             pm_timer_port: 0x608,
+            pit_counter_port: 0x40,
+            pit_control_port: 0x43,
+            speaker_port: 0x61,
+            pit_gsi: Gsi(0),
             keyboard_data_port: 0x60,
             keyboard_command_port: 0x64,
             reset_port: 0xcf9,
@@ -146,6 +157,7 @@ pub struct DevicesRecord {
     pub platform: PlatformRecord,
     pub platform_state: PlatformState,
     pub pm: PmRecord,
+    pub pit: PitRecord,
     pub devices: Vec<DeviceRecord>,
 }
 
@@ -415,6 +427,7 @@ impl Drop for Worker {
 
 /// Concrete device ownership. Field order stops workers before releasing routes/host I/O.
 pub struct Devices {
+    pit: PitWorker,
     workers: Vec<Worker>,
     bus: Arc<IoBus>,
     #[cfg(test)]
@@ -448,6 +461,7 @@ impl Devices {
             PlatformRecord::default(),
             PlatformState::default(),
             Pm::new(Instant::now()),
+            Pit::new(Instant::now()),
             RunState::Running,
         )
     }
@@ -463,7 +477,7 @@ impl Devices {
     ) -> Result<Self> {
         validate_map(map)?;
         ensure!(
-            record.version == 2 && record.platform == PlatformRecord::default(),
+            record.version == 3 && record.platform == PlatformRecord::default(),
             "unsupported device snapshot platform/version"
         );
         let allocations = record
@@ -482,6 +496,7 @@ impl Devices {
             record.platform.clone(),
             record.platform_state.clone(),
             Pm::restore(record.pm.clone())?,
+            Pit::restore(record.pit.clone())?,
             RunState::Paused,
         )
     }
@@ -497,6 +512,7 @@ impl Devices {
         platform: PlatformRecord,
         platform_state: PlatformState,
         pm: Pm,
+        pit: Pit,
         initial_state: RunState,
     ) -> Result<Self> {
         let bars: Vec<_> = states.iter().map(|s| s.bar).collect();
@@ -561,7 +577,10 @@ impl Devices {
             )?);
             routes.push(Route { device, control });
         }
+        let pit = PitWorker::spawn(pit, initial_state, irq.clone(), platform.pit_gsi)?;
         let bus = Arc::new(IoBus {
+            pit: pit.device.clone(),
+            pit_control: pit.control.clone(),
             routes,
             irq,
             memory,
@@ -571,6 +590,7 @@ impl Devices {
             pm: Mutex::new(pm),
         });
         Ok(Self {
+            pit,
             workers,
             bus,
             #[cfg(test)]
@@ -586,17 +606,25 @@ impl Devices {
     /// device, then freeze PM before fallible flush/validation. Poison prevents
     /// snapshot/resume, not the barrier. Caller has already parked every vCPU.
     pub fn pause(&mut self) -> Result<()> {
+        self.pit.close_admission();
         for worker in &self.workers {
             worker.close_admission();
         }
+        self.pit.drain();
         for worker in &self.workers {
             worker.drain();
         }
+        let now = Instant::now();
+        self.pit
+            .device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pause(now);
         self.bus
             .pm
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pause(Instant::now());
+            .pause(now);
         self.flush_backends()
     }
 
@@ -604,6 +632,11 @@ impl Devices {
     /// run, exit, or poison these locks between validation and opening the gate;
     /// all fallible work precedes the first state change, so rollback is unnecessary.
     pub fn resume(&mut self) -> Result<()> {
+        let mut pit_admission = lock(&self.pit.control.state)?;
+        ensure!(
+            *pit_admission == RunState::Paused,
+            "PIT worker is not paused"
+        );
         let mut admissions = Vec::new();
         for worker in &self.workers {
             let state = lock(&worker.control.state)?;
@@ -612,6 +645,15 @@ impl Devices {
         }
         let mut pm = lock(&self.bus.pm)?;
         pm.paused_record()?;
+        let mut pit = lock(&self.pit.device)?;
+        pit.paused_record()?;
+        ensure!(
+            self.pit
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished()),
+            "PIT worker has exited"
+        );
         for worker in &self.workers {
             ensure!(
                 worker
@@ -622,12 +664,18 @@ impl Devices {
             );
             drop(lock(&worker.device)?);
         }
-        pm.resume(Instant::now());
+        let now = Instant::now();
+        pm.resume(now);
+        pit.resume(now);
+        *pit_admission = RunState::Running;
         for state in &mut admissions {
             **state = RunState::Running;
         }
+        drop(pit);
         drop(pm);
         drop(admissions);
+        drop(pit_admission);
+        self.pit.control.wake.notify_all();
         for worker in &self.workers {
             worker.control.wake.notify_all();
         }
@@ -650,6 +698,11 @@ impl Devices {
                 block.flush()?;
             }
         }
+        ensure!(
+            *lock(&self.pit.control.state)? == RunState::Paused,
+            "pause PIT before flushing"
+        );
+        lock(&self.pit.device)?.paused_record()?;
         // PM poison is also local, but prevents a trustworthy snapshot or thaw.
         lock(&self.bus.pm)?.paused_record()?;
         Ok(())
@@ -706,10 +759,11 @@ impl Devices {
             });
         }
         Ok(DevicesRecord {
-            version: 2,
+            version: 3,
             platform: self.bus.platform.clone(),
             platform_state: lock(&self.bus.platform_state)?.clone(),
             pm: lock(&self.bus.pm)?.paused_record()?,
+            pit: lock(&self.pit.device)?.paused_record()?,
             devices,
         })
     }
@@ -718,6 +772,8 @@ impl Devices {
 /// Immutable dispatch routing; only a target device, CF8 latch, or BAR reprogramming
 /// admission is synchronized. Unknown/disabled accesses are harmless all-ones reads.
 pub struct IoBus {
+    pit: Arc<Mutex<Pit>>,
+    pit_control: Arc<Control>,
     routes: Vec<Route>,
     irq: Arc<IrqLines>,
     memory: MemoryView,
@@ -735,6 +791,14 @@ impl IoBus {
     pub fn pio_read(&self, port: u16, data: &mut [u8]) -> Result<()> {
         data.fill(0xff);
         if !valid_width(data.len(), false) {
+            return Ok(());
+        }
+        if let Some(offset) = self.pit_offset(port) {
+            if data.len() == 1 {
+                let _admission = lock(&self.pit_control.state)?;
+                data[0] = lock(&self.pit)?.read(offset, Instant::now());
+                self.pit_control.wake.notify_one();
+            }
             return Ok(());
         }
         if (port == 0x60 || port == 0x64) && data.len() == 1 {
@@ -766,6 +830,14 @@ impl IoBus {
 
     pub fn pio_write(&self, port: u16, data: &[u8]) -> Result<()> {
         if !valid_width(data.len(), false) {
+            return Ok(());
+        }
+        if let Some(offset) = self.pit_offset(port) {
+            if data.len() == 1 {
+                let _admission = lock(&self.pit_control.state)?;
+                lock(&self.pit)?.write(offset, data[0], Instant::now());
+                self.pit_control.wake.notify_one();
+            }
             return Ok(());
         }
         if (port == 0x60 || port == 0x64) && data.len() == 1 {
@@ -804,6 +876,18 @@ impl IoBus {
             }
         }
         Ok(())
+    }
+
+    fn pit_offset(&self, port: u16) -> Option<u16> {
+        if (self.platform.pit_counter_port..self.platform.pit_counter_port + 3).contains(&port) {
+            Some(port - self.platform.pit_counter_port)
+        } else if port == self.platform.pit_control_port {
+            Some(3)
+        } else if port == self.platform.speaker_port {
+            Some(4)
+        } else {
+            None
+        }
     }
 
     fn pm_offset(&self, port: u16, len: usize) -> Option<u16> {

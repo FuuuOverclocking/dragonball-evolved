@@ -782,10 +782,29 @@ pub(crate) mod tests {
 
     impl TimerGuest {
         pub(crate) fn new() -> Result<Self> {
+            Self::with_kernel_pit(true)
+        }
+
+        pub(crate) fn without_kernel_pit() -> Result<Self> {
+            Self::with_kernel_pit(false)
+        }
+
+        fn with_kernel_pit(kernel_pit: bool) -> Result<Self> {
             let kvm = Kvm::new()?;
-            let vm = kvm.create_vm()?;
-            vm.create_irq_chip()?;
-            vm.create_pit2(kvm_pit_config::default())?;
+            let vm = if kernel_pit {
+                let vm = kvm.create_vm()?;
+                vm.create_irq_chip()?;
+                vm.create_pit2(kvm_pit_config::default())?;
+                vm
+            } else {
+                let ctx = crate::ProcessContext {
+                    id: "pit-test".into(),
+                    version: "test".into(),
+                    kvm_ctx: crate::KvmContext { fd: Kvm::new()? },
+                    update_logger: |_| Ok(()),
+                };
+                crate::lifecycle::create_vm(&ctx)?
+            };
             let memory =
                 vm_memory::GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x20000)])?;
             let region = memory.iter().next().unwrap();
