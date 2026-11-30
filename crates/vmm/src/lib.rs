@@ -1,6 +1,5 @@
 mod kvm_context;
 mod lifecycle;
-mod memory;
 mod process_ctx;
 mod vmm_server;
 
