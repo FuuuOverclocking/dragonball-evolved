@@ -1,6 +1,6 @@
 #!/bin/bash
 # 在工作区根目录下准备只读参考资料：
-# .references/{firecracker,cloud-hypervisor,qemu,linux,specs/,specs-pdf-to-txt/}。
+# .references/{firecracker,cloud-hypervisor,qemu,linux,specs/,specs-pdf-to-txt/,rustguide.md}。
 # 已存在的条目跳过；要刷新某项，删除对应目录或文件后重跑。
 
 set -uo pipefail
@@ -72,6 +72,9 @@ run clone firecracker https://github.com/firecracker-microvm/firecracker.git
 run clone cloud-hypervisor https://github.com/cloud-hypervisor/cloud-hypervisor.git
 run clone qemu https://gitlab.com/qemu-project/qemu.git
 run clone linux https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+
+# Google Rust 风格指南, 取 gh-pages 分支上的 Markdown 源。
+run download rustguide.md https://raw.githubusercontent.com/google/styleguide/refs/heads/gh-pages/rustguide.md
 
 # zip 内含 PDF、HTML 与 TeX 源码。
 run unpack specs/virtio-1.4 https://docs.oasis-open.org/virtio/virtio/v1.4/cs01/virtio-v1.4-cs01.zip
