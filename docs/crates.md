@@ -23,7 +23,7 @@
 | `hyper-uds` | 已有 | UDS 上的 HTTP 传输 | - | `tokio`, `http` |
 | `logger` | 已有 | 限流日志门面 | - | `log` |
 | `logger-backend` | 已有 | 日志后端与 crash handler | `api` (无 feature) | `rustix`, `libc` |
-| `primitive` | 规划 | 强类型硬件坐标/ID (`Gpa`, `PioPort`, `Gsi`, `MsiMessage`, `Bdf`, `MemslotId`, `VcpuId`, `DeviceId` 等) 与可重放的不可变区间/ID 账本 | - | `serde`, `thiserror` |
+| `primitive` | 已有 | 强类型硬件坐标/ID (`Gpa`, `PioPort`, `Gsi`, `MsiMessage`, `Bdf`, `MemslotId`, `VcpuId`, `DeviceId` 等) 与可重放的不可变区间/ID 账本 | - | `serde`, `thiserror` |
 | `acpi` | 规划 | 由纯拓扑描述生成 RSDP, XSDT, FACP, MADT, MCFG 与 DSDT AML 字节 | `primitive` | `thiserror` |
 | `pci` | 规划 | 配置空间, BAR 编址与有效地址投影, ECAM 解码, MSI-X 表/PBA 纯状态机 (后续被 virtio-pci, vfio-pci 共用) | `primitive` | `serde`, `thiserror` |
 | `memory` | 规划 | 纯数据 `MemoryPlan` 及其 diff; 宿主 `mmap` 后备与无锁 guest 内存视图 | `primitive`, `api` (可选, 无 feature) | `rustix`, `vm-memory` |

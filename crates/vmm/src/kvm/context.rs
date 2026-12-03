@@ -6,6 +6,8 @@ use anyhow::{Context, Result, ensure};
 use kvm_bindings::KVM_API_VERSION;
 use kvm_ioctls::Kvm;
 
+use crate::kvm::capability::REQUIRED_CAPS;
+
 pub struct KvmContext {
     pub fd: Kvm,
 }
@@ -22,6 +24,17 @@ impl KvmContext {
             api_version == KVM_API_VERSION as i32,
             "unsupported KVM API version {api_version}, expected {KVM_API_VERSION}"
         );
+
+        let missing: Vec<_> = REQUIRED_CAPS
+            .iter()
+            .copied()
+            .filter(|&cap| !fd.check_extension(cap))
+            .collect();
+        ensure!(
+            missing.is_empty(),
+            "missing required KVM capabilities: {missing:?}"
+        );
+
         Ok(Self { fd })
     }
 }
@@ -40,5 +53,10 @@ mod tests {
     fn rejects_non_kvm_device() {
         let error = KvmContext::from_dev_path("/dev/null").err().unwrap();
         assert!(error.to_string().contains("unsupported KVM API version"));
+    }
+
+    #[test]
+    fn opens_dev_kvm_with_required_capabilities() {
+        KvmContext::from_dev_path("/dev/kvm").unwrap();
     }
 }

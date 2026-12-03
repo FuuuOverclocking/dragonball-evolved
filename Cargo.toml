@@ -12,6 +12,7 @@ api = { path = "crates/api" }
 hyper-uds = { path = "crates/hyper-uds" }
 logger = { path = "crates/logger" }
 logger-backend = { path = "crates/logger-backend" }
+primitive = { path = "crates/primitive" }
 vmm = { path = "crates/vmm" }
 
 anyhow = "1.0.104"
@@ -25,9 +26,11 @@ linux-loader = { version = "0.14.0", default-features = false, features = ["elf"
 log = { version = "0.4.35", features = ["serde", "std"] }
 names = { version = "0.14.0", default-features = false }
 oneshot = { version = "0.2.1", features = ["std", "async"] }
+proptest = "1.12.0"
 rustix = { version = "1.1.6", features = [
     "event",
     "fs",
+    "mm",
     "process",
     "stdio",
     "termios",

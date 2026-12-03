@@ -1,4 +1,7 @@
-mod kvm_context;
+#[allow(dead_code, reason = "wired into machine/ and vcpu/ in upcoming work")]
+mod arch;
+#[allow(dead_code, reason = "wired into machine/ and vcpu/ in upcoming work")]
+mod kvm;
 mod lifecycle;
 mod process_ctx;
 mod vmm_server;
@@ -9,7 +12,7 @@ use std::thread;
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 
-pub use crate::kvm_context::KvmContext;
+pub use crate::kvm::KvmContext;
 pub use crate::lifecycle::VmmExitStatus;
 pub use crate::process_ctx::ProcessContext;
 pub use crate::vmm_server::VmmClient;
