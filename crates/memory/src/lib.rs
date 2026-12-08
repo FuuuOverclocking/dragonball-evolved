@@ -4,6 +4,7 @@ mod geometry;
 mod id;
 mod map;
 mod pow2;
+mod project;
 
 pub use crate::geometry::{
     DEFAULT_SLOT_SIZE, HostGeometry, VirtioMemConfig, VirtioMemConfigError, VirtioMemGeometry,
@@ -15,3 +16,7 @@ pub use crate::map::{
     RegionKind, RegionRecord, SlotOwner,
 };
 pub use crate::pow2::{InvalidPow2Error, Pow2};
+pub use crate::project::{
+    ApplyError, MemslotDiff, MemslotSpec, MemslotTable, apply_memslot_diff, diff_memslots,
+    project_memslots,
+};
