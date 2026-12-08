@@ -9,6 +9,7 @@ primitive.workspace = true
 rustix = { workspace = true, features = ["param"] }
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
+vm-memory.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

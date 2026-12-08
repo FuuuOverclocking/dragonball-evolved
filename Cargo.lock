@@ -504,6 +504,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "vm-memory",
 ]
 
 [[package]]
