@@ -166,7 +166,8 @@ mod tests {
         page.write_bytes(code);
 
         let range = GpaRange::from_start_len(Gpa::new(0x1000), 0x1000).unwrap();
-        // SAFETY: `page` stays alive and mapped in the returned tuple alongside `vm`.
+        // SAFETY: `page` stays alive and mapped in the returned tuple alongside `vm`
+        // across `create_irqchip` and for the lifetime of the test.
         unsafe {
             vm.set_memslot(
                 MemslotId::new(0),
@@ -177,6 +178,7 @@ mod tests {
         }
         .unwrap();
 
+        let vm = vm.create_irqchip().unwrap();
         let vcpu = vm.create_vcpu(VcpuId::new(0)).unwrap();
         let mut sregs = vcpu.sregs().unwrap();
         sregs.cs.base = 0;

@@ -22,6 +22,8 @@ pub(crate) enum KvmOp {
     CreatePit2,
     /// KVM_SET_USER_MEMORY_REGION
     SetUserMemoryRegion,
+    /// KVM_ENABLE_CAP
+    EnableCap,
     /// KVM_CREATE_VCPU
     CreateVcpu,
     /// KVM_RUN

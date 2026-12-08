@@ -24,4 +24,4 @@ pub(crate) use self::vcpu::{KvmVcpu, VcpuExit};
     unused_imports,
     reason = "wired into machine/ and vcpu/ in upcoming work"
 )]
-pub(crate) use self::vm::{KvmVm, MemslotFlags};
+pub(crate) use self::vm::{IrqchipReady, KvmVm, MemslotFlags, NoIrqchip};
