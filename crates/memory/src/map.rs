@@ -530,3 +530,512 @@ impl MemoryMap {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU64;
+
+    use primitive::{Gpa, GpaRange, IdLedgerError, MemslotId, RangeLedgerError};
+    use proptest::collection::vec;
+    use proptest::strategy::Strategy;
+    use proptest::{prop_assert, prop_assert_eq, prop_oneof, proptest};
+
+    use super::{
+        ArchReserveKind, BackingKind, BackingSpec, GpaEntry, MapError, MemoryAccess, MemoryMap,
+        RegionKind, RegionRecord, SlotOwner,
+    };
+    use crate::id::{BackingId, RegionId};
+    use crate::pow2::Pow2;
+
+    const PAGE: u64 = 4096;
+    const MIB: u64 = 1 << 20;
+
+    fn page() -> Pow2 {
+        Pow2::new(PAGE).unwrap()
+    }
+
+    fn base_map() -> MemoryMap {
+        MemoryMap::new()
+            .add_backing(
+                BackingId::new(0),
+                BackingSpec {
+                    size: 16 * MIB,
+                    page_size: page(),
+                    kind: BackingKind::SealedMemfd,
+                },
+            )
+            .unwrap()
+    }
+
+    fn ram_record(id: u32, backing: u32, offset: u64) -> RegionRecord {
+        RegionRecord {
+            id: RegionId::new(id),
+            kind: RegionKind::Ram,
+            backing: BackingId::new(backing),
+            backing_offset: offset,
+            access: MemoryAccess::ReadWrite,
+        }
+    }
+
+    fn vmem_record(id: u32, backing: u32, offset: u64, slot_size: u64) -> RegionRecord {
+        RegionRecord {
+            id: RegionId::new(id),
+            kind: RegionKind::VirtioMem {
+                slot_size: NonZeroU64::new(slot_size).unwrap(),
+            },
+            backing: BackingId::new(backing),
+            backing_offset: offset,
+            access: MemoryAccess::ReadWrite,
+        }
+    }
+
+    #[test]
+    fn covers_every_map_error_branch() {
+        let map = base_map();
+        let slots = MemslotId::new(0)..=MemslotId::new(15);
+
+        // DuplicateBacking & UnalignedBackingSize
+        assert_eq!(
+            map.add_backing(
+                BackingId::new(0),
+                BackingSpec {
+                    size: PAGE,
+                    page_size: page(),
+                    kind: BackingKind::SealedMemfd,
+                },
+            ),
+            Err(MapError::DuplicateBacking(BackingId::new(0)))
+        );
+        assert_eq!(
+            map.add_backing(
+                BackingId::new(1),
+                BackingSpec {
+                    size: PAGE + 1,
+                    page_size: page(),
+                    kind: BackingKind::File,
+                },
+            ),
+            Err(MapError::UnalignedBackingSize {
+                backing: BackingId::new(1),
+                size: PAGE + 1,
+                page_size: PAGE,
+            })
+        );
+
+        // MissingBacking
+        let r0 = GpaRange::from_start_len(Gpa::new(0), MIB).unwrap();
+        assert_eq!(
+            map.add_region(r0, ram_record(0, 99, 0)),
+            Err(MapError::MissingBacking {
+                region: RegionId::new(0),
+                backing: BackingId::new(99),
+            })
+        );
+
+        // BackingOutOfBounds
+        assert_eq!(
+            map.add_region(r0, ram_record(0, 0, 16 * MIB)),
+            Err(MapError::BackingOutOfBounds {
+                region: RegionId::new(0),
+                backing: BackingId::new(0),
+                offset: 16 * MIB,
+                len: MIB,
+                backing_size: 16 * MIB,
+            })
+        );
+
+        // UnalignedRegion (start, len, offset)
+        let unaligned_start = GpaRange::from_start_len(Gpa::new(1), PAGE).unwrap();
+        assert!(matches!(
+            map.add_region(unaligned_start, ram_record(0, 0, 0)),
+            Err(MapError::UnalignedRegion { .. })
+        ));
+        let unaligned_len = GpaRange::from_start_len(Gpa::new(0), PAGE + 1).unwrap();
+        assert!(matches!(
+            map.add_region(unaligned_len, ram_record(0, 0, 0)),
+            Err(MapError::UnalignedRegion { .. })
+        ));
+        assert!(matches!(
+            map.add_region(r0, ram_record(0, 0, 1)),
+            Err(MapError::UnalignedRegion { .. })
+        ));
+
+        // UnalignedSlotSize
+        assert!(matches!(
+            map.add_region(r0, vmem_record(0, 0, 0, PAGE + 1)),
+            Err(MapError::UnalignedSlotSize { .. })
+        ));
+
+        // SlotCountOverflow (metadata-only with page_size = 1)
+        let huge_len = u64::from(u32::MAX) + 1;
+        let map_tiny_page = MemoryMap::new()
+            .add_backing(
+                BackingId::new(0),
+                BackingSpec {
+                    size: huge_len,
+                    page_size: Pow2::new(1).unwrap(),
+                    kind: BackingKind::SealedMemfd,
+                },
+            )
+            .unwrap();
+        let huge_range = GpaRange::from_start_len(Gpa::new(0), huge_len).unwrap();
+        assert!(matches!(
+            map_tiny_page.add_region(huge_range, vmem_record(0, 0, 0, 1)),
+            Err(MapError::SlotCountOverflow { .. })
+        ));
+
+        // DuplicateRegion & GpaLedger overlap
+        let map = map
+            .reserve_arch(
+                GpaRange::from_start_len(Gpa::new(0x000a_0000), 6 * PAGE).unwrap(),
+                ArchReserveKind::BootLow,
+            )
+            .unwrap();
+        assert!(matches!(
+            map.add_region(r0, ram_record(0, 0, 0)),
+            Err(MapError::GpaLedger(RangeLedgerError::Overlap { .. }))
+        ));
+
+        let r1 = GpaRange::from_start_len(Gpa::new(MIB), MIB).unwrap();
+        let map = map.add_region(r1, ram_record(1, 0, 0)).unwrap();
+        let r2 = GpaRange::from_start_len(Gpa::new(2 * MIB), MIB).unwrap();
+        assert_eq!(
+            map.add_region(r2, ram_record(1, 0, MIB)),
+            Err(MapError::DuplicateRegion(RegionId::new(1)))
+        );
+
+        // RegionNotFound
+        assert_eq!(
+            map.remove_region(RegionId::new(42)),
+            Err(MapError::RegionNotFound(RegionId::new(42)))
+        );
+        assert_eq!(
+            map.attach_region_slot(RegionId::new(42), slots.clone()),
+            Err(MapError::RegionNotFound(RegionId::new(42)))
+        );
+        assert_eq!(
+            map.activate_virtio_mem_slot(RegionId::new(42), 0, slots.clone()),
+            Err(MapError::RegionNotFound(RegionId::new(42)))
+        );
+
+        // SlotKindMismatch & SlotAlreadyAttached & RegionHasActiveSlots & SlotLedger errors
+        assert!(matches!(
+            map.activate_virtio_mem_slot(RegionId::new(1), 0, slots.clone()),
+            Err(MapError::SlotKindMismatch { .. })
+        ));
+        let (map, s0) = map
+            .attach_region_slot(RegionId::new(1), slots.clone())
+            .unwrap();
+        assert_eq!(
+            map.attach_region_slot(RegionId::new(1), slots.clone()),
+            Err(MapError::SlotAlreadyAttached(SlotOwner::Region(
+                RegionId::new(1)
+            )))
+        );
+        assert_eq!(
+            map.remove_region(RegionId::new(1)),
+            Err(MapError::RegionHasActiveSlots(RegionId::new(1)))
+        );
+        assert_eq!(
+            map.release_slot(MemslotId::new(99)),
+            Err(MapError::SlotLedger(IdLedgerError::NotFound(
+                MemslotId::new(99)
+            )))
+        );
+
+        // VirtioMem slot errors: SlotKindMismatch, SlotIndexOutOfRange, SlotAlreadyAttached, Exhausted
+        let vmem_range = GpaRange::from_start_len(Gpa::new(4 * MIB), 3 * MIB).unwrap();
+        let map = map
+            .add_region(vmem_range, vmem_record(2, 0, 2 * MIB, 2 * MIB))
+            .unwrap();
+        assert!(matches!(
+            map.attach_region_slot(RegionId::new(2), slots.clone()),
+            Err(MapError::SlotKindMismatch { .. })
+        ));
+        assert_eq!(
+            map.activate_virtio_mem_slot(RegionId::new(2), 2, slots.clone()),
+            Err(MapError::SlotIndexOutOfRange {
+                region: RegionId::new(2),
+                slot_idx: 2,
+                slot_count: 2,
+            })
+        );
+        assert_eq!(
+            map.activate_virtio_mem_slot(RegionId::new(2), 0, s0..=s0),
+            Err(MapError::SlotLedger(IdLedgerError::Exhausted))
+        );
+        let (map, s1) = map
+            .activate_virtio_mem_slot(RegionId::new(2), 1, slots.clone())
+            .unwrap();
+        assert_eq!(
+            map.activate_virtio_mem_slot(RegionId::new(2), 1, slots),
+            Err(MapError::SlotAlreadyAttached(SlotOwner::VirtioMemSlot {
+                region: RegionId::new(2),
+                slot_idx: 1,
+            }))
+        );
+
+        // Clean release + remove
+        let (map, _) = map.release_slot(s1).unwrap();
+        let (map, removed_range, _) = map.remove_region(RegionId::new(2)).unwrap();
+        assert_eq!(removed_range, vmem_range);
+        let (map, _) = map.release_slot(s0).unwrap();
+        let (map, _, _) = map.remove_region(RegionId::new(1)).unwrap();
+        assert_eq!(map.regions().count(), 0);
+        assert_eq!(map.slots().count(), 0);
+    }
+
+    #[test]
+    fn serde_rejects_corrupted_snapshots() {
+        let valid = base_map()
+            .add_region(
+                GpaRange::from_start_len(Gpa::new(0), 2 * MIB).unwrap(),
+                vmem_record(1, 0, 0, MIB),
+            )
+            .unwrap();
+        let (valid, _) = valid
+            .activate_virtio_mem_slot(RegionId::new(1), 0, MemslotId::new(0)..=MemslotId::new(7))
+            .unwrap();
+
+        let json = serde_json::to_string(&valid).unwrap();
+        let roundtrip: MemoryMap = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, valid);
+
+        // 1. Overlapping ranges in gpa_ledger
+        let overlapping = format!(
+            r#"{{
+                "backings": [[0, {{"size": {size}, "page_size": {PAGE}, "kind": "SealedMemfd"}}]],
+                "gpa_ledger": [
+                    [{{"start": 0, "last": {l1}}}, {{"Region": {{"id": 1, "kind": "Ram", "backing": 0, "backing_offset": 0, "access": "ReadWrite"}}}}],
+                    [{{"start": {PAGE}, "last": {l2}}}, {{"Region": {{"id": 2, "kind": "Ram", "backing": 0, "backing_offset": 0, "access": "ReadWrite"}}}}]
+                ],
+                "slot_ledger": []
+            }}"#,
+            size = 4 * PAGE,
+            l1 = 2 * PAGE - 1,
+            l2 = 3 * PAGE - 1,
+        );
+        assert!(serde_json::from_str::<MemoryMap>(&overlapping).is_err());
+
+        // 2. Dangling backing reference
+        let dangling_backing = format!(
+            r#"{{
+                "backings": [],
+                "gpa_ledger": [
+                    [{{"start": 0, "last": {last}}}, {{"Region": {{"id": 1, "kind": "Ram", "backing": 7, "backing_offset": 0, "access": "ReadWrite"}}}}]
+                ],
+                "slot_ledger": []
+            }}"#,
+            last = PAGE - 1,
+        );
+        assert!(serde_json::from_str::<MemoryMap>(&dangling_backing).is_err());
+
+        // 3. Mismatched SlotOwner (Region slot pointing to VirtioMem)
+        let mismatched_slot = format!(
+            r#"{{
+                "backings": [[0, {{"size": {size}, "page_size": {PAGE}, "kind": "SealedMemfd"}}]],
+                "gpa_ledger": [
+                    [{{"start": 0, "last": {last}}}, {{"Region": {{"id": 1, "kind": {{"VirtioMem": {{"slot_size": {PAGE}}}}}, "backing": 0, "backing_offset": 0, "access": "ReadWrite"}}}}]
+                ],
+                "slot_ledger": [[0, {{"Region": 1}}]]
+            }}"#,
+            size = 2 * PAGE,
+            last = 2 * PAGE - 1,
+        );
+        assert!(serde_json::from_str::<MemoryMap>(&mismatched_slot).is_err());
+
+        // 4. Duplicate BackingId
+        let dup_backing = format!(
+            r#"{{
+                "backings": [
+                    [0, {{"size": {PAGE}, "page_size": {PAGE}, "kind": "SealedMemfd"}}],
+                    [0, {{"size": {PAGE}, "page_size": {PAGE}, "kind": "File"}}]
+                ],
+                "gpa_ledger": [],
+                "slot_ledger": []
+            }}"#,
+        );
+        assert!(serde_json::from_str::<MemoryMap>(&dup_backing).is_err());
+
+        // 5. Duplicate SlotOwner (two slot IDs bound to same region)
+        let dup_owner = format!(
+            r#"{{
+                "backings": [[0, {{"size": {PAGE}, "page_size": {PAGE}, "kind": "SealedMemfd"}}]],
+                "gpa_ledger": [
+                    [{{"start": 0, "last": {last}}}, {{"Region": {{"id": 1, "kind": "Ram", "backing": 0, "backing_offset": 0, "access": "ReadWrite"}}}}]
+                ],
+                "slot_ledger": [[0, {{"Region": 1}}], [1, {{"Region": 1}}]]
+            }}"#,
+            last = PAGE - 1,
+        );
+        assert!(serde_json::from_str::<MemoryMap>(&dup_owner).is_err());
+    }
+
+    #[derive(Debug, Clone)]
+    enum MapOp {
+        AddBacking {
+            id: u32,
+            pages: u64,
+        },
+        ReserveArch {
+            start_page: u64,
+            pages: u64,
+        },
+        AddRegion {
+            id: u32,
+            start_page: u64,
+            pages: u64,
+            backing: u32,
+            offset_page: u64,
+            is_vmem: bool,
+            slot_pages: u64,
+        },
+        RemoveRegion {
+            id: u32,
+        },
+        AttachRegionSlot {
+            id: u32,
+        },
+        ActivateVmemSlot {
+            id: u32,
+            slot_idx: u32,
+        },
+        ReleaseSlot {
+            idx: usize,
+        },
+    }
+
+    fn map_op_strategy() -> impl Strategy<Value = MapOp> {
+        prop_oneof![
+            (0u32..4, 1u64..=32).prop_map(|(id, pages)| MapOp::AddBacking { id, pages }),
+            (0u64..48, 1u64..=4)
+                .prop_map(|(start_page, pages)| MapOp::ReserveArch { start_page, pages }),
+            (
+                0u32..10,
+                0u64..48,
+                1u64..=8,
+                0u32..4,
+                0u64..16,
+                proptest::bool::ANY,
+                1u64..=4,
+            )
+                .prop_map(
+                    |(id, start_page, pages, backing, offset_page, is_vmem, slot_pages)| {
+                        MapOp::AddRegion {
+                            id,
+                            start_page,
+                            pages,
+                            backing,
+                            offset_page,
+                            is_vmem,
+                            slot_pages,
+                        }
+                    },
+                ),
+            (0u32..10).prop_map(|id| MapOp::RemoveRegion { id }),
+            (0u32..10).prop_map(|id| MapOp::AttachRegionSlot { id }),
+            (0u32..10, 0u32..6).prop_map(|(id, slot_idx)| MapOp::ActivateVmemSlot { id, slot_idx }),
+            (0usize..16).prop_map(|idx| MapOp::ReleaseSlot { idx }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn memory_map_invariants(ops in vec(map_op_strategy(), 0..64)) {
+            let candidates = MemslotId::new(0)..=MemslotId::new(31);
+            let mut map = MemoryMap::new();
+
+            for op in ops {
+                let next = match op {
+                    MapOp::AddBacking { id, pages } => map.add_backing(
+                        BackingId::new(id),
+                        BackingSpec {
+                            size: pages * PAGE,
+                            page_size: page(),
+                            kind: BackingKind::SealedMemfd,
+                        },
+                    ),
+                    MapOp::ReserveArch { start_page, pages } => {
+                        let range = GpaRange::from_start_len(
+                            Gpa::new(start_page * PAGE),
+                            pages * PAGE,
+                        )
+                        .unwrap();
+                        map.reserve_arch(range, ArchReserveKind::Mmio32Hole)
+                    }
+                    MapOp::AddRegion {
+                        id,
+                        start_page,
+                        pages,
+                        backing,
+                        offset_page,
+                        is_vmem,
+                        slot_pages,
+                    } => {
+                        let range = GpaRange::from_start_len(
+                            Gpa::new(start_page * PAGE),
+                            pages * PAGE,
+                        )
+                        .unwrap();
+                        let kind = if is_vmem {
+                            RegionKind::VirtioMem {
+                                slot_size: NonZeroU64::new(slot_pages * PAGE).unwrap(),
+                            }
+                        } else {
+                            RegionKind::Ram
+                        };
+                        map.add_region(
+                            range,
+                            RegionRecord {
+                                id: RegionId::new(id),
+                                kind,
+                                backing: BackingId::new(backing),
+                                backing_offset: offset_page * PAGE,
+                                access: MemoryAccess::ReadWrite,
+                            },
+                        )
+                    }
+                    MapOp::RemoveRegion { id } => {
+                        map.remove_region(RegionId::new(id)).map(|(next, _, _)| next)
+                    }
+                    MapOp::AttachRegionSlot { id } => map
+                        .attach_region_slot(RegionId::new(id), candidates.clone())
+                        .map(|(next, _)| next),
+                    MapOp::ActivateVmemSlot { id, slot_idx } => map
+                        .activate_virtio_mem_slot(RegionId::new(id), slot_idx, candidates.clone())
+                        .map(|(next, _)| next),
+                    MapOp::ReleaseSlot { idx } => {
+                        let current: Vec<MemslotId> = map.slots().map(|(id, _)| id).collect();
+                        if current.is_empty() {
+                            continue;
+                        }
+                        map.release_slot(current[idx % current.len()])
+                            .map(|(next, _)| next)
+                    }
+                };
+
+                if let Ok(updated) = next {
+                    prop_assert_eq!(updated.check_integrity(), Ok(()));
+                    // Pairwise non-overlap across all GPA entries (invariant I1).
+                    let ranges: Vec<GpaRange> =
+                        updated.gpa_ledger.records().map(|(r, _)| r).collect();
+                    for pair in ranges.windows(2) {
+                        prop_assert!(pair[0].last() < pair[1].start());
+                        prop_assert!(!pair[0].overlaps(&pair[1]));
+                    }
+                    // Verify region entries match GpaEntry::Region cleanly.
+                    for (r, rec) in updated.regions() {
+                        prop_assert_eq!(updated.region(rec.id), Some((r, rec)));
+                    }
+                    map = updated;
+                }
+            }
+
+            // Serde roundtrip (invariant I6).
+            let json = serde_json::to_string(&map).unwrap();
+            let decoded: MemoryMap = serde_json::from_str(&json).unwrap();
+            prop_assert_eq!(decoded, map);
+            let _ = GpaEntry::ArchReserved(ArchReserveKind::BootLow);
+        }
+    }
+}
