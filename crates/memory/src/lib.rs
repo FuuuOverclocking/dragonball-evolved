@@ -1,5 +1,6 @@
-//! Pure decision core for the guest memory subsystem.
+//! Guest memory subsystem: pure decision core and thin host-memory shell.
 
+mod backing;
 mod geometry;
 mod id;
 mod map;
@@ -8,6 +9,7 @@ mod project;
 mod retire;
 mod validate;
 
+pub use crate::backing::{SealedMemfd, ShellError, host_page_size};
 pub use crate::geometry::{
     DEFAULT_SLOT_SIZE, HostGeometry, VirtioMemConfig, VirtioMemConfigError, VirtioMemGeometry,
     slot_count, slot_range, validate_virtio_mem_config,
