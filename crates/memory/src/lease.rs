@@ -300,3 +300,118 @@ impl Drop for GuestWriteLease {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::ptr::NonNull;
+    use std::sync::Arc;
+
+    use primitive::Gpa;
+
+    use super::{
+        DirtySpan, GuestWriteLease, LeaseTable, LeaseToken, RawSegment, observe_leases_drained,
+    };
+    use crate::dirty::DirtyBitmap;
+    use crate::id::RegionId;
+    use crate::pow2::Pow2;
+    use crate::qsbr::QsbrDomain;
+
+    #[test]
+    fn observe_leases_drained_tracks_counter_and_write_lease_modes() {
+        let domain = Arc::new(QsbrDomain::new(1));
+        let ticket = domain.start_grace();
+        let proof = domain.poll(&ticket).unwrap();
+
+        let mut table = LeaseTable::new();
+        let c0 = table.counter(RegionId::new(1), Some(0));
+        assert!(observe_leases_drained(&proof, std::slice::from_ref(&c0)).is_some());
+
+        let page = Pow2::new(4096).unwrap();
+        let bm = Arc::new(DirtyBitmap::new(4 * 4096, page));
+        bm.enable();
+
+        let seg0 = RawSegment {
+            ptr: NonNull::dangling(),
+            len: 4096,
+            gpa: Gpa::new(0),
+        };
+        let seg1 = RawSegment {
+            ptr: NonNull::dangling(),
+            len: 2 * 4096,
+            gpa: Gpa::new(4096),
+        };
+
+        // 1. finish(5000) marks page 0 (full seg0) and page 1 (first 904 bytes of seg1), not page 2.
+        let lease = GuestWriteLease::new(
+            vec![seg0, seg1],
+            vec![
+                DirtySpan {
+                    bitmap: Some(Arc::clone(&bm)),
+                    region_offset: 0,
+                    len: 4096,
+                },
+                DirtySpan {
+                    bitmap: Some(Arc::clone(&bm)),
+                    region_offset: 4096,
+                    len: 2 * 4096,
+                },
+            ],
+            vec![LeaseToken::acquire(Arc::clone(&c0))],
+        );
+        assert_eq!(c0.count(), 1);
+        assert!(observe_leases_drained(&proof, std::slice::from_ref(&c0)).is_none());
+
+        lease.finish(5000);
+        assert_eq!(c0.count(), 0);
+        assert!(observe_leases_drained(&proof, std::slice::from_ref(&c0)).is_some());
+        assert_eq!(bm.take(), vec![0b011]);
+
+        // 2. abort_untouched marks 0 bytes and drops counter.
+        let lease = GuestWriteLease::new(
+            vec![seg0],
+            vec![DirtySpan {
+                bitmap: Some(Arc::clone(&bm)),
+                region_offset: 0,
+                len: 4096,
+            }],
+            vec![LeaseToken::acquire(Arc::clone(&c0))],
+        );
+        lease.abort_untouched();
+        assert_eq!(c0.count(), 0);
+        assert_eq!(bm.take(), vec![0]);
+
+        // 3. finish_dirty_all marks entire range.
+        let lease = GuestWriteLease::new(
+            vec![seg1],
+            vec![DirtySpan {
+                bitmap: Some(Arc::clone(&bm)),
+                region_offset: 4096,
+                len: 2 * 4096,
+            }],
+            vec![LeaseToken::acquire(Arc::clone(&c0))],
+        );
+        lease.finish_dirty_all();
+        assert_eq!(c0.count(), 0);
+        assert_eq!(bm.take(), vec![0b110]);
+
+        // 4. Unwinding with an uncommitted lease conservatively marks the full range dirty and
+        //    still releases the lease counter.
+        let lease = GuestWriteLease::new(
+            vec![seg1],
+            vec![DirtySpan {
+                bitmap: Some(Arc::clone(&bm)),
+                region_offset: 4096,
+                len: 2 * 4096,
+            }],
+            vec![LeaseToken::acquire(Arc::clone(&c0))],
+        );
+        let res = catch_unwind(AssertUnwindSafe(move || {
+            let _held = lease;
+            panic!("simulated worker panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(c0.count(), 0);
+        assert_eq!(bm.take(), vec![0b110]);
+    }
+}
