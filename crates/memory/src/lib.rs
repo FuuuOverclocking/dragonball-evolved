@@ -1,6 +1,7 @@
 //! Guest memory subsystem: pure decision core and thin host-memory shell.
 
 mod backing;
+mod dirty;
 mod geometry;
 mod host;
 mod id;
@@ -13,6 +14,7 @@ mod retire;
 mod validate;
 
 pub use crate::backing::{SealedMemfd, ShellError, host_page_size};
+pub use crate::dirty::DirtyBitmap;
 pub use crate::geometry::{
     DEFAULT_SLOT_SIZE, HostGeometry, VirtioMemConfig, VirtioMemConfigError, VirtioMemGeometry,
     slot_count, slot_range, validate_virtio_mem_config,
