@@ -22,3 +22,6 @@ virtio-queue.workspace = true
 vm-memory.workspace = true
 vm-superio.workspace = true
 vmm-sys-util.workspace = true
+
+[dev-dependencies]
+iced-x86.workspace = true
