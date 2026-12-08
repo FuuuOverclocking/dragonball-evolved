@@ -12,6 +12,7 @@ api = { path = "crates/api" }
 hyper-uds = { path = "crates/hyper-uds" }
 logger = { path = "crates/logger" }
 logger-backend = { path = "crates/logger-backend" }
+memory = { path = "crates/memory" }
 primitive = { path = "crates/primitive" }
 vmm = { path = "crates/vmm" }
 

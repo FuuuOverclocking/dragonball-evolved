@@ -1,0 +1,13 @@
+[package]
+name = "memory"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[dependencies]
+primitive.workspace = true
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
