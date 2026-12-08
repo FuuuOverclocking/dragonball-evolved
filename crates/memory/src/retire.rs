@@ -293,3 +293,270 @@ fn rollback(target: RetireTarget, revoked: &BTreeSet<Projection>) -> (RetireStat
     actions.push(Action::ReplyRejected);
     (RetireState::RolledBack { target }, actions)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use proptest::collection::vec;
+    use proptest::strategy::{Just, Strategy};
+    use proptest::{prop_assert, prop_assert_eq, prop_oneof, proptest};
+
+    use super::{
+        Action, Fact, OnViolation, Projection, RetireError, RetireRequest, RetireState,
+        RetireTarget, begin, step,
+    };
+    use crate::id::RegionId;
+
+    fn sample_target() -> RetireTarget {
+        RetireTarget::VirtioMemBlocks {
+            region: RegionId::new(1),
+            first_block: 0,
+            count: 1,
+        }
+    }
+
+    fn all_projs() -> BTreeSet<Projection> {
+        [Projection::Kvm, Projection::Dma, Projection::VhostUser]
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn rejects_leases_before_grace_and_abort_after_commit() {
+        let target = sample_target();
+        let (state, actions) = begin(RetireRequest {
+            target,
+            projections: [Projection::Kvm].into_iter().collect(),
+            on_violation: OnViolation::Trap,
+        });
+        assert_eq!(
+            actions,
+            vec![
+                Action::PublishWithout(target),
+                Action::Revoke(Projection::Kvm),
+                Action::StartGracePeriod,
+            ]
+        );
+
+        // Mirrors TLA+ SplitEarly counterexample: LeasesDrained before GracePeriodPassed is rejected.
+        assert_eq!(
+            step(state.clone(), Fact::LeasesDrained),
+            Err(RetireError::LeasesBeforeGrace)
+        );
+
+        let (state, actions) = step(state, Fact::Revoked(Projection::Kvm)).unwrap();
+        assert!(actions.is_empty());
+        let (state, actions) = step(state, Fact::GracePeriodPassed).unwrap();
+        assert_eq!(actions, vec![Action::PollLeases]);
+        let (state, actions) = step(state, Fact::LeasesDrained).unwrap();
+        assert_eq!(actions, vec![Action::CommitDiscard(target)]);
+        assert_eq!(state, RetireState::Committing { target });
+
+        // Once Committing, Abort is forbidden.
+        assert_eq!(
+            step(state.clone(), Fact::Abort),
+            Err(RetireError::AbortAfterCommit)
+        );
+
+        let (state, actions) = step(state, Fact::Discarded).unwrap();
+        assert_eq!(state, RetireState::Completed { target });
+        assert_eq!(actions, vec![Action::ReplyCompleted]);
+    }
+
+    #[test]
+    fn empty_projections_still_requires_grace_then_leases() {
+        let target = RetireTarget::Region(RegionId::new(3));
+        let (state, actions) = begin(RetireRequest {
+            target,
+            projections: BTreeSet::new(),
+            on_violation: OnViolation::Trap,
+        });
+        assert_eq!(
+            actions,
+            vec![Action::PublishWithout(target), Action::StartGracePeriod]
+        );
+        let (state, actions) = step(state, Fact::GracePeriodPassed).unwrap();
+        assert_eq!(actions, vec![Action::PollLeases]);
+        let (state, actions) = step(state, Fact::LeasesDrained).unwrap();
+        assert_eq!(state, RetireState::Committing { target });
+        assert_eq!(actions, vec![Action::CommitDiscard(target)]);
+    }
+
+    #[test]
+    fn revoke_failed_restores_only_already_revoked_projections_before_republish() {
+        let target = sample_target();
+        let (state, _) = begin(RetireRequest {
+            target,
+            projections: all_projs(),
+            on_violation: OnViolation::Trap,
+        });
+        let (state, _) = step(state, Fact::Revoked(Projection::VhostUser)).unwrap();
+        let (state, _) = step(state, Fact::Revoked(Projection::Kvm)).unwrap();
+        let (state, actions) = step(state, Fact::RevokeFailed(Projection::Dma)).unwrap();
+        assert_eq!(state, RetireState::RolledBack { target });
+        assert_eq!(
+            actions,
+            vec![
+                Action::Restore(Projection::Kvm),
+                Action::Restore(Projection::VhostUser),
+                Action::RepublishWith(target),
+                Action::ReplyRejected,
+            ]
+        );
+    }
+
+    fn proj_subset_strategy() -> impl Strategy<Value = BTreeSet<Projection>> {
+        (
+            proptest::bool::ANY,
+            proptest::bool::ANY,
+            proptest::bool::ANY,
+        )
+            .prop_map(|(k, d, v)| {
+                let mut set = BTreeSet::new();
+                if k {
+                    set.insert(Projection::Kvm);
+                }
+                if d {
+                    set.insert(Projection::Dma);
+                }
+                if v {
+                    set.insert(Projection::VhostUser);
+                }
+                set
+            })
+    }
+
+    fn proj_strategy() -> impl Strategy<Value = Projection> {
+        prop_oneof![
+            Just(Projection::Kvm),
+            Just(Projection::Dma),
+            Just(Projection::VhostUser),
+        ]
+    }
+
+    fn fact_strategy() -> impl Strategy<Value = Fact> {
+        prop_oneof![
+            proj_strategy().prop_map(Fact::Revoked),
+            proj_strategy().prop_map(Fact::RevokeFailed),
+            Just(Fact::GracePeriodPassed),
+            Just(Fact::LeasesDrained),
+            Just(Fact::Abort),
+            Just(Fact::Discarded),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn random_fact_sequences_preserve_commit_and_rollback_invariants(
+            projs in proj_subset_strategy(),
+            facts in vec(fact_strategy(), 0..32),
+        ) {
+            let target = sample_target();
+            let (mut state, _) = begin(RetireRequest {
+                target,
+                projections: projs.clone(),
+                on_violation: OnViolation::Trap,
+            });
+
+            let mut accepted_revoked = BTreeSet::new();
+            let mut grace_step: Option<usize> = None;
+            let mut leases_step: Option<usize> = None;
+            let mut commit_count = 0usize;
+            let mut step_idx = 0usize;
+
+            for fact in facts {
+                if let Ok((next, actions)) = step(state.clone(), fact) {
+                    step_idx += 1;
+                    match fact {
+                        Fact::Revoked(p) => {
+                            accepted_revoked.insert(p);
+                        }
+                        Fact::GracePeriodPassed => {
+                            grace_step = Some(step_idx);
+                        }
+                        Fact::LeasesDrained => {
+                            leases_step = Some(step_idx);
+                        }
+                        _ => {}
+                    }
+
+                    let had_commit_before = commit_count > 0;
+                    for &action in &actions {
+                        if matches!(action, Action::CommitDiscard(_)) {
+                            commit_count += 1;
+                            // (a) Before CommitDiscard: all projections revoked, and grace < leases.
+                            prop_assert_eq!(&accepted_revoked, &projs);
+                            prop_assert!(grace_step.is_some());
+                            prop_assert!(leases_step.is_some());
+                            prop_assert!(grace_step.unwrap() < leases_step.unwrap());
+                        }
+                        if had_commit_before {
+                            // (b) Never roll back after CommitDiscard.
+                            prop_assert!(!matches!(
+                                action,
+                                Action::Restore(_) | Action::RepublishWith(_) | Action::ReplyRejected
+                            ));
+                        }
+                    }
+
+                    if matches!(next, RetireState::RolledBack { .. }) {
+                        // (c) Rollback restores the exact set of already-revoked projections in order (R2).
+                        let restored: Vec<Projection> = actions
+                            .iter()
+                            .filter_map(|a| match *a {
+                                Action::Restore(p) => Some(p),
+                                _ => None,
+                            })
+                            .collect();
+                        let expected: Vec<Projection> = accepted_revoked.iter().copied().collect();
+                        prop_assert_eq!(&restored, &expected);
+                        prop_assert_eq!(actions.len(), expected.len() + 2);
+                        prop_assert_eq!(actions[expected.len()], Action::RepublishWith(target));
+                        prop_assert_eq!(actions[expected.len() + 1], Action::ReplyRejected);
+                    }
+
+                    state = next;
+                }
+            }
+
+            prop_assert!(commit_count <= 1);
+        }
+
+        #[test]
+        fn any_valid_interleaving_reaches_completed(
+            projs_and_order in proj_subset_strategy().prop_flat_map(|projs| {
+                let mut events: Vec<Fact> = projs.iter().copied().map(Fact::Revoked).collect();
+                events.push(Fact::GracePeriodPassed);
+                events.push(Fact::LeasesDrained);
+                (Just(projs), Just(events).prop_shuffle())
+            })
+        ) {
+            let (projs, mut events) = projs_and_order;
+            // Enforce GracePeriodPassed precedes LeasesDrained while preserving all other interleavings.
+            let g_pos = events.iter().position(|&f| f == Fact::GracePeriodPassed).unwrap();
+            let l_pos = events.iter().position(|&f| f == Fact::LeasesDrained).unwrap();
+            if g_pos > l_pos {
+                events.swap(g_pos, l_pos);
+            }
+            events.push(Fact::Discarded);
+
+            let target = sample_target();
+            let (mut state, _) = begin(RetireRequest {
+                target,
+                projections: projs,
+                on_violation: OnViolation::Trap,
+            });
+            let mut last_action = None;
+            for fact in events {
+                let (next, actions) = step(state, fact).unwrap();
+                if let Some(&act) = actions.last() {
+                    last_action = Some(act);
+                }
+                state = next;
+            }
+            prop_assert_eq!(state, RetireState::Completed { target });
+            prop_assert_eq!(last_action, Some(Action::ReplyCompleted));
+        }
+    }
+}
