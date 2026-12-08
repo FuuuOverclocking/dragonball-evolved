@@ -6,6 +6,7 @@ mod map;
 mod pow2;
 mod project;
 mod retire;
+mod validate;
 
 pub use crate::geometry::{
     DEFAULT_SLOT_SIZE, HostGeometry, VirtioMemConfig, VirtioMemConfigError, VirtioMemGeometry,
@@ -24,4 +25,8 @@ pub use crate::project::{
 pub use crate::retire::{
     Action, Fact, GraceProgress, OnViolation, Projection, RetireError, RetireRequest, RetireState,
     RetireStateKind, RetireTarget, begin, step,
+};
+pub use crate::validate::{
+    RestoreValidationError, RestoreValidationInput, ValidatedRestore, VirtioMemRestoreView,
+    validate_restore,
 };
