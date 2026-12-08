@@ -1088,6 +1088,7 @@ dependencies = [
  "libc",
  "linux-loader",
  "logger",
+ "memory",
  "oneshot",
  "primitive",
  "rustix",
