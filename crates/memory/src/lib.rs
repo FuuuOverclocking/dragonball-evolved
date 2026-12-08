@@ -5,6 +5,7 @@ mod id;
 mod map;
 mod pow2;
 mod project;
+mod retire;
 
 pub use crate::geometry::{
     DEFAULT_SLOT_SIZE, HostGeometry, VirtioMemConfig, VirtioMemConfigError, VirtioMemGeometry,
@@ -19,4 +20,8 @@ pub use crate::pow2::{InvalidPow2Error, Pow2};
 pub use crate::project::{
     ApplyError, MemslotDiff, MemslotSpec, MemslotTable, apply_memslot_diff, diff_memslots,
     project_memslots,
+};
+pub use crate::retire::{
+    Action, Fact, GraceProgress, OnViolation, Projection, RetireError, RetireRequest, RetireState,
+    RetireStateKind, RetireTarget, begin, step,
 };
