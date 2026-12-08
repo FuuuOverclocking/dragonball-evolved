@@ -5,6 +5,7 @@ mod dirty;
 mod geometry;
 mod host;
 mod id;
+mod lease;
 mod map;
 mod pow2;
 mod project;
@@ -21,6 +22,10 @@ pub use crate::geometry::{
 };
 pub use crate::host::HostMemory;
 pub use crate::id::{BackingId, RegionId};
+pub use crate::lease::{
+    GuestReadLease, GuestWriteLease, LeaseCounter, LeaseCounterRef, LeaseTable, LeasesDrained,
+    RawSegment, observe_leases_drained,
+};
 pub use crate::map::{
     ArchReserveKind, BackingKind, BackingSpec, GpaEntry, MapError, MemoryAccess, MemoryMap,
     RegionKind, RegionRecord, SlotOwner,
