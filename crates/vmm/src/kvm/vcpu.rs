@@ -1,4 +1,8 @@
-use kvm_bindings::{CpuId, Msrs, kvm_fpu, kvm_lapic_state, kvm_mp_state, kvm_regs, kvm_sregs};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use kvm_bindings::{
+    CpuId, Msrs, kvm_fpu, kvm_lapic_state, kvm_mp_state, kvm_regs, kvm_run, kvm_sregs,
+};
 use kvm_ioctls::VcpuFd;
 use primitive::{Gpa, PioPort, VcpuId};
 
@@ -32,6 +36,9 @@ pub(crate) enum VcpuExit<'a> {
         addr: Gpa,
         data: &'a [u8],
     },
+    /// `KVM_RUN` returned `EINTR` because a kick (or another signal) arrived; callers must
+    /// re-check their pending requests on every `Interrupted` (see `kick` module docs).
+    Interrupted,
     Hlt,
     Shutdown,
     SystemEvent {
@@ -56,8 +63,30 @@ impl KvmVcpu {
         self.id
     }
 
+    /// Returns a pointer to `kvm_run.immediate_exit` viewed as an [`AtomicU8`].
+    ///
+    /// The pointer stays valid for the lifetime of this `KvmVcpu` because `VcpuFd` keeps its
+    /// `kvm_run` mmap at a fixed address until dropped.
+    pub(super) fn immediate_exit_ptr(&mut self) -> *const AtomicU8 {
+        let run: *mut kvm_run = self.fd.get_kvm_run();
+        // SAFETY: `run` points to the live `kvm_run` mmap; `&raw mut` creates no reference, and
+        // `AtomicU8` has the same size and alignment as `u8`.
+        unsafe { (&raw mut (*run).immediate_exit).cast::<AtomicU8>() }
+    }
+
     pub(crate) fn run(&mut self) -> Result<VcpuExit<'_>, KvmError> {
-        let exit = self.fd.run().map_err(kvm_op(KvmOp::Run))?;
+        let immediate_exit = self.immediate_exit_ptr();
+        let exit = match self.fd.run() {
+            Ok(exit) => exit,
+            Err(err) if err.errno() == libc::EINTR => {
+                // SAFETY: `immediate_exit` points to `kvm_run.immediate_exit` for this live
+                // `VcpuFd`. Clearing only on `EINTR` (never on normal exits) ensures a kick
+                // arriving while the vCPU is in userspace is not lost before the next `KVM_RUN`.
+                unsafe { (*immediate_exit).store(0, Ordering::Relaxed) };
+                return Ok(VcpuExit::Interrupted);
+            }
+            Err(err) => return Err(kvm_op(KvmOp::Run)(err)),
+        };
         Ok(match exit {
             kvm_ioctls::VcpuExit::IoIn(port, data) => VcpuExit::IoIn {
                 port: PioPort::new(port),
@@ -149,7 +178,7 @@ impl KvmVcpu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use primitive::{Gpa, GpaRange, MemslotId, PioPort, VcpuId};
 
     use super::{KvmVcpu, VcpuExit};
@@ -159,7 +188,7 @@ mod tests {
 
     fn assert_send<T: Send>() {}
 
-    fn setup_real_mode_vcpu(code: &[u8]) -> (KvmVm, TestPage, KvmVcpu) {
+    pub(in crate::kvm) fn setup_real_mode_vcpu(code: &[u8]) -> (KvmVm, TestPage, KvmVcpu) {
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let vm = KvmVm::create(&ctx).unwrap();
         let mut page = TestPage::alloc_page();

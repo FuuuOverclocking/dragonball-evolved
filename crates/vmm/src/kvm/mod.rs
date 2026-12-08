@@ -6,6 +6,7 @@
 mod capability;
 mod context;
 mod error;
+mod kick;
 mod vcpu;
 mod vm;
 
@@ -15,6 +16,11 @@ pub use self::context::KvmContext;
     reason = "wired into machine/ and vcpu/ in upcoming work"
 )]
 pub(crate) use self::error::{KvmError, KvmOp};
+#[allow(
+    unused_imports,
+    reason = "wired into machine/ and vcpu/ in upcoming work"
+)]
+pub(crate) use self::kick::{BoundVcpu, KickError, KickSignal, VcpuKicker};
 #[allow(
     unused_imports,
     reason = "wired into machine/ and vcpu/ in upcoming work"
