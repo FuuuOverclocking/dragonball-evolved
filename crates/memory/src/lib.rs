@@ -6,6 +6,7 @@ mod id;
 mod map;
 mod pow2;
 mod project;
+mod reservation;
 mod retire;
 mod validate;
 
@@ -24,6 +25,7 @@ pub use crate::project::{
     ApplyError, MemslotDiff, MemslotSpec, MemslotTable, apply_memslot_diff, diff_memslots,
     project_memslots,
 };
+pub use crate::reservation::Reservation;
 pub use crate::retire::{
     Action, Fact, GraceProgress, OnViolation, Projection, RetireError, RetireRequest, RetireState,
     RetireStateKind, RetireTarget, begin, step,
