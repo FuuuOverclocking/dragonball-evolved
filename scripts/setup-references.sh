@@ -1,6 +1,6 @@
 #!/bin/bash
 # 在工作区根目录下准备只读参考资料：
-# .references/{firecracker,cloud-hypervisor,qemu,linux,specs/,specs-pdf-to-txt/,rustguide.md}。
+# .references/{firecracker,cloud-hypervisor,crosvm,qemu,linux,specs/,specs-pdf-to-txt/,rustguide.md}。
 # 已存在的条目跳过；要刷新某项，删除对应目录或文件后重跑。
 
 set -uo pipefail
@@ -70,6 +70,7 @@ pdf_to_txt() {
 
 run clone firecracker https://github.com/firecracker-microvm/firecracker.git
 run clone cloud-hypervisor https://github.com/cloud-hypervisor/cloud-hypervisor.git
+run clone crosvm https://github.com/google/crosvm.git
 run clone qemu https://gitlab.com/qemu-project/qemu.git
 run clone linux https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
 

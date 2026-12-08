@@ -2,7 +2,7 @@
 
 Dragonball 开源版本的 Rust 重构. 当前正在实现基线 (`docs/scope.md`).
 
-参考实现 (Firecracker, Cloud Hypervisor, QEMU, Linux), 规范与 Google Rust 风格指南 (`.references/rustguide.md`) 在 `.references/`, 由 `scripts/setup-references.sh` 准备, 只读.
+参考实现 (Firecracker, Cloud Hypervisor, crosvm, QEMU, Linux), 规范与 Google Rust 风格指南 (`.references/rustguide.md`) 在 `.references/`, 由 `scripts/setup-references.sh` 准备, 只读.
 
 ## 语言
 
