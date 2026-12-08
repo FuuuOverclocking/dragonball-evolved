@@ -13,6 +13,7 @@ mod qsbr;
 mod reservation;
 mod retire;
 mod validate;
+mod view;
 
 pub use crate::backing::{SealedMemfd, ShellError, host_page_size};
 pub use crate::dirty::DirtyBitmap;
@@ -46,4 +47,7 @@ pub use crate::retire::{
 pub use crate::validate::{
     RestoreValidationError, RestoreValidationInput, ValidatedRestore, VirtioMemRestoreView,
     validate_restore,
+};
+pub use crate::view::{
+    AccessError, RetiredSnapshot, ViewCell, ViewError, ViewGuard, ViewSnapshot, VirtioMemViewInput,
 };

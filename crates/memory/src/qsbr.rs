@@ -160,6 +160,11 @@ impl QsbrDomain {
         self.slots.len()
     }
 
+    /// Returns the current global epoch.
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.global.load(Ordering::Acquire)
+    }
+
     /// Claims a free reader slot for the calling thread. The returned [`QsbrReader`] starts in the
     /// offline state.
     pub fn register(self: &Arc<Self>) -> Result<QsbrReader, QsbrError> {
