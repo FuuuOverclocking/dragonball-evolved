@@ -254,3 +254,195 @@ impl HostMemory {
         memfd.punch_hole(offset, len)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU64;
+
+    use primitive::{Gpa, GpaRange, MemslotId};
+    use rustix::io::pread;
+
+    use super::HostMemory;
+    use crate::backing::{ShellError, host_page_size};
+    use crate::id::{BackingId, RegionId};
+    use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
+    use crate::project::project_memslots;
+
+    #[test]
+    fn realize_write_hva_matches_pread_and_punch_hole_zeroes() {
+        let page = host_page_size();
+        let p = page.get();
+        let backing_id = BackingId::new(0);
+        let ram_id = RegionId::new(1);
+        let pmem_id = RegionId::new(2);
+
+        let ram_range = GpaRange::from_start_len(Gpa::new(2 * p), 4 * p).unwrap();
+        let pmem_range = GpaRange::from_start_len(Gpa::new(8 * p), 2 * p).unwrap();
+
+        let map = MemoryMap::new()
+            .add_backing(
+                backing_id,
+                BackingSpec {
+                    size: 8 * p,
+                    page_size: page,
+                    kind: BackingKind::SealedMemfd,
+                },
+            )
+            .unwrap()
+            .add_region(
+                ram_range,
+                RegionRecord {
+                    id: ram_id,
+                    kind: RegionKind::Ram,
+                    backing: backing_id,
+                    backing_offset: 0,
+                    access: MemoryAccess::ReadWrite,
+                },
+            )
+            .unwrap()
+            .add_region(
+                pmem_range,
+                RegionRecord {
+                    id: pmem_id,
+                    kind: RegionKind::Pmem,
+                    backing: backing_id,
+                    backing_offset: 4 * p,
+                    access: MemoryAccess::ReadWrite,
+                },
+            )
+            .unwrap();
+        let (map, slot0) = map
+            .attach_region_slot(ram_id, MemslotId::new(0)..=MemslotId::new(7))
+            .unwrap();
+
+        let mut host = HostMemory::new(16 * p).unwrap();
+        host.realize(&map).unwrap();
+        assert!(host.is_mapped(ram_id));
+        assert!(host.is_mapped(pmem_id));
+
+        // Check memslot_host_addr matches HVA.
+        let table = project_memslots(&map);
+        let spec = table.get(&slot0).unwrap();
+        let slot_hva = host.memslot_host_addr(spec).unwrap();
+        assert_eq!(slot_hva, host.hva(ram_range.start()).unwrap());
+
+        // Write via HVA and verify pread from the underlying SealedMemfd observes the same bytes.
+        let target_hva = host.hva(Gpa::new(2 * p + 0x40)).unwrap();
+        let magic: u32 = 0xcafe_babe;
+        // SAFETY: `2 * p + 0x40..+4` lies inside the mapped ReadWrite RAM region.
+        unsafe {
+            target_hva.as_ptr().cast::<u32>().write_volatile(magic);
+        }
+
+        let memfd = host.backing(backing_id).unwrap();
+        let mut buf = [0_u8; 4];
+        assert_eq!(pread(memfd.fd(), &mut buf[..], 0x40).unwrap(), 4);
+        assert_eq!(u32::from_le_bytes(buf), magic);
+        assert!(memfd.allocated_bytes().unwrap() >= p);
+
+        // Punch hole releases pages and zeroes the HVA view in place.
+        host.punch_hole(backing_id, 0, 4 * p).unwrap();
+        assert_eq!(memfd.allocated_bytes().unwrap(), 0);
+        // SAFETY: `MAP_SHARED` `memfd` remains mapped after `PUNCH_HOLE` and reads back zero.
+        let after = unsafe { target_hva.as_ptr().cast::<u32>().read_volatile() };
+        assert_eq!(after, 0);
+
+        // Runtime unmap of RAM is forbidden; reclaim punches holes instead.
+        // SAFETY: Testing rejection path; no unmap occurs for `Ram`.
+        let res = unsafe { host.unmap_region(ram_id) };
+        assert!(matches!(res, Err(ShellError::RamUnmapForbidden(id)) if id == ram_id));
+        assert!(host.is_mapped(ram_id));
+
+        // Non-RAM `Pmem` can be unmapped back to PROT_NONE; `hva` still resolves in reservation,
+        // `is_mapped` becomes false, and we must not dereference the PROT_NONE address.
+        // SAFETY: No concurrent readers or external projections exist in this unit test.
+        unsafe { host.unmap_region(pmem_id) }.unwrap();
+        assert!(!host.is_mapped(pmem_id));
+        assert!(host.hva(pmem_range.start()).is_some());
+    }
+
+    #[test]
+    fn rejects_unsupported_backing_and_ram_like_unmaps() {
+        let page = host_page_size();
+        let p = page.get();
+        let mut host = HostMemory::new(16 * p).unwrap();
+
+        assert!(matches!(
+            host.create_backing(
+                BackingId::new(0),
+                &BackingSpec {
+                    size: p,
+                    page_size: page,
+                    kind: BackingKind::File,
+                },
+                c"file",
+            ),
+            Err(ShellError::Unsupported(_))
+        ));
+
+        let double_page = crate::pow2::Pow2::new(2 * p).unwrap();
+        assert!(matches!(
+            host.create_backing(
+                BackingId::new(0),
+                &BackingSpec {
+                    size: 2 * p,
+                    page_size: double_page,
+                    kind: BackingKind::SealedMemfd,
+                },
+                c"huge",
+            ),
+            Err(ShellError::Unsupported(_))
+        ));
+
+        host.create_backing(
+            BackingId::new(0),
+            &BackingSpec {
+                size: 4 * p,
+                page_size: page,
+                kind: BackingKind::SealedMemfd,
+            },
+            c"ram",
+        )
+        .unwrap();
+
+        let dimm_id = RegionId::new(10);
+        let vmem_id = RegionId::new(11);
+        host.map_region(
+            GpaRange::from_start_len(Gpa::new(0), 2 * p).unwrap(),
+            &RegionRecord {
+                id: dimm_id,
+                kind: RegionKind::Dimm,
+                backing: BackingId::new(0),
+                backing_offset: 0,
+                access: MemoryAccess::ReadWrite,
+            },
+        )
+        .unwrap();
+        host.map_region(
+            GpaRange::from_start_len(Gpa::new(2 * p), 2 * p).unwrap(),
+            &RegionRecord {
+                id: vmem_id,
+                kind: RegionKind::VirtioMem {
+                    slot_size: NonZeroU64::new(2 * p).unwrap(),
+                },
+                backing: BackingId::new(0),
+                backing_offset: 2 * p,
+                access: MemoryAccess::ReadWrite,
+            },
+        )
+        .unwrap();
+
+        // SAFETY: Rejected with `RamUnmapForbidden` before touching mappings.
+        let dimm_res = unsafe { host.unmap_region(dimm_id) };
+        assert!(matches!(
+            dimm_res,
+            Err(ShellError::RamUnmapForbidden(id)) if id == dimm_id
+        ));
+        // SAFETY: Rejected with `RamUnmapForbidden` before touching mappings.
+        let vmem_res = unsafe { host.unmap_region(vmem_id) };
+        assert!(matches!(
+            vmem_res,
+            Err(ShellError::RamUnmapForbidden(id)) if id == vmem_id
+        ));
+    }
+}
