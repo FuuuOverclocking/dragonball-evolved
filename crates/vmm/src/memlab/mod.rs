@@ -9,6 +9,7 @@
 mod backing;
 mod guest;
 mod interp;
+mod qsbr;
 mod s1_static_layout;
 mod s4_replace_slot;
 mod s6_discard;
