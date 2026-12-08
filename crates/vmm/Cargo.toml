@@ -24,4 +24,5 @@ vm-superio.workspace = true
 vmm-sys-util.workspace = true
 
 [dev-dependencies]
+arc-swap.workspace = true
 iced-x86.workspace = true

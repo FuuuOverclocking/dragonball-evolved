@@ -1069,6 +1069,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "api",
+ "arc-swap",
  "displaydoc",
  "iced-x86",
  "kvm-bindings",
