@@ -15,14 +15,16 @@ logger-backend = { path = "crates/logger-backend" }
 primitive = { path = "crates/primitive" }
 vmm = { path = "crates/vmm" }
 
-anyhow = "1.0.104"
-clap = "4.6.7"
+anyhow = "1.0.105"
+clap = "4.6.10"
 displaydoc = "0.2.7"
 heck = "0.5.0"
 kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25.1"
 libc = "0.2.191"
-linux-loader = { version = "0.14.0", default-features = false, features = ["elf"] }
+linux-loader = { version = "0.14.0", default-features = false, features = [
+    "elf",
+] }
 log = { version = "0.4.35", features = ["serde", "std"] }
 names = { version = "0.14.0", default-features = false }
 oneshot = { version = "0.2.1", features = ["std", "async"] }
@@ -50,7 +52,7 @@ tokio = { version = "1.54.1", features = [
     "sync",
     "time",
 ] }
-toml = "1.1.8"
+toml = "1.2.3"
 virtio-queue = "0.18.0"
 vm-memory = { version = "0.18.0", features = [
     "backend-atomic",
