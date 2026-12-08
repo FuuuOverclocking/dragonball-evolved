@@ -540,3 +540,308 @@ impl<'r> ViewGuard<'r> {
         Ok(pieces)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU64;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use primitive::{Gpa, GpaRange};
+
+    use super::{AccessError, ViewCell, ViewError, ViewSnapshot, VirtioMemViewInput};
+    use crate::backing::host_page_size;
+    use crate::dirty::DirtyBitmap;
+    use crate::host::HostMemory;
+    use crate::id::{BackingId, RegionId};
+    use crate::lease::{LeaseTable, observe_leases_drained};
+    use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
+    use crate::pow2::Pow2;
+    use crate::qsbr::QsbrDomain;
+
+    #[test]
+    fn cross_region_rw_permissions_dirty_unplugged_and_cross_block_leases() {
+        let page = host_page_size();
+        let p = page.get();
+        let block_size = Pow2::new(2 * p).unwrap();
+
+        let b0 = BackingId::new(0);
+        let ram_id = RegionId::new(1);
+        let ro_id = RegionId::new(2);
+        let vmem_id = RegionId::new(3);
+
+        let ram_range = GpaRange::from_start_len(Gpa::new(0), 2 * p).unwrap();
+        let ro_range = GpaRange::from_start_len(Gpa::new(2 * p), 2 * p).unwrap();
+        // VirtioMem: 3 blocks of 2*p each (6*p total), placed at [6*p, 12*p).
+        let vmem_range = GpaRange::from_start_len(Gpa::new(6 * p), 6 * p).unwrap();
+
+        let map = MemoryMap::new()
+            .add_backing(
+                b0,
+                BackingSpec {
+                    size: 10 * p,
+                    page_size: page,
+                    kind: BackingKind::SealedMemfd,
+                },
+            )
+            .unwrap()
+            .add_region(
+                ram_range,
+                RegionRecord {
+                    id: ram_id,
+                    kind: RegionKind::Ram,
+                    backing: b0,
+                    backing_offset: 0,
+                    access: MemoryAccess::ReadWrite,
+                },
+            )
+            .unwrap()
+            .add_region(
+                ro_range,
+                RegionRecord {
+                    id: ro_id,
+                    kind: RegionKind::Firmware,
+                    backing: b0,
+                    backing_offset: 2 * p,
+                    access: MemoryAccess::ReadOnly,
+                },
+            )
+            .unwrap()
+            .add_region(
+                vmem_range,
+                RegionRecord {
+                    id: vmem_id,
+                    kind: RegionKind::VirtioMem {
+                        slot_size: NonZeroU64::new(6 * p).unwrap(),
+                    },
+                    backing: b0,
+                    backing_offset: 4 * p,
+                    access: MemoryAccess::ReadWrite,
+                },
+            )
+            .unwrap();
+
+        let mut host = HostMemory::new(16 * p).unwrap();
+        host.realize(&map).unwrap();
+
+        // Missing VirtioMem input is rejected.
+        let mut leases = LeaseTable::new();
+        let dirty = BTreeMap::new();
+        let hidden = BTreeSet::new();
+        assert_eq!(
+            ViewSnapshot::build(1, &map, &host, &[], &hidden, &mut leases, &dirty).unwrap_err(),
+            ViewError::MissingVirtioMemInput(vmem_id)
+        );
+
+        let ram_bm = Arc::new(DirtyBitmap::new(2 * p, page));
+        ram_bm.enable();
+        let vmem_bm = Arc::new(DirtyBitmap::new(6 * p, page));
+        vmem_bm.enable();
+        let mut dirty = BTreeMap::new();
+        dirty.insert(ram_id, Arc::clone(&ram_bm));
+        dirty.insert(vmem_id, Arc::clone(&vmem_bm));
+
+        // Blocks 0 and 1 plugged, block 2 unplugged.
+        let plugged = [true, true, false];
+        let vmem_input = [VirtioMemViewInput {
+            region: vmem_id,
+            block_size,
+            plugged: &plugged,
+        }];
+        let snap =
+            ViewSnapshot::build(1, &map, &host, &vmem_input, &hidden, &mut leases, &dirty).unwrap();
+        assert_eq!(snap.version(), 1);
+        assert_eq!(snap.region_count(), 3);
+
+        let domain = Arc::new(QsbrDomain::new(2));
+        let cell = ViewCell::new(Box::new(snap));
+        let mut reader = domain.register().unwrap().online();
+
+        {
+            let guard = reader.view(&cell);
+            assert_eq!(guard.version(), 1);
+
+            // Write near the end of RAM, then read across the RAM -> ReadOnly Firmware boundary.
+            let payload = [0x11_u8, 0x22, 0x33, 0x44];
+            guard.write(Gpa::new(2 * p - 4), &payload).unwrap();
+            assert_eq!(ram_bm.take(), vec![0b10]);
+
+            // Cross-region read from RAM into ReadOnly Firmware succeeds.
+            let mut buf = [0xaa_u8; 8];
+            guard.read(Gpa::new(2 * p - 4), &mut buf).unwrap();
+            assert_eq!(&buf[0..4], &payload);
+            assert_eq!(&buf[4..8], &[0, 0, 0, 0]);
+
+            // Cross-region write into ReadOnly Firmware fails without modifying RAM.
+            assert_eq!(
+                guard.write(Gpa::new(2 * p - 2), &[0xff; 4]),
+                Err(AccessError::ReadOnly(Gpa::new(2 * p)))
+            );
+            let mut verify = [0_u8; 4];
+            guard.read(Gpa::new(2 * p - 4), &mut verify).unwrap();
+            assert_eq!(verify, payload);
+            assert_eq!(ram_bm.take(), vec![0]);
+
+            // Unmapped hole between Firmware [2p, 4p) and VirtioMem [6p, 12p).
+            assert_eq!(
+                guard.read(Gpa::new(4 * p), &mut verify),
+                Err(AccessError::Unmapped(Gpa::new(4 * p)))
+            );
+
+            // Unplugged VirtioMem block 2 at [10p, 12p).
+            assert_eq!(
+                guard.read(Gpa::new(10 * p), &mut verify),
+                Err(AccessError::Unplugged {
+                    region: vmem_id,
+                    gpa: Gpa::new(10 * p),
+                })
+            );
+
+            // Static RAM lease holds zero counted tokens.
+            let static_lease = guard.lease_read(&[(Gpa::new(0), 64)]).unwrap();
+            assert_eq!(static_lease.token_count(), 0);
+            drop(static_lease);
+
+            // Cross-block VirtioMem write lease spanning block 0 and block 1 (plus a duplicate
+            // segment in block 0) increments both block counters once each.
+            let c0 = leases.get(vmem_id, Some(0)).unwrap();
+            let c1 = leases.get(vmem_id, Some(1)).unwrap();
+            let c2 = leases.get(vmem_id, Some(2)).unwrap();
+            assert_eq!(c0.count(), 0);
+            assert_eq!(c1.count(), 0);
+
+            let lease = guard
+                .lease_write(&[(Gpa::new(8 * p - 16), 32), (Gpa::new(6 * p), 16)])
+                .unwrap();
+            assert_eq!(lease.segments().len(), 3);
+            assert_eq!(lease.token_count(), 2);
+            assert_eq!(c0.count(), 1);
+            assert_eq!(c1.count(), 1);
+            assert_eq!(c2.count(), 0);
+
+            // Write 24 bytes through segments (16 in block 0 last page, 8 in block 1 first page).
+            let segs = lease.segments();
+            assert_eq!(segs[0].len, 16);
+            assert_eq!(segs[1].len, 16);
+            // SAFETY: Segments point into valid writable plugged VirtioMem pages under this lease.
+            unsafe {
+                segs[0].ptr.as_ptr().write_volatile(0x7a);
+                segs[1].ptr.as_ptr().write_volatile(0x7b);
+            }
+            lease.finish(24);
+            assert_eq!(c0.count(), 0);
+            assert_eq!(c1.count(), 0);
+            // Block 0 page 1 (bit 1) and block 1 page 2 (bit 2) are dirty; block 0 page 0 (bit 0)
+            // was not reached by `bytes_written = 24`.
+            assert_eq!(vmem_bm.take(), vec![0b0110]);
+        }
+
+        // RetiredSnapshot::free rejects stale grace proof and accepts a fresh post-publish proof.
+        let stale_ticket = domain.start_grace();
+        reader.quiescent();
+        let stale_proof = domain.poll(&stale_ticket).unwrap();
+
+        let next_snap =
+            ViewSnapshot::build(2, &map, &host, &vmem_input, &hidden, &mut leases, &dirty).unwrap();
+        let retired = cell.publish(&domain, Box::new(next_snap));
+
+        // Stale proof was started before publish -> rejected.
+        let retired = retired
+            .free(&stale_proof)
+            .expect_err("stale grace proof must not free newly retired snapshot");
+
+        // Fresh grace period started after publish -> accepted.
+        let fresh_ticket = domain.start_grace();
+        assert!(domain.poll(&fresh_ticket).is_err());
+        reader.quiescent();
+        let fresh_proof = domain.poll(&fresh_ticket).unwrap();
+
+        // Check observe_leases_drained with a live lease vs dropped lease.
+        let c0 = leases.get(vmem_id, Some(0)).unwrap();
+        let live_lease = {
+            let guard = reader.view(&cell);
+            guard.lease_read(&[(Gpa::new(6 * p), 16)]).unwrap()
+        };
+        assert!(observe_leases_drained(&fresh_proof, std::slice::from_ref(&c0)).is_none());
+        drop(live_lease);
+        assert!(observe_leases_drained(&fresh_proof, std::slice::from_ref(&c0)).is_some());
+
+        retired.free(&fresh_proof).unwrap();
+    }
+
+    #[test]
+    fn counted_region_leases_and_hidden_exclusion() {
+        let page = host_page_size();
+        let p = page.get();
+
+        let b0 = BackingId::new(0);
+        let pmem_id = RegionId::new(10);
+        let pmem_range = GpaRange::from_start_len(Gpa::new(0), 2 * p).unwrap();
+
+        let map = MemoryMap::new()
+            .add_backing(
+                b0,
+                BackingSpec {
+                    size: 2 * p,
+                    page_size: page,
+                    kind: BackingKind::SealedMemfd,
+                },
+            )
+            .unwrap()
+            .add_region(
+                pmem_range,
+                RegionRecord {
+                    id: pmem_id,
+                    kind: RegionKind::Pmem,
+                    backing: b0,
+                    backing_offset: 0,
+                    access: MemoryAccess::ReadWrite,
+                },
+            )
+            .unwrap();
+
+        let mut host = HostMemory::new(8 * p).unwrap();
+        host.realize(&map).unwrap();
+
+        let mut leases = LeaseTable::new();
+        let dirty = BTreeMap::new();
+        let hidden = BTreeSet::new();
+
+        let snap1 = ViewSnapshot::build(1, &map, &host, &[], &hidden, &mut leases, &dirty).unwrap();
+        let pmem_counter = leases.get(pmem_id, None).unwrap();
+        let domain = Arc::new(QsbrDomain::new(1));
+        let cell = ViewCell::new(Box::new(snap1));
+        let mut reader = domain.register().unwrap().online();
+
+        let lease = {
+            let guard = reader.view(&cell);
+            guard
+                .lease_read(&[(Gpa::new(0), 8), (Gpa::new(p), 8)])
+                .unwrap()
+        };
+        // Two segments in the same Pmem region deduplicate to a single lease token.
+        assert_eq!(lease.segments().len(), 2);
+        assert_eq!(lease.token_count(), 1);
+        assert_eq!(pmem_counter.count(), 1);
+        drop(lease);
+        assert_eq!(pmem_counter.count(), 0);
+
+        // Hiding `pmem_id` excludes it from the newly published snapshot.
+        let mut hidden = BTreeSet::new();
+        hidden.insert(pmem_id);
+        let snap2 = ViewSnapshot::build(2, &map, &host, &[], &hidden, &mut leases, &dirty).unwrap();
+        assert_eq!(snap2.region_count(), 0);
+        let retired = cell.publish(&domain, Box::new(snap2));
+        let ticket = domain.start_grace();
+        reader.quiescent();
+        let proof = domain.poll(&ticket).unwrap();
+        retired.free(&proof).unwrap();
+
+        let mut buf = [0_u8; 4];
+        let guard = reader.view(&cell);
+        assert_eq!(
+            guard.read(Gpa::new(0), &mut buf),
+            Err(AccessError::Unmapped(Gpa::new(0)))
+        );
+    }
+}
