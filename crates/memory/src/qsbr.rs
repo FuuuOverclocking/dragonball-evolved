@@ -315,3 +315,167 @@ impl Drop for OnlineReader {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{Lagging, QsbrDomain, QsbrError};
+
+    #[test]
+    fn poll_succeeds_when_all_readers_offline() {
+        let domain = Arc::new(QsbrDomain::new(4));
+        let _r0 = domain.register().unwrap();
+        let _r1 = domain.register().unwrap();
+        let ticket = domain.start_grace();
+        let proof = domain.poll(&ticket).unwrap();
+        assert_eq!(proof.target(), ticket.target());
+    }
+
+    #[test]
+    fn poll_reports_lagging_online_reader_until_quiescent() {
+        let domain = Arc::new(QsbrDomain::new(4));
+        let mut r0 = domain.register().unwrap().online();
+        let mut r1 = domain.register().unwrap().online();
+
+        let ticket = domain.start_grace();
+        assert_eq!(
+            domain.poll(&ticket),
+            Err(Lagging(vec![r0.index(), r1.index()]))
+        );
+
+        r0.quiescent();
+        assert_eq!(domain.poll(&ticket), Err(Lagging(vec![r1.index()])));
+
+        r1.quiescent();
+        let proof = domain.poll(&ticket).unwrap();
+        assert_eq!(proof.target(), ticket.target());
+    }
+
+    #[test]
+    fn dropped_slot_can_be_reclaimed_and_exhaustion_is_reported() {
+        let domain = Arc::new(QsbrDomain::new(1));
+        let r0 = domain.register().unwrap().online();
+        let first_idx = r0.index();
+        assert_eq!(
+            domain.register().unwrap_err(),
+            QsbrError::Exhausted { capacity: 1 }
+        );
+
+        let ticket = domain.start_grace();
+        assert_eq!(domain.poll(&ticket), Err(Lagging(vec![first_idx])));
+
+        drop(r0);
+        assert!(domain.poll(&ticket).is_ok());
+
+        let r1 = domain.register().unwrap();
+        assert_eq!(r1.index(), first_idx);
+        assert!(domain.poll(&ticket).is_ok());
+    }
+
+    #[test]
+    fn multithreaded_box_publish_poison_and_free_stress() {
+        const READERS: usize = 4;
+        const ROUNDS: u64 = 1_000;
+        const MAGIC: u64 = 0x5a5a_a5a5_1234_5678;
+        const POISON: u64 = 0xdead_dead_dead_dead;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        struct Payload {
+            round: u64,
+            check: u64,
+        }
+
+        impl Payload {
+            fn new(round: u64) -> Box<Self> {
+                Box::new(Self {
+                    round,
+                    check: round ^ MAGIC,
+                })
+            }
+        }
+
+        let domain = Arc::new(QsbrDomain::new(READERS));
+        let cell = AtomicPtr::new(Box::into_raw(Payload::new(0)));
+        let stop = AtomicBool::new(false);
+        let ready = Barrier::new(READERS + 1);
+
+        thread::scope(|s| {
+            for reader_id in 0..READERS {
+                let domain = Arc::clone(&domain);
+                let cell = &cell;
+                let stop = &stop;
+                let ready = &ready;
+                s.spawn(move || {
+                    let mut offline = domain.register().unwrap();
+                    ready.wait();
+
+                    let mut online = offline.online();
+                    let mut iter = 0_u64;
+                    while !stop.load(Ordering::Acquire) {
+                        let ptr = cell.load(Ordering::Acquire);
+                        // SAFETY: `online` is active in `domain`; writer only poisons and frees
+                        // `ptr` after a grace period started strictly after replacing `cell`.
+                        let (round, check) = unsafe { ((*ptr).round, (*ptr).check) };
+                        assert_ne!(round, POISON, "reader {reader_id} observed poisoned round");
+                        assert_ne!(check, POISON, "reader {reader_id} observed poisoned check");
+                        assert_eq!(
+                            round ^ MAGIC,
+                            check,
+                            "reader {reader_id} observed torn payload"
+                        );
+
+                        iter += 1;
+                        if iter.is_multiple_of(32) {
+                            // Exercise the Dekker online()/offline() path under contention.
+                            offline = online.offline();
+                            online = offline.online();
+                        } else {
+                            online.quiescent();
+                        }
+                    }
+                    drop(online);
+                });
+            }
+
+            ready.wait();
+            for round in 1..=ROUNDS {
+                let next = Box::into_raw(Payload::new(round));
+                let old = cell.swap(next, Ordering::AcqRel);
+                let ticket = domain.start_grace();
+
+                let deadline = Instant::now() + TIMEOUT;
+                loop {
+                    match domain.poll(&ticket) {
+                        Ok(_proof) => break,
+                        Err(_) => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for grace period at round {round}"
+                            );
+                            thread::yield_now();
+                        }
+                    }
+                }
+
+                // SAFETY: Grace period passed after `old` was swapped out of `cell`, so no reader
+                // can still dereference `old`. Poison before dropping to catch any use-after-free.
+                unsafe {
+                    (*old).round = POISON;
+                    (*old).check = POISON;
+                    drop(Box::from_raw(old));
+                }
+            }
+            stop.store(true, Ordering::Release);
+        });
+
+        let final_ptr = cell.load(Ordering::Acquire);
+        // SAFETY: All reader threads have joined; free the final published payload.
+        unsafe {
+            drop(Box::from_raw(final_ptr));
+        }
+    }
+}
