@@ -6,16 +6,14 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use primitive::{Gpa, GpaRange};
+use primitive::{Gpa, GpaRange, Pow2, RegionId};
 
 use crate::dirty::DirtyBitmap;
 use crate::host::HostMemory;
-use crate::id::RegionId;
 use crate::lease::{
     DirtySpan, GuestReadLease, GuestWriteLease, LeaseCounterRef, LeaseTable, LeaseToken, RawSegment,
 };
 use crate::map::{MemoryAccess, MemoryMap, RegionKind};
-use crate::pow2::Pow2;
 use crate::qsbr::{GracePeriodPassed, OnlineReader, QsbrDomain};
 
 /// Device-owned `virtio-mem` plugged-block input merged with [`MemoryMap`] when building a
@@ -547,16 +545,14 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
-    use primitive::{Gpa, GpaRange};
+    use primitive::{BackingId, Gpa, GpaRange, Pow2, RegionId};
 
     use super::{AccessError, ViewCell, ViewError, ViewSnapshot, VirtioMemViewInput};
     use crate::backing::host_page_size;
     use crate::dirty::DirtyBitmap;
     use crate::host::HostMemory;
-    use crate::id::{BackingId, RegionId};
     use crate::lease::{LeaseTable, observe_leases_drained};
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
-    use crate::pow2::Pow2;
     use crate::qsbr::QsbrDomain;
 
     #[test]

@@ -10,13 +10,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use memory::{
-    AccessError, Action, BackingId, BackingKind, BackingSpec, DirtyBitmap, Fact, GracePeriodPassed,
+    AccessError, Action, BackingKind, BackingSpec, DirtyBitmap, Fact, GracePeriodPassed,
     GraceTicket, HostMemory, LeaseCounterRef, LeaseTable, MemoryAccess, MemoryMap, OnViolation,
-    Pow2, QsbrDomain, RegionId, RegionKind, RegionRecord, RetireError, RetireRequest, RetireState,
-    RetireTarget, ViewCell, ViewSnapshot, VirtioMemViewInput, begin, host_page_size,
-    observe_leases_drained, step,
+    QsbrDomain, RegionKind, RegionRecord, RetireError, RetireRequest, RetireState, RetireTarget,
+    ViewCell, ViewSnapshot, VirtioMemViewInput, begin, host_page_size, observe_leases_drained,
+    step,
 };
-use primitive::{Gpa, GpaRange};
+use primitive::{BackingId, Gpa, GpaRange, Pow2, RegionId};
 
 const MIB: u64 = 1 << 20;
 const GPA_LIMIT: u64 = 64 * MIB;

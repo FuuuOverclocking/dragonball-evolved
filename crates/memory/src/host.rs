@@ -4,11 +4,10 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::ptr::NonNull;
 
-use primitive::{Gpa, GpaRange};
+use primitive::{BackingId, Gpa, GpaRange, RegionId};
 use rustix::mm::ProtFlags;
 
 use crate::backing::{SealedMemfd, ShellError, host_page_size};
-use crate::id::{BackingId, RegionId};
 use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
 use crate::project::MemslotSpec;
 use crate::reservation::Reservation;
@@ -259,12 +258,11 @@ impl HostMemory {
 mod tests {
     use core::num::NonZeroU64;
 
-    use primitive::{Gpa, GpaRange, MemslotId};
+    use primitive::{BackingId, Gpa, GpaRange, MemslotId, Pow2, RegionId};
     use rustix::io::pread;
 
     use super::HostMemory;
     use crate::backing::{ShellError, host_page_size};
-    use crate::id::{BackingId, RegionId};
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
     use crate::project::project_memslots;
 
@@ -380,7 +378,7 @@ mod tests {
             Err(ShellError::Unsupported(_))
         ));
 
-        let double_page = crate::pow2::Pow2::new(2 * p).unwrap();
+        let double_page = Pow2::new(2 * p).unwrap();
         assert!(matches!(
             host.create_backing(
                 BackingId::new(0),

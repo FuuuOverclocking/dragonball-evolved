@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
+use primitive::{Pow2, RegionId};
+
 use crate::geometry::{
     HostGeometry, VirtioMemConfig, VirtioMemConfigError, validate_virtio_mem_config,
 };
-use crate::id::RegionId;
 use crate::map::{MemoryMap, RegionKind, SlotOwner};
-use crate::pow2::Pow2;
 
 /// Device-side `virtio-mem` state exposed for cross-layer restore validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,14 +232,12 @@ mod tests {
     use core::num::NonZeroU64;
     use std::collections::BTreeSet;
 
-    use primitive::{Gpa, GpaRange, MemslotId};
+    use primitive::{BackingId, Gpa, GpaRange, MemslotId, Pow2, RegionId};
 
     use super::{
         RestoreValidationError, RestoreValidationInput, VirtioMemRestoreView, validate_restore,
     };
-    use crate::id::{BackingId, RegionId};
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
-    use crate::pow2::Pow2;
 
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;

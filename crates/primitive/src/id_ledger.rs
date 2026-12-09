@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::id::{MemslotId, VcpuId};
+use crate::id::{BackingId, MemslotId, RegionId, VcpuId};
 use crate::irq::Gsi;
 
 mod sealed {
@@ -55,6 +55,34 @@ impl Id for Gsi {
 impl sealed::Sealed for VcpuId {}
 
 impl Id for VcpuId {
+    const MAX: Self = Self::new(u32::MAX);
+
+    fn to_u64(self) -> u64 {
+        u64::from(self.raw())
+    }
+
+    fn from_u64(raw: u64) -> Option<Self> {
+        u32::try_from(raw).ok().map(Self::new)
+    }
+}
+
+impl sealed::Sealed for RegionId {}
+
+impl Id for RegionId {
+    const MAX: Self = Self::new(u32::MAX);
+
+    fn to_u64(self) -> u64 {
+        u64::from(self.raw())
+    }
+
+    fn from_u64(raw: u64) -> Option<Self> {
+        u32::try_from(raw).ok().map(Self::new)
+    }
+}
+
+impl sealed::Sealed for BackingId {}
+
+impl Id for BackingId {
     const MAX: Self = Self::new(u32::MAX);
 
     fn to_u64(self) -> u64 {

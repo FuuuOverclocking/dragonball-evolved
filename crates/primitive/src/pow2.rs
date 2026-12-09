@@ -1,3 +1,4 @@
+use core::fmt;
 use core::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,9 @@ pub struct Pow2(NonZeroU64);
 pub struct InvalidPow2Error(pub u64);
 
 impl Pow2 {
+    /// Trivial alignment of `1` byte (2^0).
+    pub const ONE: Self = Self(NonZeroU64::MIN);
+
     /// Constructs a [`Pow2`] if `value` is a non-zero power of two.
     pub const fn new(value: u64) -> Option<Self> {
         if !value.is_power_of_two() {
@@ -41,6 +45,22 @@ impl Pow2 {
     /// Returns `true` if `value` is an exact multiple of `self`.
     pub const fn is_aligned(self, value: u64) -> bool {
         (value & (self.0.get() - 1)) == 0
+    }
+
+    /// Rounds `value` up to the smallest multiple of `self` greater than or equal to `value`,
+    /// returning `None` on `u64` overflow.
+    pub const fn align_up(self, value: u64) -> Option<u64> {
+        let mask = self.0.get() - 1;
+        match value.checked_add(mask) {
+            Some(aligned) => Some(aligned & !mask),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Display for Pow2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -68,16 +88,32 @@ mod tests {
         assert_eq!(Pow2::new(3), None);
         assert_eq!(Pow2::new(u64::MAX), None);
 
+        assert_eq!(Pow2::ONE.get(), 1);
+        assert!(Pow2::ONE.is_aligned(0));
+        assert!(Pow2::ONE.is_aligned(u64::MAX));
+        assert_eq!(Pow2::ONE.align_up(u64::MAX), Some(u64::MAX));
+
         let p = Pow2::new(4096).unwrap();
         assert_eq!(p.get(), 4096);
+        assert_eq!(p.to_string(), "4096");
         assert!(p.is_aligned(0));
         assert!(p.is_aligned(4096));
         assert!(p.is_aligned(8192));
         assert!(!p.is_aligned(4097));
+        assert_eq!(p.align_up(0), Some(0));
+        assert_eq!(p.align_up(1), Some(4096));
+        assert_eq!(p.align_up(4096), Some(4096));
+        assert_eq!(p.align_up(4097), Some(8192));
+        assert_eq!(p.align_up(u64::MAX - 4095), Some(u64::MAX - 4095));
+        assert_eq!(p.align_up(u64::MAX - 4094), None);
 
         let top = Pow2::new(1 << 63).unwrap();
         assert!(top.is_aligned(1 << 63));
         assert!(!top.is_aligned((1 << 63) + 1));
+        assert_eq!(top.align_up(0), Some(0));
+        assert_eq!(top.align_up(1), Some(1 << 63));
+        assert_eq!(top.align_up(1 << 63), Some(1 << 63));
+        assert_eq!(top.align_up((1 << 63) + 1), None);
     }
 
     #[test]

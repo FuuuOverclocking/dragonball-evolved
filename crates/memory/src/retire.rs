@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::id::RegionId;
+use primitive::RegionId;
 
 /// External memory projection that must be revoked before crossing the retire commit point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -298,6 +298,7 @@ fn rollback(target: RetireTarget, revoked: &BTreeSet<Projection>) -> (RetireStat
 mod tests {
     use std::collections::BTreeSet;
 
+    use primitive::RegionId;
     use proptest::collection::vec;
     use proptest::strategy::{Just, Strategy};
     use proptest::{prop_assert, prop_assert_eq, prop_oneof, proptest};
@@ -306,7 +307,6 @@ mod tests {
         Action, Fact, OnViolation, Projection, RetireError, RetireRequest, RetireState,
         RetireTarget, begin, step,
     };
-    use crate::id::RegionId;
 
     fn sample_target() -> RetireTarget {
         RetireTarget::VirtioMemBlocks {

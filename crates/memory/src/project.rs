@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
-use primitive::{GpaRange, MemslotId};
+use primitive::{BackingId, GpaRange, MemslotId};
 
 use crate::geometry::slot_range;
-use crate::id::BackingId;
 use crate::map::{MemoryAccess, MemoryMap, RegionKind, SlotOwner};
 
 /// Pure projection of one active KVM memslot.
@@ -184,7 +183,7 @@ pub fn apply_memslot_diff(
 mod tests {
     use core::num::NonZeroU64;
 
-    use primitive::{Gpa, GpaRange, MemslotId};
+    use primitive::{BackingId, Gpa, GpaRange, MemslotId, Pow2, RegionId};
     use proptest::collection::vec;
     use proptest::strategy::Strategy;
     use proptest::{prop_assert, prop_assert_eq, prop_oneof, proptest};
@@ -193,9 +192,7 @@ mod tests {
         ApplyError, MemslotDiff, MemslotSpec, MemslotTable, apply_memslot_diff, diff_memslots,
         project_memslots,
     };
-    use crate::id::{BackingId, RegionId};
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
-    use crate::pow2::Pow2;
 
     const PAGE: u64 = 4096;
 

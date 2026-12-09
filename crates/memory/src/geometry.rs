@@ -1,9 +1,7 @@
 use core::num::NonZeroU64;
 use core::ops::Range;
 
-use primitive::{Gpa, GpaRange};
-
-use crate::pow2::Pow2;
+use primitive::{Gpa, GpaRange, Pow2};
 
 /// Default `virtio-mem` dynamic KVM memslot size (1 GiB).
 ///
@@ -244,14 +242,13 @@ impl VirtioMemGeometry {
 
 #[cfg(test)]
 mod tests {
-    use primitive::{Gpa, GpaRange};
+    use primitive::{Gpa, GpaRange, Pow2};
     use proptest::{prop_assert, prop_assert_eq, proptest};
 
     use super::{
         DEFAULT_SLOT_SIZE, HostGeometry, VirtioMemConfig, VirtioMemConfigError,
         validate_virtio_mem_config,
     };
-    use crate::pow2::Pow2;
 
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;

@@ -4,6 +4,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::address::Address;
+use crate::pow2::Pow2;
 use crate::range::AddrRange;
 
 /// Errors returned by [`RangeLedger`] operations.
@@ -20,11 +21,8 @@ pub enum RangeLedgerError<A: Address> {
     NoSpace {
         window: AddrRange<A>,
         len: u64,
-        align: u64,
+        align: Pow2,
     },
-    /// Alignment was zero or not a power of two.
-    #[error("invalid alignment {0}: must be a non-zero power of two")]
-    InvalidAlign(u64),
     /// Allocation length was zero.
     #[error("allocation length must be non-zero")]
     ZeroLength,
@@ -131,14 +129,11 @@ impl<A: Address, K: Clone + Eq> RangeLedger<A, K> {
         &self,
         window: AddrRange<A>,
         len: u64,
-        align: u64,
+        align: Pow2,
         owner: K,
     ) -> Result<(Self, AddrRange<A>), RangeLedgerError<A>> {
         if len == 0 {
             return Err(RangeLedgerError::ZeroLength);
-        }
-        if !align.is_power_of_two() {
-            return Err(RangeLedgerError::InvalidAlign(align));
         }
 
         let win_start = window.start().to_u64();
@@ -210,18 +205,13 @@ impl<A: Address, K: Clone + Eq> RangeLedger<A, K> {
     }
 }
 
-fn align_up(addr: u64, align: u64) -> Option<u64> {
-    let mask = align - 1;
-    addr.checked_add(mask).map(|aligned| aligned & !mask)
-}
-
 fn try_fit_gap<A: Address>(
     gap_start: u64,
     gap_last: u64,
     len: u64,
-    align: u64,
+    align: Pow2,
 ) -> Option<AddrRange<A>> {
-    let start_u64 = align_up(gap_start, align)?;
+    let start_u64 = align.align_up(gap_start)?;
     if start_u64 > gap_last {
         return None;
     }
@@ -242,6 +232,7 @@ mod tests {
     use super::{RangeLedger, RangeLedgerError};
     use crate::gpa::Gpa;
     use crate::pio::PioPort;
+    use crate::pow2::Pow2;
     use crate::range::{GpaRange, PioRange};
 
     #[derive(Debug, Clone)]
@@ -273,21 +264,17 @@ mod tests {
         let win = GpaRange::new(Gpa::new(u64::MAX - 10), Gpa::new(u64::MAX)).unwrap();
 
         assert_eq!(
-            empty.allocate(win, 0, 1, 1),
+            empty.allocate(win, 0, Pow2::ONE, 1),
             Err(RangeLedgerError::ZeroLength)
-        );
-        assert_eq!(
-            empty.allocate(win, 1, 3, 1),
-            Err(RangeLedgerError::InvalidAlign(3))
         );
 
         let high_win = GpaRange::new(Gpa::new(u64::MAX - 1), Gpa::new(u64::MAX)).unwrap();
         assert!(matches!(
-            empty.allocate(high_win, 1, 4, 1),
+            empty.allocate(high_win, 1, Pow2::new(4).unwrap(), 1),
             Err(RangeLedgerError::NoSpace { .. })
         ));
 
-        let (l1, allocated) = empty.allocate(win, 1, 1, 7).unwrap();
+        let (l1, allocated) = empty.allocate(win, 1, Pow2::ONE, 7).unwrap();
         assert_eq!(
             allocated,
             GpaRange::from_start_len(Gpa::new(u64::MAX - 10), 1).unwrap()
@@ -339,13 +326,13 @@ mod tests {
                         }
                     }
                     Op::Allocate { len, align_pow, owner } => {
-                        let align = 1u64 << align_pow;
+                        let align = Pow2::new(1u64 << align_pow).unwrap();
                         let first = ledger.allocate(window, u64::from(len), align, owner);
                         let second = ledger.allocate(window, u64::from(len), align, owner);
                         prop_assert_eq!(&first, &second);
                         if let Ok((next, range)) = first {
                             prop_assert!(window.contains_range(&range));
-                            prop_assert_eq!(u64::from(range.start().raw()) % align, 0);
+                            prop_assert!(align.is_aligned(u64::from(range.start().raw())));
                             prop_assert_eq!(range.len(), u64::from(len));
                             ledger = next;
                         }

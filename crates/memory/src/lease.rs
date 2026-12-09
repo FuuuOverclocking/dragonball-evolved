@@ -17,10 +17,9 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use primitive::Gpa;
+use primitive::{Gpa, RegionId};
 
 use crate::dirty::DirtyBitmap;
-use crate::id::RegionId;
 use crate::qsbr::GracePeriodPassed;
 
 /// Reference-counted in-flight lease counter for a single retirable region or `virtio-mem` block.
@@ -307,14 +306,12 @@ mod tests {
     use std::ptr::NonNull;
     use std::sync::Arc;
 
-    use primitive::Gpa;
+    use primitive::{Gpa, Pow2, RegionId};
 
     use super::{
         DirtySpan, GuestWriteLease, LeaseTable, LeaseToken, RawSegment, observe_leases_drained,
     };
     use crate::dirty::DirtyBitmap;
-    use crate::id::RegionId;
-    use crate::pow2::Pow2;
     use crate::qsbr::QsbrDomain;
 
     #[test]

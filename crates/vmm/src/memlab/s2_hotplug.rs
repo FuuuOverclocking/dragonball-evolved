@@ -5,12 +5,12 @@ use std::collections::VecDeque;
 use std::ptr::NonNull;
 
 use memory::{
-    Action, BackingId, BackingKind, BackingSpec, Fact, HostGeometry, MemoryAccess, MemoryMap,
-    MemslotDiff, OnViolation, Pow2, Projection, RegionId, RegionKind, RegionRecord, RetireRequest,
-    RetireState, RetireTarget, SlotOwner, VirtioMemConfig, begin, diff_memslots, project_memslots,
-    step, validate_virtio_mem_config,
+    Action, BackingKind, BackingSpec, Fact, HostGeometry, MemoryAccess, MemoryMap, MemslotDiff,
+    OnViolation, Projection, RegionKind, RegionRecord, RetireRequest, RetireState, RetireTarget,
+    SlotOwner, VirtioMemConfig, begin, diff_memslots, project_memslots, step,
+    validate_virtio_mem_config,
 };
-use primitive::{Gpa, GpaRange, MemslotId, VcpuId};
+use primitive::{BackingId, Gpa, GpaRange, MemslotId, Pow2, RegionId, VcpuId};
 
 use crate::kvm::MemslotFlags;
 use crate::memlab::backing::PAGE_SIZE;

@@ -3,7 +3,7 @@
 //! This crate has zero KVM (`kvm-ioctls` / `kvm-bindings`) dependencies and splits strictly into
 //! two internal layers:
 //!
-//! 1. **Pure decision layer** (`id`, `pow2`, `map`, `geometry`, `project`, `retire`, `validate`):
+//! 1. **Pure decision layer** (`map`, `geometry`, `project`, `retire`, `validate`):
 //!    zero `unsafe` and zero OS or `vm-memory` calls. Every state transition takes `&self` (or
 //!    owns an immutable state value) and returns a new value, making layout planning, memslot
 //!    diffing, retirement convergence, and restore validation directly amenable to property
@@ -43,10 +43,8 @@ mod backing;
 mod dirty;
 mod geometry;
 mod host;
-mod id;
 mod lease;
 mod map;
-mod pow2;
 mod project;
 mod qsbr;
 mod reservation;
@@ -62,7 +60,6 @@ pub use crate::geometry::{
     slot_count, slot_range, validate_virtio_mem_config,
 };
 pub use crate::host::HostMemory;
-pub use crate::id::{BackingId, RegionId};
 pub use crate::lease::{
     GuestReadLease, GuestWriteLease, LeaseCounter, LeaseCounterRef, LeaseTable, LeasesDrained,
     RawSegment, observe_leases_drained,
@@ -71,7 +68,6 @@ pub use crate::map::{
     ArchReserveKind, BackingKind, BackingSpec, GpaEntry, MapError, MemoryAccess, MemoryMap,
     RegionKind, RegionRecord, SlotOwner,
 };
-pub use crate::pow2::{InvalidPow2Error, Pow2};
 pub use crate::project::{
     ApplyError, MemslotDiff, MemslotSpec, MemslotTable, apply_memslot_diff, diff_memslots,
     project_memslots,

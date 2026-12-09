@@ -2,12 +2,13 @@ use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
-use primitive::{Gpa, GpaRange, IdLedger, IdLedgerError, MemslotId, RangeLedger, RangeLedgerError};
+use primitive::{
+    BackingId, Gpa, GpaRange, IdLedger, IdLedgerError, MemslotId, Pow2, RangeLedger,
+    RangeLedgerError, RegionId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::slot_count;
-use crate::id::{BackingId, RegionId};
-use crate::pow2::Pow2;
 
 /// Host memory backing kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,7 +536,9 @@ impl MemoryMap {
 mod tests {
     use core::num::NonZeroU64;
 
-    use primitive::{Gpa, GpaRange, IdLedgerError, MemslotId, RangeLedgerError};
+    use primitive::{
+        BackingId, Gpa, GpaRange, IdLedgerError, MemslotId, Pow2, RangeLedgerError, RegionId,
+    };
     use proptest::collection::vec;
     use proptest::strategy::Strategy;
     use proptest::{prop_assert, prop_assert_eq, prop_oneof, proptest};
@@ -544,8 +547,6 @@ mod tests {
         ArchReserveKind, BackingKind, BackingSpec, GpaEntry, MapError, MemoryAccess, MemoryMap,
         RegionKind, RegionRecord, SlotOwner,
     };
-    use crate::id::{BackingId, RegionId};
-    use crate::pow2::Pow2;
 
     const PAGE: u64 = 4096;
     const MIB: u64 = 1 << 20;

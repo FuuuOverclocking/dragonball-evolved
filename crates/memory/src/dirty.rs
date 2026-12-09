@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::pow2::Pow2;
+use primitive::Pow2;
 
 /// Atomic per-region dirty-page bitmap indexed by host page.
 ///
@@ -116,8 +116,9 @@ impl DirtyBitmap {
 
 #[cfg(test)]
 mod tests {
+    use primitive::Pow2;
+
     use super::DirtyBitmap;
-    use crate::pow2::Pow2;
 
     #[test]
     fn disabled_mark_is_noop_and_take_clears_cross_word_bits() {

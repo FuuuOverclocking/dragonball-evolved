@@ -5,6 +5,7 @@
 //! `vm_memory::GuestMemory` adapter for `virtio-queue` will be added here once the `virtio` crate
 //! lands.
 
+use primitive::RegionId;
 use rustix::mm::{MapFlags, ProtFlags};
 use vm_memory::mmap::MmapRegionError;
 use vm_memory::{
@@ -12,7 +13,6 @@ use vm_memory::{
 };
 
 use crate::host::HostMemory;
-use crate::id::RegionId;
 use crate::map::{MemoryAccess, MemoryMap, RegionKind};
 
 /// Errors returned by [`boot_guest_memory`].
@@ -89,13 +89,12 @@ pub unsafe fn boot_guest_memory(
 mod tests {
     use core::num::NonZeroU64;
 
-    use primitive::{Gpa, GpaRange};
+    use primitive::{BackingId, Gpa, GpaRange, RegionId};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
 
     use super::boot_guest_memory;
     use crate::backing::host_page_size;
     use crate::host::HostMemory;
-    use crate::id::{BackingId, RegionId};
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
 
     #[test]
