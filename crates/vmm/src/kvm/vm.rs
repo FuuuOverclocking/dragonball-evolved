@@ -2,11 +2,12 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use kvm_bindings::{
-    KVM_CAP_DISABLE_QUIRKS2, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_PIT_SPEAKER_DUMMY,
-    KVM_X86_QUIRK_SLOT_ZAP_ALL, kvm_enable_cap, kvm_pit_config, kvm_userspace_memory_region,
+    KVM_CAP_DISABLE_QUIRKS2, KVM_CAP_EXCEPTION_PAYLOAD, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
+    KVM_PIT_SPEAKER_DUMMY, KVM_X86_QUIRK_SLOT_ZAP_ALL, kvm_clock_data, kvm_enable_cap, kvm_irqchip,
+    kvm_pit_config, kvm_pit_state2, kvm_userspace_memory_region,
 };
 use kvm_ioctls::VmFd;
-use primitive::{Gpa, GpaRange, MemslotId, VcpuId};
+use primitive::{Gpa, GpaRange, Gsi, MemslotId, VcpuId};
 
 use crate::arch::x86_64::layout::{KVM_IDENTITY_MAP_START, KVM_TSS_START};
 use crate::kvm::context::KvmContext;
@@ -47,7 +48,9 @@ pub(crate) struct MemslotFlags {
 }
 
 impl KvmVm<NoIrqchip> {
-    /// Creates the VM and sets the identity map and TSS addresses (both required before vCPUs).
+    /// Creates the VM, configures the identity map and TSS addresses, and enables
+    /// `KVM_CAP_EXCEPTION_PAYLOAD` so `KVM_GET_SREGS` / `KVM_GET_VCPU_EVENTS` never mutate
+    /// `CR2`/`DR6` as a side effect (`linux/arch/x86/kvm/x86.c`).
     pub(crate) fn create(ctx: &KvmContext) -> Result<Self, KvmError> {
         let fd = ctx.fd.create_vm().map_err(kvm_op(KvmOp::CreateVm))?;
         fd.set_identity_map_address(KVM_IDENTITY_MAP_START.raw())
@@ -55,6 +58,13 @@ impl KvmVm<NoIrqchip> {
         let tss_addr = usize::try_from(KVM_TSS_START.raw()).expect("TSS address fits in usize");
         fd.set_tss_address(tss_addr)
             .map_err(kvm_op(KvmOp::SetTssAddr))?;
+        let exception_payload = kvm_enable_cap {
+            cap: KVM_CAP_EXCEPTION_PAYLOAD,
+            args: [1, 0, 0, 0],
+            ..Default::default()
+        };
+        fd.enable_cap(&exception_payload)
+            .map_err(kvm_op(KvmOp::EnableCap))?;
         Ok(Self {
             fd,
             _state: PhantomData,
@@ -118,6 +128,10 @@ impl<S> KvmVm<S> {
     }
 
     /// Unregisters a previously-configured guest memory slot.
+    #[allow(
+        dead_code,
+        reason = "used by memlab tests and future memory hot-unplug"
+    )]
     pub(crate) fn delete_memslot(&self, slot: MemslotId) -> Result<(), KvmError> {
         let region = to_kvm_memory_region(slot, Gpa::new(0), 0, 0, MemslotFlags::default());
         // SAFETY: `memory_size == 0` deletes the slot and references no userspace memory.
@@ -134,6 +148,50 @@ impl KvmVm<IrqchipReady> {
             .create_vcpu(u64::from(id.raw()))
             .map_err(kvm_op(KvmOp::CreateVcpu))?;
         Ok(KvmVcpu::new(id, fd))
+    }
+
+    pub(crate) fn clock(&self) -> Result<kvm_clock_data, KvmError> {
+        self.fd.get_clock().map_err(kvm_op(KvmOp::GetClock))
+    }
+
+    pub(crate) fn set_clock(&self, clock: &kvm_clock_data) -> Result<(), KvmError> {
+        self.fd.set_clock(clock).map_err(kvm_op(KvmOp::SetClock))
+    }
+
+    pub(crate) fn pit2(&self) -> Result<kvm_pit_state2, KvmError> {
+        self.fd.get_pit2().map_err(kvm_op(KvmOp::GetPit2))
+    }
+
+    pub(crate) fn set_pit2(&self, pit: &kvm_pit_state2) -> Result<(), KvmError> {
+        self.fd.set_pit2(pit).map_err(kvm_op(KvmOp::SetPit2))
+    }
+
+    pub(crate) fn irqchip(&self, chip_id: u32) -> Result<kvm_irqchip, KvmError> {
+        let mut chip = kvm_irqchip {
+            chip_id,
+            ..Default::default()
+        };
+        self.fd
+            .get_irqchip(&mut chip)
+            .map_err(kvm_op(KvmOp::GetIrqchip))?;
+        Ok(chip)
+    }
+
+    #[allow(dead_code, reason = "used by cold restore in upcoming snapshot work")]
+    pub(crate) fn set_irqchip(&self, chip: &kvm_irqchip) -> Result<(), KvmError> {
+        self.fd.set_irqchip(chip).map_err(kvm_op(KvmOp::SetIrqchip))
+    }
+
+    pub(crate) fn set_irq_line(&self, gsi: Gsi, active: bool) -> Result<(), KvmError> {
+        self.fd
+            .set_irq_line(gsi.raw(), active)
+            .map_err(kvm_op(KvmOp::SetIrqLine))
+    }
+
+    /// Pulses an edge-triggered ISA interrupt line (`high -> low`).
+    pub(crate) fn pulse_irq(&self, gsi: Gsi) -> Result<(), KvmError> {
+        self.set_irq_line(gsi, true)?;
+        self.set_irq_line(gsi, false)
     }
 }
 

@@ -3,10 +3,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use kvm_bindings::KVM_API_VERSION;
+use kvm_bindings::{CpuId, KVM_API_VERSION, KVM_CAP_EXCEPTION_PAYLOAD, KVM_MAX_CPUID_ENTRIES};
 use kvm_ioctls::Kvm;
 
 use crate::kvm::capability::REQUIRED_CAPS;
+use crate::kvm::error::{KvmError, KvmOp, kvm_op};
 
 pub struct KvmContext {
     pub fd: Kvm,
@@ -34,8 +35,18 @@ impl KvmContext {
             missing.is_empty(),
             "missing required KVM capabilities: {missing:?}"
         );
+        ensure!(
+            fd.check_extension_raw(libc::c_ulong::from(KVM_CAP_EXCEPTION_PAYLOAD)) > 0,
+            "missing required KVM capability: KVM_CAP_EXCEPTION_PAYLOAD"
+        );
 
         Ok(Self { fd })
+    }
+
+    pub(crate) fn supported_cpuid(&self) -> Result<CpuId, KvmError> {
+        self.fd
+            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
+            .map_err(kvm_op(KvmOp::GetSupportedCpuid))
     }
 }
 

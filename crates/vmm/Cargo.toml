@@ -13,6 +13,7 @@ kvm-ioctls.workspace = true
 libc.workspace = true
 linux-loader.workspace = true
 logger.workspace = true
+memory.workspace = true
 oneshot.workspace = true
 primitive.workspace = true
 rustix.workspace = true
@@ -26,4 +27,4 @@ vmm-sys-util.workspace = true
 [dev-dependencies]
 arc-swap.workspace = true
 iced-x86.workspace = true
-memory.workspace = true
+proptest.workspace = true

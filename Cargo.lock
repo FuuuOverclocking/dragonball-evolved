@@ -1093,6 +1093,7 @@ dependencies = [
  "memory",
  "oneshot",
  "primitive",
+ "proptest",
  "rustix",
  "thiserror",
  "tokio",

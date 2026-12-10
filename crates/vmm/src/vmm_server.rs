@@ -1,29 +1,98 @@
+//! Client/server channels between control-plane callers (`src/`) and `vmm-main`, including a
+//! dedicated priority shutdown lane and linear reply guards.
+
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use api::{RawVmmOp, VmmRequest};
+use api::{ApiError, ApiResult, RawVmmOp, Reply, VmmRequest};
 use tokio::sync::mpsc;
 
 use crate::VmmExitStatus;
+#[cfg(test)]
+use crate::chardev::ChardevEndpoint;
+#[cfg(test)]
+use crate::kvm::FrozenKvmState;
+#[cfg(test)]
+use crate::vcpu::VcpuTestHold;
 
-/// The vmm thread's end of the request channel.
-pub(crate) struct VmmServer {
-    rx: mpsc::UnboundedReceiver<VmmRequest>,
+/// Linear reply wrapper guaranteeing every `ApiResult<T>` request receives exactly one answer.
+///
+/// If dropped without calling [`Self::send`] (for example when `ShutdownVmm` preempts an in-flight
+/// `Busy(Pausing)` transition), `Drop` replies deterministically with an interruption error.
+pub(crate) struct ApiReplyGuard<T> {
+    reply: Option<Reply<ApiResult<T>>>,
 }
 
-impl VmmServer {
-    pub(crate) fn new(rx: mpsc::UnboundedReceiver<VmmRequest>) -> Self {
-        Self { rx }
+impl<T> ApiReplyGuard<T> {
+    pub(crate) fn new(reply: Reply<ApiResult<T>>) -> Self {
+        Self { reply: Some(reply) }
+    }
+
+    pub(crate) fn send(mut self, value: ApiResult<T>) {
+        if let Some(reply) = self.reply.take() {
+            reply.send(value);
+        }
     }
 }
 
-/// Cloneable VMM request sender; clones share a single-use join handle and keep the request channel open.
+impl<T> Drop for ApiReplyGuard<T> {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            reply.send(Err(ApiError::msg("operation interrupted by VMM shutdown")));
+        }
+    }
+}
+
+/// Internal lifecycle operations used by `crates/vmm` tests before `crates/api` exposes HTTP
+/// routes for them.
+#[cfg(test)]
+pub(crate) enum InternalOp {
+    Pause(ApiReplyGuard<()>),
+    Resume(ApiReplyGuard<()>),
+    InspectFrozenState(oneshot::Sender<Option<Box<FrozenKvmState>>>),
+    ConfigureTestHarness {
+        chardev: Option<ChardevEndpoint>,
+        error_hold: Option<bool>,
+        stopping_timeout: Option<Option<Duration>>,
+        vcpu0_hold: Option<VcpuTestHold>,
+        reply: oneshot::Sender<()>,
+    },
+    InspectHostBase(oneshot::Sender<Option<usize>>),
+}
+
+/// The `vmm-main` thread's receiving ends of the request and priority shutdown channels.
+pub(crate) struct VmmServer {
+    pub(crate) rx: mpsc::UnboundedReceiver<VmmRequest>,
+    pub(crate) shutdown_rx: mpsc::UnboundedReceiver<Reply<ApiResult<()>>>,
+    #[cfg(test)]
+    pub(crate) internal_rx: mpsc::UnboundedReceiver<InternalOp>,
+}
+
+impl VmmServer {
+    pub(crate) fn new(
+        rx: mpsc::UnboundedReceiver<VmmRequest>,
+        shutdown_rx: mpsc::UnboundedReceiver<Reply<ApiResult<()>>>,
+        #[cfg(test)] internal_rx: mpsc::UnboundedReceiver<InternalOp>,
+    ) -> Self {
+        Self {
+            rx,
+            shutdown_rx,
+            #[cfg(test)]
+            internal_rx,
+        }
+    }
+}
+
+/// Cloneable VMM request sender; clones share a single-use join handle and keep channels open.
 #[derive(Clone)]
 pub struct VmmClient {
     pub(crate) thread_handle: Arc<Mutex<Option<thread::JoinHandle<VmmExitStatus>>>>,
     pub(crate) tx: mpsc::UnboundedSender<VmmRequest>,
+    pub(crate) shutdown_tx: mpsc::UnboundedSender<Reply<ApiResult<()>>>,
+    #[cfg(test)]
+    pub(crate) internal_tx: mpsc::UnboundedSender<InternalOp>,
 }
 
 impl VmmClient {
@@ -44,13 +113,19 @@ impl VmmClient {
 
     /// Hand a request that already carries its own reply channel to the vmm thread.
     ///
-    /// Success says the request was queued and nothing more: whether the operation
-    /// ran, and what it produced, is still only what its reply says. An error means
-    /// the vmm is gone, so the request it took with it will never be answered.
+    /// `ShutdownVmm` is routed onto a dedicated priority shutdown lane so it can never be starved
+    /// behind queued regular requests.
     pub fn send(&self, request: VmmRequest) -> Result<()> {
-        self.tx
-            .send(request)
-            .map_err(|_| anyhow!("vmm server is no longer running"))
+        match request {
+            api::VmmOp::ShutdownVmm(_, reply) => self
+                .shutdown_tx
+                .send(reply)
+                .map_err(|_| anyhow!("vmm server is no longer running")),
+            other => self
+                .tx
+                .send(other)
+                .map_err(|_| anyhow!("vmm server is no longer running")),
+        }
     }
 
     pub fn send_cmd<Req: RawVmmOp>(&self, request: Req) -> Result<()> {
@@ -86,5 +161,62 @@ impl VmmClient {
         let (op, rx) = request.into_vmm_request();
         self.send(op)?;
         rx.await.context("receive vmm reply")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn pause_async(&self) -> Result<ApiResult<()>> {
+        let (tx, rx) = oneshot::channel();
+        self.internal_tx
+            .send(InternalOp::Pause(ApiReplyGuard::new(tx.into())))
+            .map_err(|_| anyhow!("vmm server is no longer running"))?;
+        rx.await.context("receive pause reply")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn resume_async(&self) -> Result<ApiResult<()>> {
+        let (tx, rx) = oneshot::channel();
+        self.internal_tx
+            .send(InternalOp::Resume(ApiReplyGuard::new(tx.into())))
+            .map_err(|_| anyhow!("vmm server is no longer running"))?;
+        rx.await.context("receive resume reply")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn inspect_frozen_state_async(&self) -> Result<Option<Box<FrozenKvmState>>> {
+        let (tx, rx) = oneshot::channel();
+        self.internal_tx
+            .send(InternalOp::InspectFrozenState(tx))
+            .map_err(|_| anyhow!("vmm server is no longer running"))?;
+        rx.await.context("receive frozen state snapshot")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn inspect_host_base_async(&self) -> Result<Option<usize>> {
+        let (tx, rx) = oneshot::channel();
+        self.internal_tx
+            .send(InternalOp::InspectHostBase(tx))
+            .map_err(|_| anyhow!("vmm server is no longer running"))?;
+        rx.await.context("receive host reservation base")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn configure_test_harness_async(
+        &self,
+        chardev: Option<ChardevEndpoint>,
+        error_hold: Option<bool>,
+        stopping_timeout: Option<Option<Duration>>,
+        vcpu0_hold: Option<VcpuTestHold>,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.internal_tx
+            .send(InternalOp::ConfigureTestHarness {
+                chardev,
+                error_hold,
+                stopping_timeout,
+                vcpu0_hold,
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("vmm server is no longer running"))?;
+        rx.await.context("receive test harness ack")
     }
 }

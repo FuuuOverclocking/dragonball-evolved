@@ -6,28 +6,16 @@
 mod capability;
 mod context;
 mod error;
+mod frozen;
 mod kick;
 mod vcpu;
 mod vm;
 
 pub use self::context::KvmContext;
-#[allow(
-    unused_imports,
-    reason = "wired into machine/ and vcpu/ in upcoming work"
-)]
-pub(crate) use self::error::{KvmError, KvmOp};
-#[allow(
-    unused_imports,
-    reason = "wired into machine/ and vcpu/ in upcoming work"
-)]
+pub(crate) use self::error::KvmError;
+#[cfg(test)]
+pub(crate) use self::frozen::KVM_PIT_FLAGS_HPET_LEGACY;
+pub(crate) use self::frozen::{FrozenKvmState, FrozenVcpuState, FrozenVmState};
 pub(crate) use self::kick::{BoundVcpu, KickError, KickSignal, VcpuKicker};
-#[allow(
-    unused_imports,
-    reason = "wired into machine/ and vcpu/ in upcoming work"
-)]
 pub(crate) use self::vcpu::{KvmVcpu, VcpuExit};
-#[allow(
-    unused_imports,
-    reason = "wired into machine/ and vcpu/ in upcoming work"
-)]
-pub(crate) use self::vm::{IrqchipReady, KvmVm, MemslotFlags, NoIrqchip};
+pub(crate) use self::vm::{KvmVm, MemslotFlags, NoIrqchip};

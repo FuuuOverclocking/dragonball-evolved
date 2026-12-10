@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use kvm_bindings::{
-    CpuId, Msrs, kvm_fpu, kvm_lapic_state, kvm_mp_state, kvm_regs, kvm_run, kvm_sregs,
+    CpuId, Msrs, kvm_debugregs, kvm_fpu, kvm_lapic_state, kvm_mp_state, kvm_regs, kvm_run,
+    kvm_sregs, kvm_vcpu_events, kvm_xcrs, kvm_xsave,
 };
 use kvm_ioctls::VcpuFd;
 use primitive::{Gpa, PioPort, VcpuId};
@@ -38,7 +39,12 @@ pub(crate) enum VcpuExit<'a> {
     },
     /// `KVM_RUN` returned `EINTR` because a kick (or another signal) arrived; callers must
     /// re-check their pending requests on every `Interrupted` (see `kick` module docs).
+    /// `KVM_RUN` returned `EINTR` (kick signal or `immediate_exit`); `complete_userspace_io` is
+    /// guaranteed finished and `immediate_exit` has been cleared.
     Interrupted,
+    /// `KVM_RUN` returned `EAGAIN` (transient kernel retry, e.g. AP INIT/SIPI transition);
+    /// re-enter `KVM_RUN` immediately without clearing `immediate_exit`.
+    Again,
     Hlt,
     Shutdown,
     SystemEvent {
@@ -78,10 +84,12 @@ impl KvmVcpu {
         let immediate_exit = self.immediate_exit_ptr();
         let exit = match self.fd.run() {
             Ok(exit) => exit,
+            Err(err) if err.errno() == libc::EAGAIN => return Ok(VcpuExit::Again),
             Err(err) if err.errno() == libc::EINTR => {
                 // SAFETY: `immediate_exit` points to `kvm_run.immediate_exit` for this live
-                // `VcpuFd`. Clearing only on `EINTR` (never on normal exits) ensures a kick
-                // arriving while the vCPU is in userspace is not lost before the next `KVM_RUN`.
+                // `VcpuFd`. Clearing only on `EINTR` (never on normal exits or `EAGAIN`)
+                // ensures a kick arriving while the vCPU is in userspace is not lost before
+                // the next `KVM_RUN`.
                 unsafe { (*immediate_exit).store(0, Ordering::Relaxed) };
                 return Ok(VcpuExit::Interrupted);
             }
@@ -138,10 +146,6 @@ impl KvmVcpu {
         self.fd.set_sregs(sregs).map_err(kvm_op(KvmOp::SetSregs))
     }
 
-    pub(crate) fn fpu(&self) -> Result<kvm_fpu, KvmError> {
-        self.fd.get_fpu().map_err(kvm_op(KvmOp::GetFpu))
-    }
-
     pub(crate) fn set_fpu(&self, fpu: &kvm_fpu) -> Result<(), KvmError> {
         self.fd.set_fpu(fpu).map_err(kvm_op(KvmOp::SetFpu))
     }
@@ -174,6 +178,42 @@ impl KvmVcpu {
 
     pub(crate) fn set_msrs(&self, msrs: &Msrs) -> Result<usize, KvmError> {
         self.fd.set_msrs(msrs).map_err(kvm_op(KvmOp::SetMsrs))
+    }
+
+    pub(crate) fn xsave(&self) -> Result<kvm_xsave, KvmError> {
+        self.fd.get_xsave().map_err(kvm_op(KvmOp::GetXsave))
+    }
+
+    pub(crate) fn xcrs(&self) -> Result<kvm_xcrs, KvmError> {
+        self.fd.get_xcrs().map_err(kvm_op(KvmOp::GetXcrs))
+    }
+
+    pub(crate) fn debug_regs(&self) -> Result<kvm_debugregs, KvmError> {
+        self.fd
+            .get_debug_regs()
+            .map_err(kvm_op(KvmOp::GetDebugRegs))
+    }
+
+    pub(crate) fn vcpu_events(&self) -> Result<kvm_vcpu_events, KvmError> {
+        self.fd
+            .get_vcpu_events()
+            .map_err(kvm_op(KvmOp::GetVcpuEvents))
+    }
+
+    pub(crate) fn tsc_khz(&self) -> Result<u32, KvmError> {
+        self.fd.get_tsc_khz().map_err(kvm_op(KvmOp::GetTscKhz))
+    }
+
+    /// Notifies KVM that this vCPU was paused so the guest pvclock sets `PVCLOCK_GUEST_STOPPED`
+    /// and avoids false soft-lockup reports on resume (`linux/arch/x86/kvm/x86.c`).
+    ///
+    /// Returns `Ok(())` on `EINVAL`, which KVM returns when the guest has not activated pvclock.
+    pub(crate) fn kvmclock_ctrl(&self) -> Result<(), KvmError> {
+        match self.fd.kvmclock_ctrl() {
+            Ok(()) => Ok(()),
+            Err(err) if err.errno() == libc::EINVAL => Ok(()),
+            Err(err) => Err(kvm_op(KvmOp::KvmclockCtrl)(err)),
+        }
     }
 }
 

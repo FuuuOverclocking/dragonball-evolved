@@ -134,11 +134,8 @@ fn s6_page_reference_survives_punch_hole() {
 
     let mut raw_fds = [-1_i32; 2];
     // SAFETY: `raw_fds` is a valid 2-element output array for `pipe2`.
-    assert_eq!(
-        unsafe { libc::pipe2(raw_fds.as_mut_ptr(), libc::O_CLOEXEC) },
-        0,
-        "pipe2 failed"
-    );
+    let rc = unsafe { libc::pipe2(raw_fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    assert_eq!(rc, 0, "pipe2 failed");
     // SAFETY: `pipe2` succeeded and returned two newly opened owned file descriptors.
     let pipe_r = unsafe { OwnedFd::from_raw_fd(raw_fds[0]) };
     // SAFETY: `pipe2` succeeded and returned two newly opened owned file descriptors.
