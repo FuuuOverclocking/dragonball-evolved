@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::mem;
 use std::time::Duration;
 
+use logger::{info_unlimited, warn_unlimited};
 use memory::HostMemory;
 use primitive::VcpuId;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -148,6 +149,12 @@ impl OwnedVmm {
             });
         }
 
+        if self.has_ever_run {
+            info_unlimited!("Resuming guest execution ({} vCPUs)", self.vcpus.len());
+        } else {
+            info_unlimited!("Starting guest execution ({} vCPUs)", self.vcpus.len());
+        }
+
         self.has_ever_run = true;
         self.guest = Guest::Running(RunningGuest { _private: () });
         Ok(())
@@ -193,6 +200,7 @@ impl OwnedVmm {
         reason = "exercised in lifecycle tests until Pause/Resume API routes are exposed"
     )]
     pub(crate) fn begin_pause(&mut self, reply: Option<ApiReplyGuard<()>>) {
+        info_unlimited!("Pausing guest execution ({} vCPUs)", self.vcpus.len());
         self.machine.chardev.set_rx_enabled(false);
         for vcpu in self.vcpus.values() {
             vcpu.send_cmd_and_kick(VcpuCmd::ParkAndFreeze);
@@ -222,6 +230,7 @@ impl OwnedVmm {
             _all_parked: AllParked::mint(),
             frozen,
         }));
+        info_unlimited!("Guest paused cleanly");
         Ok(busy.pending_reply.take())
     }
 
@@ -398,6 +407,9 @@ impl StoppingVmm {
         drop(legacy);
         drop(memory_map);
 
+        warn_unlimited!(
+            "Stopping timeout expired; leaking KvmVm and HostMemory to protect wedged threads"
+        );
         // Skip `KvmVm` close and `HostMemory` `munmap`; process exit reclaims both atomically.
         mem::forget(vm);
         host_memory.leak_on_timeout();

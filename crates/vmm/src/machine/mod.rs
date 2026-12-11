@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use logger::{trace, warn};
+use logger::{info_unlimited, trace, warn};
 use memory::{HostMemory, MemoryMap};
 use primitive::VcpuId;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -241,6 +241,13 @@ pub(crate) fn assemble_cold(
         chardev,
         reboot_policy: spec.reboot_policy,
     };
+
+    info_unlimited!(
+        "Assembled VM: vcpus={}, memory={} MiB, console={}",
+        spec.cpus,
+        spec.memory_bytes >> 20,
+        spec.serial
+    );
 
     Ok(AssembledVm {
         machine,

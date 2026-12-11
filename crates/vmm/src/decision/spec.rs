@@ -36,6 +36,16 @@ impl ConsoleEndpointSpec {
     }
 }
 
+impl std::fmt::Display for ConsoleEndpointSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdio => f.write_str("stdio"),
+            Self::Unix(path) => write!(f, "unix={}", path.display()),
+            Self::Null => f.write_str("null"),
+        }
+    }
+}
+
 /// Direct PVH kernel boot specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BootSourceSpec {

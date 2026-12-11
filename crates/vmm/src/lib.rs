@@ -18,7 +18,7 @@ use std::{mem, thread};
 use anyhow::{Context, Result, anyhow};
 use api::instance_info::InstanceInfo;
 use api::{ApiError, ApiResult, Reply, VmmRequest};
-use logger::{error_unlimited, info_unlimited};
+use logger::{error_unlimited, info, info_unlimited, warn_unlimited};
 use tokio::sync::mpsc;
 // Pre-staged dependency retained in Cargo.lock for offline virtio work.
 use virtio_queue as _;
@@ -84,6 +84,7 @@ async fn vmm_main(mut server: VmmServer, ctx: ProcessContext) -> VmmExitStatus {
     let mut state = Vmm::Configuring(VmSpecDraft::default());
     #[cfg(test)]
     let mut test_overrides = TestOverrides::default();
+    info_unlimited!("VMM event loop started (id={}, state=Configuring)", ctx.id);
 
     loop {
         // Check clean Stopping convergence at the top of each turn before awaiting new events.
@@ -164,11 +165,13 @@ async fn vmm_main(mut server: VmmServer, ctx: ProcessContext) -> VmmExitStatus {
                 let guard = ApiReplyGuard::new(reply);
                 match admit(state.summary(), OpKind::ShutdownVmm) {
                     Ok(Admit::ExitImmediately) => {
+                        info_unlimited!("Shutdown requested before VM build; exiting immediately");
                         guard.send(Ok(()));
                         drop(terminal_guard.take());
                         return Ok(());
                     }
                     Ok(Admit::PreemptToStop) => {
+                        info_unlimited!("Shutdown requested; transitioning to Stopping");
                         let trigger =
                             ExitFacts::with_host_trigger(HostStopTrigger::ShutdownRequested);
                         state = transition_to_stopping(state, trigger, vec![guard]);
@@ -184,6 +187,7 @@ async fn vmm_main(mut server: VmmServer, ctx: ProcessContext) -> VmmExitStatus {
                         return Ok(());
                     }
                     other => {
+                        info_unlimited!("All VMM clients disconnected; transitioning to Stopping");
                         let trigger =
                             ExitFacts::with_host_trigger(HostStopTrigger::ShutdownRequested);
                         state = transition_to_stopping(other, trigger, Vec::new());
@@ -326,6 +330,10 @@ fn handle_vcpu_msg(state: &mut Vmm, msg: VcpuMsg) {
             Vmm::Owned(owned) => {
                 let action = owned.machine.handle_slow_exit(kind);
                 if let Some(guest_event) = action.guest_exit {
+                    info!(
+                        "Guest requested exit ({guest_event:?}) on vCPU {}; transitioning to Stopping",
+                        id.raw()
+                    );
                     // Reply `AbortForStop` to the triggering vCPU and transition to `Stopping`.
                     if let Some(vcpu) = owned.vcpus.get(&id) {
                         vcpu.reply_slow_exit(SlowExitReply::AbortForStop);
@@ -375,6 +383,9 @@ fn handle_vcpu_msg(state: &mut Vmm, msg: VcpuMsg) {
                             let error_hold = owned.error_hold;
                             let prev = mem::replace(state, Vmm::Importing);
                             if fault.should_error_hold(error_hold) {
+                                warn_unlimited!(
+                                    "Entering ErrorHeld state to preserve fault scene: {fault}"
+                                );
                                 if let Vmm::Owned(owned) = prev {
                                     *state = Vmm::ErrorHeld(Box::new(owned.into_error_held(fault)));
                                 }
@@ -387,6 +398,10 @@ fn handle_vcpu_msg(state: &mut Vmm, msg: VcpuMsg) {
             }
         }
         VcpuMsg::Exited { id, outcome } => {
+            let guest_event = match &outcome {
+                VcpuExitOutcome::GuestEvent(ev) => Some(*ev),
+                _ => None,
+            };
             let new_facts = match outcome {
                 VcpuExitOutcome::CleanStop => ExitFacts::default(),
                 VcpuExitOutcome::GuestEvent(ev) => ExitFacts::with_guest_event(ev),
@@ -403,10 +418,19 @@ fn handle_vcpu_msg(state: &mut Vmm, msg: VcpuMsg) {
                     let error_hold = owned.error_hold;
                     let prev = mem::replace(state, Vmm::Importing);
                     if new_facts.should_error_hold(error_hold) {
+                        warn_unlimited!(
+                            "Entering ErrorHeld state to preserve fault scene: {new_facts}"
+                        );
                         if let Vmm::Owned(owned) = prev {
                             *state = Vmm::ErrorHeld(Box::new(owned.into_error_held(new_facts)));
                         }
                     } else {
+                        if let Some(ev) = guest_event {
+                            info!(
+                                "vCPU {} exited with guest event {ev:?}; transitioning to Stopping",
+                                id.raw()
+                            );
+                        }
                         *state = transition_to_stopping(prev, new_facts, Vec::new());
                     }
                 }
@@ -614,6 +638,9 @@ fn build_from_configuring(
 
     *terminal_guard = guard;
     *state = Vmm::Owned(Box::new(owned));
+    if !auto_resume {
+        info_unlimited!("VM built and parked in Built state");
+    }
     Ok(())
 }
 

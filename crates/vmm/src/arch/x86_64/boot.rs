@@ -17,6 +17,7 @@ use linux_loader::loader::elf::start_info::{
     XEN_HVM_START_MAGIC_VALUE, hvm_memmap_table_entry, hvm_modlist_entry, hvm_start_info,
 };
 use linux_loader::loader::{KernelLoader, PvhBootCapability, load_cmdline};
+use logger::info_unlimited;
 use memory::{
     AdapterError, ArchReserveKind, BackingKind, BackingSpec, HostMemory, MapError, MemoryAccess,
     MemoryMap, RegionKind, RegionRecord, ShellError, boot_guest_memory, host_page_size,
@@ -195,6 +196,12 @@ pub(crate) fn realize_and_register_memslots(
         unsafe { vm.set_memslot(slot, spec.range, host_ptr, flags) }?;
     }
 
+    info_unlimited!(
+        "Realized guest memory ({} MiB across {} KVM memslots)",
+        (plan.low_ram_len + plan.high_ram_len) >> 20,
+        slots.len()
+    );
+
     Ok(host)
 }
 
@@ -353,6 +360,25 @@ fn load_pvh_into_view(
             detail: err.to_string(),
         },
     )?;
+
+    if let (Some(initrd_path), Some(module)) = (&boot.initrd, modlist) {
+        info_unlimited!(
+            "Loaded PVH kernel '{}' (entry={:#x}, kernel_end={:#x}) and initrd '{}' (gpa={:#x}, size={} KiB)",
+            boot.kernel.display(),
+            entry_addr.raw(),
+            loaded.kernel_end,
+            initrd_path.display(),
+            module.paddr,
+            module.size >> 10
+        );
+    } else {
+        info_unlimited!(
+            "Loaded PVH kernel '{}' (entry={:#x}, kernel_end={:#x}, initrd=none)",
+            boot.kernel.display(),
+            entry_addr.raw(),
+            loaded.kernel_end
+        );
+    }
 
     Ok(entry_addr)
 }

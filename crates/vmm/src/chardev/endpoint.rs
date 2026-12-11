@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-use logger::warn;
+use logger::{info, info_unlimited, warn};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::io::{read, write};
 use rustix::stdio::{stdin, stdout};
@@ -255,6 +255,7 @@ impl UnixEndpoint {
             path: path.clone(),
             source,
         })?;
+        info_unlimited!("Console Unix socket listening on {}", path.display());
         Ok(Self {
             path,
             listener,
@@ -429,6 +430,7 @@ impl ChardevEndpoint {
                         }
                         match stream.try_read(&mut buf) {
                             Ok(0) => {
+                                info!("Console Unix socket client disconnected");
                                 unix.stream = None;
                                 return std::future::pending().await;
                             }
@@ -443,6 +445,7 @@ impl ChardevEndpoint {
                 } else {
                     match unix.listener.accept().await {
                         Ok((stream, _)) => {
+                            info!("Console Unix socket client connected");
                             unix.stream = Some(stream);
                             unix.flush_async().await;
                             Some(ChardevRx::ClientConnected)

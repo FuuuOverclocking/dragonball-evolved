@@ -886,8 +886,9 @@ async fn real_pvh_custom_linux_and_rootfs_boot_to_userspace() {
     }
 
     // Send a >64-byte interactive command line over ttyS0 RX to exercise zero-drop staging,
-    // verify zero APIC ID mismatch Firmware Bugs, read rootfs files, and cleanly reboot via i8042.
-    let cmd = b"echo FWBUG=$(dmesg | grep -c 'APIC ID mismatch'); echo ROOT=$(cat /etc/hostname); echo MATH=$((6*7)); reboot -f\n";
+    // verify zero APIC ID mismatch Firmware Bugs, verify bundled hardware/block tools, and cleanly
+    // reboot via i8042.
+    let cmd = b"echo FWBUG=$(dmesg | grep -c 'APIC ID mismatch'); echo ROOT=$(cat /etc/hostname); echo MATH=$((6*7)); lspci --version; lsblk --version; lscpu | grep '^CPU(s):'; lsmem --summary; reboot -f\n";
     assert!(cmd.len() > 64);
     serial_rx_tx.send(cmd.to_vec()).await.unwrap();
 
@@ -898,6 +899,9 @@ async fn real_pvh_custom_linux_and_rootfs_boot_to_userspace() {
             if text.contains("FWBUG=0")
                 && text.contains("ROOT=dragonball-guest")
                 && text.contains("MATH=42")
+                && text.contains("lspci version")
+                && text.contains("lsblk from util-linux")
+                && text.contains("CPU(s):")
             {
                 return true;
             }
