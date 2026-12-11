@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
     info_unlimited!("Dragonball starting, version = {VERSION_LONG}, config = {cfg:?}");
     start(cfg, shutdown_signal)
         .await
-        .inspect(|_| info_unlimited!("Dragonball exited normally"))
+        .inspect(|_| info_unlimited!("Dragonball exited cleanly"))
         .inspect_err(|e| error_unlimited!("Dragonball exited with error: {e:?}"))
 }
 
