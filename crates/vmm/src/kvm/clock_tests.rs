@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use std::{slice, thread};
 
 use kvm_bindings::{
-    KVM_CLOCK_HOST_TSC, KVM_CLOCK_REALTIME, KVM_CLOCK_TSC_STABLE, KVM_MAX_CPUID_ENTRIES,
-    KVM_PIT_SPEAKER_DUMMY, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, KVMIO, Msrs, kvm_clock_data,
-    kvm_device_attr, kvm_lapic_state, kvm_msr_entry, kvm_pit_config, kvm_userspace_memory_region,
+    KVM_CLOCK_HOST_TSC, KVM_CLOCK_REALTIME, KVM_CLOCK_TSC_STABLE, KVM_IRQCHIP_PIC_MASTER,
+    KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, KVMIO,
+    Msrs, kvm_clock_data, kvm_device_attr, kvm_irqchip, kvm_lapic_state, kvm_msr_entry,
+    kvm_pit_config, kvm_pit_state2, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
@@ -218,6 +219,27 @@ fn lapic_irr_has_vector(lapic: &kvm_lapic_state, vector: u8) -> bool {
     let bit_idx = u32::from(vector % 32);
     let word = lapic_read_reg(lapic, APIC_IRR_OFFSET + word_idx * 0x10);
     (word & (1u32 << bit_idx)) != 0
+}
+
+fn get_pic_master(vm: &VmFd) -> kvm_irqchip {
+    let mut chip = kvm_irqchip {
+        chip_id: KVM_IRQCHIP_PIC_MASTER,
+        ..Default::default()
+    };
+    vm.get_irqchip(&mut chip).unwrap();
+    chip
+}
+
+fn clear_pic_master_irr(vm: &VmFd) {
+    let mut chip = get_pic_master(vm);
+    chip.chip.pic.irr = 0;
+    vm.set_irqchip(&chip).unwrap();
+}
+
+fn pic_master_irr(vm: &VmFd) -> u8 {
+    let chip = get_pic_master(vm);
+    // SAFETY: `chip_id == KVM_IRQCHIP_PIC_MASTER` selects the `pic` union variant.
+    unsafe { chip.chip.pic.irr }
 }
 
 /// Installs a real-mode program at GPA `0x1000` (`sti; jmp $`) that stays in guest mode without
@@ -662,6 +684,89 @@ fn lapic_oneshot_zero_tmcct_set_lapic_causes_spurious_irq() {
         "expected immediate spurious one-shot IRQ, elapsed={elapsed:?}"
     );
     eprintln!("lapic_oneshot_zero_tmcct: spurious_irq_elapsed={elapsed:?}");
+}
+
+#[test]
+fn pit2_mode_0xff_stops_background_irq_and_mode_0_rearms_spurious_irq() {
+    let mem = GuestMem::alloc(0x1000);
+    let (_kvm, vm) = create_vm_with_ram(&mem, 0x1000);
+
+    // Fresh PIT2 starts in disabled mode 0xff.
+    let initial_pit = vm.get_pit2().unwrap();
+    assert_eq!(initial_pit.channels[0].mode, 0xff);
+    assert_eq!(pic_master_irr(&vm) & 1, 0);
+
+    // 1. Periodic mode 2 (~1 ms period): background kvm-pit thread mutates PIC IRR while parked.
+    let mut periodic_pit = initial_pit;
+    periodic_pit.channels[0].mode = 2;
+    periodic_pit.channels[0].count = 1193;
+    periodic_pit.channels[0].gate = 1;
+    vm.set_pit2(&periodic_pit).unwrap();
+
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(
+        pic_master_irr(&vm) & 1,
+        1,
+        "expected background kvm-pit thread to assert PIC IRQ 0 while parked"
+    );
+
+    // 2. Setting mode = 0xff destroys the hrtimer and flushes kvm-pit work.
+    let mut stopped_pit = periodic_pit;
+    stopped_pit.channels[0].mode = 0xff;
+    vm.set_pit2(&stopped_pit).unwrap();
+
+    clear_pic_master_irr(&vm);
+    thread::sleep(Duration::from_millis(25));
+    assert_eq!(
+        pic_master_irr(&vm) & 1,
+        0,
+        "expected PIT mode=0xff to stop background IRQ 0 delivery"
+    );
+
+    // 3. One-shot mode 0 (~1 ms): once expired, count_load_time is still 0 for channel 0, and
+    //    replaying the saved kvm_pit_state2 via KVM_SET_PIT2 fires a spurious IRQ 0.
+    let mut oneshot_pit = initial_pit;
+    oneshot_pit.channels[0].mode = 0;
+    oneshot_pit.channels[0].count = 1193;
+    oneshot_pit.channels[0].gate = 1;
+    vm.set_pit2(&oneshot_pit).unwrap();
+
+    thread::sleep(Duration::from_millis(15));
+    assert_eq!(pic_master_irr(&vm) & 1, 1);
+
+    let saved_expired_pit: kvm_pit_state2 = vm.get_pit2().unwrap();
+    assert_eq!(saved_expired_pit.channels[0].mode, 0);
+    assert_eq!(
+        saved_expired_pit.channels[0].count_load_time, 0,
+        "KVM does not populate count_load_time for PIT channel 0"
+    );
+
+    // Clear IRR and verify the expired one-shot is genuinely idle.
+    clear_pic_master_irr(&vm);
+    thread::sleep(Duration::from_millis(15));
+    assert_eq!(pic_master_irr(&vm) & 1, 0);
+
+    // Replaying saved_expired_pit directly re-arms the one-shot and injects a spurious IRQ 0.
+    vm.set_pit2(&saved_expired_pit).unwrap();
+    thread::sleep(Duration::from_millis(15));
+    assert_eq!(
+        pic_master_irr(&vm) & 1,
+        1,
+        "expected KVM_SET_PIT2 with mode=0 to inject a spurious IRQ 0"
+    );
+
+    // Rewriting expired mode=0 to mode=0xff avoids the spurious IRQ 0.
+    let mut fixed_pit = saved_expired_pit;
+    fixed_pit.channels[0].mode = 0xff;
+    vm.set_pit2(&fixed_pit).unwrap();
+    clear_pic_master_irr(&vm);
+    thread::sleep(Duration::from_millis(15));
+    assert_eq!(pic_master_irr(&vm) & 1, 0);
+
+    eprintln!(
+        "pit2: periodic_mutated_irr=true, mode_0xff_stopped=true, ch0_count_load_time={}, mode0_spurious_reproduced=true",
+        saved_expired_pit.channels[0].count_load_time,
+    );
 }
 
 #[test]
