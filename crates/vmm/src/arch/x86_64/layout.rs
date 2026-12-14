@@ -1,5 +1,11 @@
 use primitive::Gpa;
 
+/// Start of the initial 32-bit protected-mode boot GDT in low guest RAM.
+pub(crate) const BOOT_GDT_START: Gpa = Gpa::new(0x500);
+
+/// Start of the null boot IDT in low guest RAM.
+pub(crate) const BOOT_IDT_START: Gpa = Gpa::new(0x520);
+
 /// Start of the PVH `hvm_start_info` structure in low guest RAM.
 pub(crate) const PVH_INFO_START: Gpa = Gpa::new(0x6000);
 
