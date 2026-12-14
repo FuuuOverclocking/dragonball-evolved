@@ -1,7 +1,40 @@
 use primitive::Gpa;
 
+/// Start of the PVH `hvm_start_info` structure in low guest RAM.
+pub(crate) const PVH_INFO_START: Gpa = Gpa::new(0x6000);
+
+/// Start of the PVH `hvm_memmap_table_entry` array in low guest RAM.
+pub(crate) const MEMMAP_START: Gpa = Gpa::new(0x7000);
+
+/// Start of the NUL-terminated guest kernel command line buffer in low guest RAM.
+pub(crate) const CMDLINE_START: Gpa = Gpa::new(0x2_0000);
+
+/// Maximum byte capacity of the guest kernel command line buffer (64 KiB).
+pub(crate) const CMDLINE_MAX_SIZE: usize = 0x1_0000;
+
+/// Start of the EBDA / legacy BIOS boot area reserved in the guest memory map.
+pub(crate) const EBDA_START: Gpa = Gpa::new(0x9_fc00);
+
+/// Start of high guest RAM above the 1 MiB legacy BIOS window.
+pub(crate) const HIGH_MEM_START: Gpa = Gpa::new(0x10_0000);
+
+/// Start of the 32-bit PCI / MMIO / APIC device hole (3 GiB).
+pub(crate) const MMIO32_START: Gpa = Gpa::new(0xc000_0000);
+
 /// 1-page identity map address required by KVM before creating vCPUs; must be below `KVM_TSS_START`.
 pub(crate) const KVM_IDENTITY_MAP_START: Gpa = Gpa::new(0xfffb_c000);
 
+/// Size of the KVM identity map reservation (1 x86 page, 4 KiB).
+pub(crate) const KVM_IDENTITY_MAP_SIZE: u64 = 0x1000;
+
 /// 3-page Task State Segment address required by KVM on Intel VT-x for real-mode execution.
 pub(crate) const KVM_TSS_START: Gpa = Gpa::new(0xfffb_d000);
+
+/// Size of the KVM TSS reservation (3 x86 pages, 12 KiB).
+pub(crate) const KVM_TSS_SIZE: u64 = 0x3000;
+
+/// Start of 64-bit guest RAM above the 32-bit MMIO hole (4 GiB).
+pub(crate) const RAM_64BIT_START: Gpa = Gpa::new(1 << 32);
+
+/// Start of the AMD HyperTransport reserved hole (1012 GiB), used as the upper RAM bound.
+pub(crate) const AMD_HT_HOLE_START: Gpa = Gpa::new(0xfd_0000_0000);
