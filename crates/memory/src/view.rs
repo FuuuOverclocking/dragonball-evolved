@@ -566,7 +566,7 @@ mod tests {
         let ro_id = RegionId::new(2);
         let vmem_id = RegionId::new(3);
 
-        let ram_range = GpaRange::from_start_len(Gpa::new(0), 2 * p).unwrap();
+        let ram_range = GpaRange::from_start_len(0.into(), 2 * p).unwrap();
         let ro_range = GpaRange::from_start_len(Gpa::new(2 * p), 2 * p).unwrap();
         // VirtioMem: 3 blocks of 2*p each (6*p total), placed at [6*p, 12*p).
         let vmem_range = GpaRange::from_start_len(Gpa::new(6 * p), 6 * p).unwrap();
@@ -694,7 +694,7 @@ mod tests {
             );
 
             // Static RAM lease holds zero counted tokens.
-            let static_lease = guard.lease_read(&[(Gpa::new(0), 64)]).unwrap();
+            let static_lease = guard.lease_read(&[(0.into(), 64)]).unwrap();
             assert_eq!(static_lease.token_count(), 0);
             drop(static_lease);
 
@@ -772,7 +772,7 @@ mod tests {
 
         let b0 = BackingId::new(0);
         let pmem_id = RegionId::new(10);
-        let pmem_range = GpaRange::from_start_len(Gpa::new(0), 2 * p).unwrap();
+        let pmem_range = GpaRange::from_start_len(0.into(), 2 * p).unwrap();
 
         let map = MemoryMap::new()
             .add_backing(
@@ -812,7 +812,7 @@ mod tests {
         let lease = {
             let guard = reader.view(&cell);
             guard
-                .lease_read(&[(Gpa::new(0), 8), (Gpa::new(p), 8)])
+                .lease_read(&[(0.into(), 8), (Gpa::new(p), 8)])
                 .unwrap()
         };
         // Two segments in the same Pmem region deduplicate to a single lease token.
@@ -836,8 +836,8 @@ mod tests {
         let mut buf = [0_u8; 4];
         let guard = reader.view(&cell);
         assert_eq!(
-            guard.read(Gpa::new(0), &mut buf),
-            Err(AccessError::Unmapped(Gpa::new(0)))
+            guard.read(0.into(), &mut buf),
+            Err(AccessError::Unmapped(0.into()))
         );
     }
 }

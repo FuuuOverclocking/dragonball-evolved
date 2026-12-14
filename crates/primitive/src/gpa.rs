@@ -24,3 +24,9 @@ impl Gpa {
         }
     }
 }
+
+impl From<u64> for Gpa {
+    fn from(raw: u64) -> Self {
+        Self(raw)
+    }
+}

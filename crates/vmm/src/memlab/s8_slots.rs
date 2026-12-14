@@ -75,7 +75,7 @@ fn run_s8a(config: QuirkConfig) {
         &[
             InitialSlot {
                 slot: MemslotId::new(0),
-                gpa: GpaRange::from_start_len(Gpa::new(0), CODE_LEN as u64).unwrap(),
+                gpa: GpaRange::from_start_len(0.into(), CODE_LEN as u64).unwrap(),
                 res_offset: 0,
                 file_offset: 0,
             },
@@ -159,7 +159,7 @@ fn run_s8a(config: QuirkConfig) {
 
     assert_eq!(interp.read(SWEEP_START), last_val);
     assert_eq!(
-        interp.read(Gpa::new(SWEEP_END.raw() - u64::from(GUEST_PAGE))),
+        interp.read((SWEEP_END.raw() - u64::from(GUEST_PAGE)).into()),
         last_val
     );
     assert_eq!(interp.mmio_exits(), 0);

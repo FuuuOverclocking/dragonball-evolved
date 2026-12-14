@@ -64,7 +64,7 @@ fn setup_vmem() -> (
     let backing_id = BackingId::new(0);
     let region_id = RegionId::new(1);
     let block_size = Pow2::new(BLOCK_SIZE).unwrap();
-    let range = GpaRange::from_start_len(Gpa::new(VMEM_BASE), VMEM_LEN).unwrap();
+    let range = GpaRange::from_start_len(VMEM_BASE.into(), VMEM_LEN).unwrap();
 
     let map = MemoryMap::new()
         .add_backing(
@@ -409,7 +409,7 @@ fn split_early_counterexample_demo() {
                 // Wait until buggy writer publishes v2 AND observes `counter.count() == 0` early.
                 b2.wait();
                 // Still on stale snapshot v1: reader legally acquires a brand-new lease!
-                guard.lease_write(&[(Gpa::new(VMEM_BASE), 4)]).unwrap()
+                guard.lease_write(&[(VMEM_BASE.into(), 4)]).unwrap()
             };
             online.quiescent();
             let _offline = online.offline();

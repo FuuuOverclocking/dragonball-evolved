@@ -43,7 +43,7 @@ fn cross_page_mmio_write_needs_second_run_before_eintr() {
 
     match vcpu.run().unwrap() {
         VcpuExit::MmioWrite { addr, data } => {
-            assert_eq!(addr, Gpa::new(0x2ffe));
+            assert_eq!(addr, 0x2ffe.into());
             fragments.push((addr, data.to_vec()));
         }
         other => panic!("expected first MmioWrite, got {other:?}"),
@@ -104,7 +104,7 @@ fn cross_page_mmio_read_completes_before_eintr() {
 
     match vcpu.run().unwrap() {
         VcpuExit::MmioRead { addr, data } => {
-            assert_eq!(addr, Gpa::new(0x2ffe));
+            assert_eq!(addr, 0x2ffe.into());
             let offset = (addr.raw() - 0x2ffe) as usize;
             data.copy_from_slice(&pattern[offset..offset + data.len()]);
             fragments.push((addr, data.len()));
@@ -168,7 +168,7 @@ fn single_mmio_write_then_eintr() {
 
     match vcpu.run().unwrap() {
         VcpuExit::MmioWrite { addr, data } => {
-            assert_eq!(addr, Gpa::new(0x3000));
+            assert_eq!(addr, 0x3000.into());
             assert_eq!(data, [0x44, 0x33, 0x22, 0x11]);
         }
         other => panic!("expected MmioWrite, got {other:?}"),

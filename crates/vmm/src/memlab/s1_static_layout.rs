@@ -17,7 +17,7 @@ use crate::memlab::guest::{
 #[test]
 fn s1_straddling_slot_load_and_hole_mmio() {
     const MIB: usize = 0x10_0000;
-    let entry = Gpa::new(0x1000);
+    let entry: Gpa = 0x1000.into();
 
     // VA = base + GPA across an 8 MiB reservation backed by an 8 MiB sealed memfd.
     // Slot 1 and slot 2 are adjacent in GPA (0x20_0000..0x40_0000) but backed by reversed,
@@ -29,19 +29,19 @@ fn s1_straddling_slot_load_and_hole_mmio() {
         &[
             InitialSlot {
                 slot: MemslotId::new(0),
-                gpa: GpaRange::from_start_len(Gpa::new(0), MIB as u64).unwrap(),
+                gpa: GpaRange::from_start_len(0.into(), MIB as u64).unwrap(),
                 res_offset: 0,
                 file_offset: 0,
             },
             InitialSlot {
                 slot: MemslotId::new(1),
-                gpa: GpaRange::from_start_len(Gpa::new(0x20_0000), MIB as u64).unwrap(),
+                gpa: GpaRange::from_start_len(0x20_0000.into(), MIB as u64).unwrap(),
                 res_offset: 0x20_0000,
                 file_offset: 0x50_0000,
             },
             InitialSlot {
                 slot: MemslotId::new(2),
-                gpa: GpaRange::from_start_len(Gpa::new(0x30_0000), MIB as u64).unwrap(),
+                gpa: GpaRange::from_start_len(0x30_0000.into(), MIB as u64).unwrap(),
                 res_offset: 0x30_0000,
                 file_offset: 0x20_0000,
             },
@@ -103,10 +103,10 @@ fn s1_straddling_slot_load_and_hole_mmio() {
     }
 
     assert_eq!(reports, vec![0x6655_4433, 0x5a5a_5a5a]);
-    assert_eq!(mmio_reads, vec![(Gpa::new(0x18_0000), 4)]);
+    assert_eq!(mmio_reads, vec![(0x18_0000.into(), 4)]);
     assert_eq!(
         mmio_writes,
-        vec![(Gpa::new(0x18_0010), 0x1234_5678_u32.to_le_bytes().to_vec())]
+        vec![(0x18_0010.into(), 0x1234_5678_u32.to_le_bytes().to_vec())]
     );
     assert_eq!(lab.memfd().pread_u32(0x20_0004), 0xcafe_f00d);
 }

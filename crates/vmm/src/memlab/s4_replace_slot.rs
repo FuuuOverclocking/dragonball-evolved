@@ -37,8 +37,8 @@ struct S4Fixture {
 }
 
 fn setup_s4_fixture(name: &str) -> S4Fixture {
-    let slot0_range = GpaRange::from_start_len(Gpa::new(0), MIB as u64).unwrap();
-    let slot1_range = GpaRange::from_start_len(Gpa::new(TARGET_GPA), TARGET_LEN).unwrap();
+    let slot0_range = GpaRange::from_start_len(0.into(), MIB as u64).unwrap();
+    let slot1_range = GpaRange::from_start_len(TARGET_GPA.into(), TARGET_LEN).unwrap();
 
     let (mut lab, ptrs) = Lab::new(
         name,
@@ -142,7 +142,7 @@ fn replace_slot_while_guest_reads() {
 
     let signal = KickSignal::install().unwrap();
     let fixture = setup_s4_fixture("memlab-s4-probe");
-    let entry = Gpa::new(0x1000);
+    let entry: Gpa = 0x1000.into();
 
     let code = assemble32(entry.raw(), |a| {
         let mut poll = a.create_label();
@@ -176,7 +176,7 @@ fn replace_slot_while_guest_reads() {
                             .send(VcpuEvent::Report(u32::from_le_bytes(bytes)))
                             .unwrap();
                     }
-                    VcpuExit::MmioRead { addr, data } if addr == Gpa::new(TARGET_GPA) => {
+                    VcpuExit::MmioRead { addr, data } if addr == TARGET_GPA.into() => {
                         assert_eq!(data.len(), 4);
                         data.copy_from_slice(&SENTINEL.to_le_bytes());
                         event_tx.send(VcpuEvent::Mmio).unwrap();

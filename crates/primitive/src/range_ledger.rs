@@ -261,14 +261,14 @@ mod tests {
     #[test]
     fn boundary_and_error_cases() {
         let empty = RangeLedger::<Gpa, u8>::new();
-        let win = GpaRange::new(Gpa::new(u64::MAX - 10), Gpa::new(u64::MAX)).unwrap();
+        let win = GpaRange::new((u64::MAX - 10).into(), u64::MAX.into()).unwrap();
 
         assert_eq!(
             empty.allocate(win, 0, Pow2::ONE, 1),
             Err(RangeLedgerError::ZeroLength)
         );
 
-        let high_win = GpaRange::new(Gpa::new(u64::MAX - 1), Gpa::new(u64::MAX)).unwrap();
+        let high_win = GpaRange::new((u64::MAX - 1).into(), u64::MAX.into()).unwrap();
         assert!(matches!(
             empty.allocate(high_win, 1, Pow2::new(4).unwrap(), 1),
             Err(RangeLedgerError::NoSpace { .. })
@@ -277,15 +277,15 @@ mod tests {
         let (l1, allocated) = empty.allocate(win, 1, Pow2::ONE, 7).unwrap();
         assert_eq!(
             allocated,
-            GpaRange::from_start_len(Gpa::new(u64::MAX - 10), 1).unwrap()
+            GpaRange::from_start_len((u64::MAX - 10).into(), 1).unwrap()
         );
         assert_eq!(l1.release(win), Err(RangeLedgerError::NotFound(win)));
         let (l2, owner) = l1.release(allocated).unwrap();
         assert_eq!(owner, 7);
         assert_eq!(l2, empty);
 
-        let r1 = GpaRange::from_start_len(Gpa::new(10), 10).unwrap();
-        let r2 = GpaRange::from_start_len(Gpa::new(15), 5).unwrap();
+        let r1 = GpaRange::from_start_len(10.into(), 10).unwrap();
+        let r2 = GpaRange::from_start_len(15.into(), 5).unwrap();
         let l = empty.reserve_exact(r1, 1).unwrap();
         assert_eq!(
             l.reserve_exact(r2, 2),

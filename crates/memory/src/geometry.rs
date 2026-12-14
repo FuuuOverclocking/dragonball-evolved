@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn default_1gib_slot_on_1_5gib_region_has_smaller_tail_slot() {
         let cfg = VirtioMemConfig {
-            base: Gpa::new(4 * GIB),
+            base: (4 * GIB).into(),
             region_size: GIB + 512 * MIB,
             block_size: 2 * MIB,
             slot_size: DEFAULT_SLOT_SIZE,
@@ -276,11 +276,11 @@ mod tests {
         assert_eq!(geom.block_count, 768);
         assert_eq!(
             geom.slot_range(0),
-            GpaRange::from_start_len(Gpa::new(4 * GIB), GIB)
+            GpaRange::from_start_len((4 * GIB).into(), GIB)
         );
         assert_eq!(
             geom.slot_range(1),
-            GpaRange::from_start_len(Gpa::new(5 * GIB), 512 * MIB)
+            GpaRange::from_start_len((5 * GIB).into(), 512 * MIB)
         );
         assert_eq!(geom.slot_range(2), None);
         assert_eq!(geom.blocks_in_slot(0), 0..512);
@@ -301,7 +301,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(0),
+                    base: 0.into(),
                     region_size: 6 * MIB,
                     block_size: 3 * MIB,
                     slot_size: 6 * MIB,
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(0),
+                    base: 0.into(),
                     region_size: 4 * MIB,
                     block_size: MIB,
                     slot_size: 2 * MIB,
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(0),
+                    base: 0.into(),
                     region_size: 4 * MIB,
                     block_size: 2 * MIB,
                     slot_size: MIB,
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(0),
+                    base: 0.into(),
                     region_size: 6 * MIB,
                     block_size: 2 * MIB,
                     slot_size: 3 * MIB,
@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(0),
+                    base: 0.into(),
                     region_size: 6 * MIB,
                     block_size: 2 * MIB,
                     slot_size: 2 * MIB,
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(0),
+                    base: 0.into(),
                     region_size: MIB,
                     block_size: 2 * MIB,
                     slot_size: 4 * MIB,
@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(0),
+                    base: 0.into(),
                     region_size: 5 * MIB,
                     block_size: 2 * MIB,
                     slot_size: 4 * MIB,
@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(0),
+                    base: 0.into(),
                     region_size: 6 * MIB,
                     block_size: 2 * MIB,
                     slot_size: 4 * MIB,
@@ -440,7 +440,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(MIB),
+                    base: MIB.into(),
                     region_size: 4 * MIB,
                     block_size: 2 * MIB,
                     slot_size: 4 * MIB,
@@ -448,7 +448,7 @@ mod tests {
                 &host,
             ),
             Err(VirtioMemConfigError::BaseUnaligned {
-                base: Gpa::new(MIB),
+                base: MIB.into(),
                 required_align: 2 * MIB,
             })
         );
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(u64::MAX - 2 * MIB + 1),
+                    base: (u64::MAX - 2 * MIB + 1).into(),
                     region_size: 4 * MIB,
                     block_size: 2 * MIB,
                     slot_size: 4 * MIB,
@@ -465,7 +465,7 @@ mod tests {
                 &host,
             ),
             Err(VirtioMemConfigError::RangeOverflow {
-                base: Gpa::new(u64::MAX - 2 * MIB + 1),
+                base: (u64::MAX - 2 * MIB + 1).into(),
                 region_size: 4 * MIB,
             })
         );
@@ -478,7 +478,7 @@ mod tests {
         assert_eq!(
             validate_virtio_mem_config(
                 &VirtioMemConfig {
-                    base: Gpa::new(0),
+                    base: 0.into(),
                     region_size: 10 * MIB,
                     block_size: 2 * MIB,
                     slot_size: 4 * MIB,

@@ -179,7 +179,7 @@ impl Interp {
 
 #[cfg(test)]
 mod tests {
-    use primitive::{Gpa, GpaRange, MemslotId, VcpuId};
+    use primitive::{GpaRange, MemslotId, VcpuId};
 
     use super::{Interp, program};
     use crate::memlab::guest::{InitialSlot, Lab, read_u32, write_bytes};
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn interp_read_write_roundtrip() {
         const MIB: usize = 0x10_0000;
-        let entry = Gpa::new(0x1000);
+        let entry = 0x1000.into();
         let (lab, ptrs) = Lab::new(
             "memlab-interp",
             (4 * MIB) as u64,
@@ -195,13 +195,13 @@ mod tests {
             &[
                 InitialSlot {
                     slot: MemslotId::new(0),
-                    gpa: GpaRange::from_start_len(Gpa::new(0), MIB as u64).unwrap(),
+                    gpa: GpaRange::from_start_len(0.into(), MIB as u64).unwrap(),
                     res_offset: 0,
                     file_offset: 0,
                 },
                 InitialSlot {
                     slot: MemslotId::new(1),
-                    gpa: GpaRange::from_start_len(Gpa::new(0x20_0000), (2 * MIB) as u64).unwrap(),
+                    gpa: GpaRange::from_start_len(0x20_0000.into(), (2 * MIB) as u64).unwrap(),
                     res_offset: 0x20_0000,
                     file_offset: 0x20_0000,
                 },
@@ -214,7 +214,7 @@ mod tests {
         unsafe { write_bytes(ptrs[0], 0x1000, &code) };
 
         let mut interp = Interp::new(lab.create_vcpu(VcpuId::new(0), entry));
-        let target = Gpa::new(0x20_0040);
+        let target = 0x20_0040.into();
         interp.write(target, 0x1357_9bdf);
         assert_eq!(interp.read(target), 0x1357_9bdf);
 

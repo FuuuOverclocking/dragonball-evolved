@@ -124,20 +124,19 @@ impl<A: Address> AddrRange<A> {
 #[cfg(test)]
 mod tests {
     use super::{AddrRange, GpaRange, PioRange};
-    use crate::gpa::Gpa;
     use crate::pio::PioPort;
 
     #[test]
     fn constructors_and_edge_cases() {
-        let single_max = GpaRange::from_start_len(Gpa::new(u64::MAX), 1).unwrap();
-        assert_eq!(single_max.start(), Gpa::new(u64::MAX));
-        assert_eq!(single_max.last(), Gpa::new(u64::MAX));
+        let single_max = GpaRange::from_start_len(u64::MAX.into(), 1).unwrap();
+        assert_eq!(single_max.start(), u64::MAX.into());
+        assert_eq!(single_max.last(), u64::MAX.into());
         assert_eq!(single_max.len(), 1);
 
-        assert!(GpaRange::from_start_len(Gpa::new(0), 0).is_none());
-        assert!(GpaRange::from_start_len(Gpa::new(u64::MAX), 2).is_none());
-        assert!(GpaRange::new(Gpa::new(10), Gpa::new(9)).is_none());
-        assert!(GpaRange::new(Gpa::new(0), Gpa::new(u64::MAX)).is_none());
+        assert!(GpaRange::from_start_len(0.into(), 0).is_none());
+        assert!(GpaRange::from_start_len(u64::MAX.into(), 2).is_none());
+        assert!(GpaRange::new(10.into(), 9.into()).is_none());
+        assert!(GpaRange::new(0.into(), u64::MAX.into()).is_none());
 
         let full_pio = PioRange::new(PioPort::new(0), PioPort::new(u16::MAX)).unwrap();
         assert_eq!(full_pio.len(), 65536);
@@ -146,14 +145,14 @@ mod tests {
 
     #[test]
     fn overlaps_and_contains() {
-        let a = GpaRange::new(Gpa::new(10), Gpa::new(20)).unwrap();
-        let b = GpaRange::new(Gpa::new(20), Gpa::new(30)).unwrap();
-        let c = GpaRange::new(Gpa::new(21), Gpa::new(30)).unwrap();
-        let inner = GpaRange::new(Gpa::new(12), Gpa::new(18)).unwrap();
+        let a = GpaRange::new(10.into(), 20.into()).unwrap();
+        let b = GpaRange::new(20.into(), 30.into()).unwrap();
+        let c = GpaRange::new(21.into(), 30.into()).unwrap();
+        let inner = GpaRange::new(12.into(), 18.into()).unwrap();
 
-        assert!(a.contains(Gpa::new(10)));
-        assert!(a.contains(Gpa::new(20)));
-        assert!(!a.contains(Gpa::new(21)));
+        assert!(a.contains(10.into()));
+        assert!(a.contains(20.into()));
+        assert!(!a.contains(21.into()));
         assert!(a.contains_range(&inner));
         assert!(!inner.contains_range(&a));
         assert!(a.overlaps(&b));

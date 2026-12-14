@@ -179,7 +179,7 @@ impl KvmVcpu {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use primitive::{Gpa, GpaRange, MemslotId, PioPort, VcpuId};
+    use primitive::{GpaRange, MemslotId, PioPort, VcpuId};
 
     use super::{KvmVcpu, VcpuExit};
     use crate::kvm::context::KvmContext;
@@ -194,7 +194,7 @@ pub(super) mod tests {
         let mut page = TestPage::alloc_page();
         page.write_bytes(code);
 
-        let range = GpaRange::from_start_len(Gpa::new(0x1000), 0x1000).unwrap();
+        let range = GpaRange::from_start_len(0x1000.into(), 0x1000).unwrap();
         // SAFETY: `page` stays alive and mapped in the returned tuple alongside `vm`
         // across `create_irqchip` and for the lifetime of the test.
         unsafe {

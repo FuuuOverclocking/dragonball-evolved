@@ -95,7 +95,7 @@ pub(crate) fn plan_guest_ram(size: u64, page: Pow2) -> Result<MemoryMap, LayoutE
     )?;
 
     let low_size = size.min(MMIO32_START.raw());
-    let low_range = GpaRange::from_start_len(Gpa::new(0), low_size).expect("low RAM range valid");
+    let low_range = GpaRange::from_start_len(0.into(), low_size).expect("low RAM range valid");
     let map = map.add_region(
         low_range,
         RegionRecord {
@@ -153,7 +153,7 @@ fn reserve_32bit_hole(map: MemoryMap, tss_end: u64) -> Result<MemoryMap, LayoutE
 #[cfg(test)]
 mod tests {
     use memory::project_memslots;
-    use primitive::{Gpa, GpaRange, Pow2, RegionId};
+    use primitive::{GpaRange, Pow2, RegionId};
 
     use super::{
         GUEST_RAM_BACKING, HIGH_RAM, LOW_RAM, LayoutError, MAX_GUEST_RAM, MIN_GUEST_RAM,
@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(regions.len(), 1);
         assert_eq!(
             regions[0].0,
-            GpaRange::from_start_len(Gpa::new(0), size).unwrap()
+            GpaRange::from_start_len(0.into(), size).unwrap()
         );
         assert_eq!(regions[0].1.id, LOW_RAM);
         assert_eq!(regions[0].1.backing, GUEST_RAM_BACKING);
@@ -208,7 +208,7 @@ mod tests {
         assert_eq!(regions.len(), 1);
         assert_eq!(
             regions[0].0,
-            GpaRange::from_start_len(Gpa::new(0), size).unwrap()
+            GpaRange::from_start_len(0.into(), size).unwrap()
         );
         assert_eq!(regions[0].1.id, LOW_RAM);
         assert!(map.region(HIGH_RAM).is_none());
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(regions.len(), 2);
         assert_eq!(
             regions[0].0,
-            GpaRange::from_start_len(Gpa::new(0), 3 * GIB).unwrap()
+            GpaRange::from_start_len(0.into(), 3 * GIB).unwrap()
         );
         assert_eq!(regions[0].1.id, LOW_RAM);
         assert_eq!(regions[0].1.backing_offset, 0);
@@ -290,7 +290,7 @@ mod tests {
                 MMIO32_START,
                 KVM_IDENTITY_MAP_START,
                 KVM_TSS_START,
-                Gpa::new(KVM_TSS_START.raw() + KVM_TSS_SIZE),
+                (KVM_TSS_START.raw() + KVM_TSS_SIZE).into(),
             ] {
                 let probe_range = GpaRange::from_start_len(probe, PAGE_4K.get()).unwrap();
                 let res = map.add_region(

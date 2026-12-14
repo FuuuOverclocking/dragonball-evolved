@@ -207,14 +207,14 @@ mod tests {
 
     #[test]
     fn flat_protected_mode_smoke() {
-        let entry = Gpa::new(0x1000);
+        let entry: Gpa = 0x1000.into();
         let (lab, ptrs) = Lab::new(
             "memlab-smoke",
             0x10_0000,
             0x10_0000,
             &[InitialSlot {
                 slot: MemslotId::new(0),
-                gpa: GpaRange::from_start_len(Gpa::new(0), 0x10_0000).unwrap(),
+                gpa: GpaRange::from_start_len(0.into(), 0x10_0000).unwrap(),
                 res_offset: 0,
                 file_offset: 0,
             }],

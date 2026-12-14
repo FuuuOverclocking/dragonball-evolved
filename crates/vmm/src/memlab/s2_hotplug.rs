@@ -42,7 +42,7 @@ fn boot_map(total_bytes: u64) -> MemoryMap {
         )
         .unwrap()
         .add_region(
-            GpaRange::from_start_len(Gpa::new(0), MIB).unwrap(),
+            GpaRange::from_start_len(0.into(), MIB).unwrap(),
             RegionRecord {
                 id: RegionId::new(0),
                 kind: RegionKind::Ram,
@@ -102,7 +102,7 @@ fn s2_hot_add_region_via_pure_diff() {
     const TARGET_GPA: Gpa = Gpa::new(4 * MIB);
     const MAGIC: u32 = 0xC0FF_EE00;
 
-    let entry = Gpa::new(0x1000);
+    let entry = 0x1000.into();
     let map0 = boot_map(TOTAL_BYTES);
     let initial_slots = initial_slots_from_map(&map0);
 
@@ -174,7 +174,7 @@ fn s2_virtio_mem_plug_then_retire() {
     const BLOCK_LEN: u64 = 2 * MIB;
     const PATTERN: u32 = 0xDEAD_BEEF;
 
-    let entry = Gpa::new(0x1000);
+    let entry = 0x1000.into();
     let geom = validate_virtio_mem_config(
         &VirtioMemConfig {
             base: VMEM_BASE,

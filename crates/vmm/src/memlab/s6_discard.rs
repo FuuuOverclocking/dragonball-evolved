@@ -37,13 +37,13 @@ fn setup_s6(name: &str) -> (Lab, NonNull<u8>, Interp, u64) {
         &[
             InitialSlot {
                 slot: MemslotId::new(0),
-                gpa: GpaRange::from_start_len(Gpa::new(0), MIB as u64).unwrap(),
+                gpa: GpaRange::from_start_len(0.into(), MIB as u64).unwrap(),
                 res_offset: 0,
                 file_offset: 0,
             },
             InitialSlot {
                 slot: MemslotId::new(1),
-                gpa: GpaRange::from_start_len(Gpa::new(DATA_GPA), (2 * MIB) as u64).unwrap(),
+                gpa: GpaRange::from_start_len(DATA_GPA.into(), (2 * MIB) as u64).unwrap(),
                 res_offset: usize::try_from(DATA_GPA).unwrap(),
                 file_offset: DATA_FILE_OFFSET,
             },

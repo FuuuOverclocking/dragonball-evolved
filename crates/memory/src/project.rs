@@ -202,10 +202,10 @@ mod tests {
 
     #[test]
     fn replacements_and_apply_errors() {
-        let r0 = GpaRange::from_start_len(Gpa::new(0), 2 * PAGE).unwrap();
-        let r1 = GpaRange::from_start_len(Gpa::new(4 * PAGE), 2 * PAGE).unwrap();
-        let r_overlap = GpaRange::from_start_len(Gpa::new(PAGE), 2 * PAGE).unwrap();
-        let r_disjoint = GpaRange::from_start_len(Gpa::new(8 * PAGE), PAGE).unwrap();
+        let r0 = GpaRange::from_start_len(0.into(), 2 * PAGE).unwrap();
+        let r1 = GpaRange::from_start_len((4 * PAGE).into(), 2 * PAGE).unwrap();
+        let r_overlap = GpaRange::from_start_len(PAGE.into(), 2 * PAGE).unwrap();
+        let r_disjoint = GpaRange::from_start_len((8 * PAGE).into(), PAGE).unwrap();
 
         let s0_old = MemslotSpec {
             range: r0,

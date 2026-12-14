@@ -119,7 +119,7 @@ impl<S> KvmVm<S> {
 
     /// Unregisters a previously-configured guest memory slot.
     pub(crate) fn delete_memslot(&self, slot: MemslotId) -> Result<(), KvmError> {
-        let region = to_kvm_memory_region(slot, Gpa::new(0), 0, 0, MemslotFlags::default());
+        let region = to_kvm_memory_region(slot, 0.into(), 0, 0, MemslotFlags::default());
         // SAFETY: `memory_size == 0` deletes the slot and references no userspace memory.
         unsafe { self.fd.set_user_memory_region(region) }
             .map_err(kvm_op(KvmOp::SetUserMemoryRegion))
@@ -165,7 +165,7 @@ fn to_kvm_memory_region(
 pub(super) mod tests {
     use std::ptr::{NonNull, copy_nonoverlapping, null_mut};
 
-    use primitive::{Gpa, GpaRange, MemslotId, VcpuId};
+    use primitive::{GpaRange, MemslotId, VcpuId};
     use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
 
     use super::{KvmVm, MemslotFlags};
@@ -230,7 +230,7 @@ pub(super) mod tests {
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let vm = KvmVm::create(&ctx).unwrap();
         let page = TestPage::alloc_page();
-        let range = GpaRange::from_start_len(Gpa::new(0x1000), 0x1000).unwrap();
+        let range = GpaRange::from_start_len(0x1000.into(), 0x1000).unwrap();
         let slot = MemslotId::new(0);
 
         // SAFETY: `page` remains mapped and valid until `delete_memslot` completes below.

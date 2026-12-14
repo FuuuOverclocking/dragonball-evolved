@@ -306,7 +306,7 @@ mod tests {
     use std::ptr::NonNull;
     use std::sync::Arc;
 
-    use primitive::{Gpa, Pow2, RegionId};
+    use primitive::{Pow2, RegionId};
 
     use super::{
         DirtySpan, GuestWriteLease, LeaseTable, LeaseToken, RawSegment, observe_leases_drained,
@@ -331,12 +331,12 @@ mod tests {
         let seg0 = RawSegment {
             ptr: NonNull::dangling(),
             len: 4096,
-            gpa: Gpa::new(0),
+            gpa: 0.into(),
         };
         let seg1 = RawSegment {
             ptr: NonNull::dangling(),
             len: 2 * 4096,
-            gpa: Gpa::new(4096),
+            gpa: 4096.into(),
         };
 
         // 1. finish(5000) marks page 0 (full seg0) and page 1 (first 904 bytes of seg1), not page 2.

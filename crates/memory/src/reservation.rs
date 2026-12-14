@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(res.len(), limit);
         assert_eq!((res.base().as_ptr() as usize) & (RESERVATION_ALIGN - 1), 0);
 
-        let hva0 = res.hva(Gpa::new(0)).unwrap();
+        let hva0 = res.hva(0.into()).unwrap();
         let hva_mid = res.hva(Gpa::new(page + 0x123)).unwrap();
         assert_eq!(hva0, res.base());
         assert_eq!(
@@ -305,7 +305,7 @@ mod tests {
         );
         assert!(res.hva(Gpa::new(limit)).is_none());
 
-        let exact = GpaRange::from_start_len(Gpa::new(0), limit).unwrap();
+        let exact = GpaRange::from_start_len(0.into(), limit).unwrap();
         assert_eq!(res.hva_range(exact), Some(res.base()));
         let over = GpaRange::from_start_len(Gpa::new(limit - page), 2 * page).unwrap();
         assert!(res.hva_range(over).is_none());

@@ -624,7 +624,7 @@ mod tests {
         );
 
         // MissingBacking
-        let r0 = GpaRange::from_start_len(Gpa::new(0), MIB).unwrap();
+        let r0 = GpaRange::from_start_len(0.into(), MIB).unwrap();
         assert_eq!(
             map.add_region(r0, ram_record(0, 99, 0)),
             Err(MapError::MissingBacking {
@@ -646,12 +646,12 @@ mod tests {
         );
 
         // UnalignedRegion (start, len, offset)
-        let unaligned_start = GpaRange::from_start_len(Gpa::new(1), PAGE).unwrap();
+        let unaligned_start = GpaRange::from_start_len(1.into(), PAGE).unwrap();
         assert!(matches!(
             map.add_region(unaligned_start, ram_record(0, 0, 0)),
             Err(MapError::UnalignedRegion { .. })
         ));
-        let unaligned_len = GpaRange::from_start_len(Gpa::new(0), PAGE + 1).unwrap();
+        let unaligned_len = GpaRange::from_start_len(0.into(), PAGE + 1).unwrap();
         assert!(matches!(
             map.add_region(unaligned_len, ram_record(0, 0, 0)),
             Err(MapError::UnalignedRegion { .. })
@@ -679,7 +679,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let huge_range = GpaRange::from_start_len(Gpa::new(0), huge_len).unwrap();
+        let huge_range = GpaRange::from_start_len(0.into(), huge_len).unwrap();
         assert!(matches!(
             map_tiny_page.add_region(huge_range, vmem_record(0, 0, 0, 1)),
             Err(MapError::SlotCountOverflow { .. })
@@ -688,7 +688,7 @@ mod tests {
         // DuplicateRegion & GpaLedger overlap
         let map = map
             .reserve_arch(
-                GpaRange::from_start_len(Gpa::new(0x000a_0000), 6 * PAGE).unwrap(),
+                GpaRange::from_start_len(0x000a_0000.into(), 6 * PAGE).unwrap(),
                 ArchReserveKind::BootLow,
             )
             .unwrap();
@@ -697,9 +697,9 @@ mod tests {
             Err(MapError::GpaLedger(RangeLedgerError::Overlap { .. }))
         ));
 
-        let r1 = GpaRange::from_start_len(Gpa::new(MIB), MIB).unwrap();
+        let r1 = GpaRange::from_start_len(MIB.into(), MIB).unwrap();
         let map = map.add_region(r1, ram_record(1, 0, 0)).unwrap();
-        let r2 = GpaRange::from_start_len(Gpa::new(2 * MIB), MIB).unwrap();
+        let r2 = GpaRange::from_start_len((2 * MIB).into(), MIB).unwrap();
         assert_eq!(
             map.add_region(r2, ram_record(1, 0, MIB)),
             Err(MapError::DuplicateRegion(RegionId::new(1)))
@@ -745,7 +745,7 @@ mod tests {
         );
 
         // VirtioMem slot errors: SlotKindMismatch, SlotIndexOutOfRange, SlotAlreadyAttached, Exhausted
-        let vmem_range = GpaRange::from_start_len(Gpa::new(4 * MIB), 3 * MIB).unwrap();
+        let vmem_range = GpaRange::from_start_len((4 * MIB).into(), 3 * MIB).unwrap();
         let map = map
             .add_region(vmem_range, vmem_record(2, 0, 2 * MIB, 2 * MIB))
             .unwrap();
@@ -790,7 +790,7 @@ mod tests {
     fn serde_rejects_corrupted_snapshots() {
         let valid = base_map()
             .add_region(
-                GpaRange::from_start_len(Gpa::new(0), 2 * MIB).unwrap(),
+                GpaRange::from_start_len(0.into(), 2 * MIB).unwrap(),
                 vmem_record(1, 0, 0, MIB),
             )
             .unwrap();

@@ -232,7 +232,7 @@ mod tests {
     use core::num::NonZeroU64;
     use std::collections::BTreeSet;
 
-    use primitive::{BackingId, Gpa, GpaRange, MemslotId, Pow2, RegionId};
+    use primitive::{BackingId, GpaRange, MemslotId, Pow2, RegionId};
 
     use super::{
         RestoreValidationError, RestoreValidationInput, VirtioMemRestoreView, validate_restore,
@@ -277,7 +277,7 @@ mod tests {
             )
             .unwrap()
             .add_region(
-                GpaRange::from_start_len(Gpa::new(0), 4 * MIB).unwrap(),
+                GpaRange::from_start_len(0.into(), 4 * MIB).unwrap(),
                 RegionRecord {
                     id: RegionId::new(0),
                     kind: RegionKind::Ram,
@@ -288,7 +288,7 @@ mod tests {
             )
             .unwrap()
             .add_region(
-                GpaRange::from_start_len(Gpa::new(8 * MIB), 8 * MIB).unwrap(),
+                GpaRange::from_start_len((8 * MIB).into(), 8 * MIB).unwrap(),
                 RegionRecord {
                     id: RegionId::new(1),
                     kind: RegionKind::VirtioMem {
@@ -301,7 +301,7 @@ mod tests {
             )
             .unwrap()
             .add_region(
-                GpaRange::from_start_len(Gpa::new(16 * MIB), 4 * MIB).unwrap(),
+                GpaRange::from_start_len((16 * MIB).into(), 4 * MIB).unwrap(),
                 RegionRecord {
                     id: RegionId::new(2),
                     kind: RegionKind::Pmem,

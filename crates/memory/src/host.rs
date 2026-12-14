@@ -406,7 +406,7 @@ mod tests {
         let dimm_id = RegionId::new(10);
         let vmem_id = RegionId::new(11);
         host.map_region(
-            GpaRange::from_start_len(Gpa::new(0), 2 * p).unwrap(),
+            GpaRange::from_start_len(0.into(), 2 * p).unwrap(),
             &RegionRecord {
                 id: dimm_id,
                 kind: RegionKind::Dimm,
