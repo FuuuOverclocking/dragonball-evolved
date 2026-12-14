@@ -3,10 +3,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use kvm_bindings::KVM_API_VERSION;
+use kvm_bindings::{CpuId, KVM_API_VERSION, KVM_MAX_CPUID_ENTRIES};
 use kvm_ioctls::Kvm;
 
 use crate::kvm::capability::REQUIRED_CAPS;
+use crate::kvm::error::{KvmError, KvmOp, kvm_op};
 
 pub struct KvmContext {
     pub fd: Kvm,
@@ -37,6 +38,13 @@ impl KvmContext {
 
         Ok(Self { fd })
     }
+
+    /// Queries the host KVM supported CPUID table (`KVM_GET_SUPPORTED_CPUID`).
+    pub(crate) fn supported_cpuid(&self) -> Result<CpuId, KvmError> {
+        self.fd
+            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
+            .map_err(kvm_op(KvmOp::GetSupportedCpuid))
+    }
 }
 
 #[cfg(test)]
@@ -58,5 +66,14 @@ mod tests {
     #[test]
     fn opens_dev_kvm_with_required_capabilities() {
         KvmContext::from_dev_path("/dev/kvm").unwrap();
+    }
+
+    #[test]
+    fn supported_cpuid_contains_leaf_1() {
+        let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
+        let cpuid = ctx.supported_cpuid().unwrap();
+        let entries = cpuid.as_slice();
+        assert!(!entries.is_empty());
+        assert!(entries.iter().any(|entry| entry.function == 1));
     }
 }

@@ -10,6 +10,8 @@ pub(crate) struct KvmError {
 /// Identifies which KVM ioctl failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, displaydoc::Display)]
 pub(crate) enum KvmOp {
+    /// KVM_GET_SUPPORTED_CPUID
+    GetSupportedCpuid,
     /// KVM_CREATE_VM
     CreateVm,
     /// KVM_SET_IDENTITY_MAP_ADDR
@@ -20,6 +22,8 @@ pub(crate) enum KvmOp {
     CreateIrqchip,
     /// KVM_CREATE_PIT2
     CreatePit2,
+    /// KVM_IRQFD
+    RegisterIrqfd,
     /// KVM_SET_USER_MEMORY_REGION
     SetUserMemoryRegion,
     /// KVM_ENABLE_CAP

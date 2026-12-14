@@ -6,7 +6,8 @@ use kvm_bindings::{
     KVM_X86_QUIRK_SLOT_ZAP_ALL, kvm_enable_cap, kvm_pit_config, kvm_userspace_memory_region,
 };
 use kvm_ioctls::VmFd;
-use primitive::{Gpa, GpaRange, MemslotId, VcpuId};
+use primitive::{Gpa, GpaRange, Gsi, MemslotId, VcpuId};
+use vmm_sys_util::eventfd::EventFd;
 
 use crate::arch::x86_64::layout::{KVM_IDENTITY_MAP_START, KVM_TSS_START};
 use crate::kvm::context::KvmContext;
@@ -135,6 +136,13 @@ impl KvmVm<IrqchipReady> {
             .map_err(kvm_op(KvmOp::CreateVcpu))?;
         Ok(KvmVcpu::new(id, fd))
     }
+
+    /// Registers an `eventfd` to inject interrupts on `gsi` via the in-kernel IRQCHIP.
+    pub(crate) fn register_irqfd(&self, evt: &EventFd, gsi: Gsi) -> Result<(), KvmError> {
+        self.fd
+            .register_irqfd(evt, gsi.raw())
+            .map_err(kvm_op(KvmOp::RegisterIrqfd))
+    }
 }
 
 fn to_kvm_memory_region(
@@ -165,8 +173,9 @@ fn to_kvm_memory_region(
 pub(super) mod tests {
     use std::ptr::{NonNull, copy_nonoverlapping, null_mut};
 
-    use primitive::{GpaRange, MemslotId, VcpuId};
+    use primitive::{GpaRange, Gsi, MemslotId, VcpuId};
     use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
+    use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
     use super::{KvmVm, MemslotFlags};
     use crate::kvm::context::KvmContext;
@@ -251,5 +260,13 @@ pub(super) mod tests {
         let vm = vm.create_irqchip().unwrap();
         let vcpu = vm.create_vcpu(VcpuId::new(0)).unwrap();
         assert_eq!(vcpu.id(), VcpuId::new(0));
+    }
+
+    #[test]
+    fn register_irqfd_succeeds_after_irqchip() {
+        let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
+        let vm = KvmVm::create(&ctx).unwrap().create_irqchip().unwrap();
+        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        vm.register_irqfd(&evt, Gsi::new(4)).unwrap();
     }
 }
