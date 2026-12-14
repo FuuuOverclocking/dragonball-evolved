@@ -5,6 +5,8 @@
 
 mod capability;
 mod context;
+#[cfg(test)]
+mod convergence_tests;
 mod error;
 mod kick;
 mod vcpu;
