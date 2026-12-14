@@ -8,6 +8,8 @@ mod lifecycle;
 #[cfg(test)]
 mod memlab;
 mod process_ctx;
+#[cfg(test)]
+mod smoke;
 mod vmm_server;
 
 use std::sync::{Arc, Mutex};
