@@ -25,9 +25,15 @@ const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
 const APIC_SPIV_OFFSET: usize = 0x0f0;
 const APIC_IRR_OFFSET: usize = 0x200;
 const APIC_LVTT_OFFSET: usize = 0x320;
+const APIC_TMICT_OFFSET: usize = 0x380;
+const APIC_TMCCT_OFFSET: usize = 0x390;
+const APIC_TDCR_OFFSET: usize = 0x3e0;
 
 const APIC_SPIV_SW_ENABLE: u32 = 0x100;
+const APIC_LVT_TIMER_ONESHOT: u32 = 0;
+const APIC_LVT_TIMER_PERIODIC: u32 = 1 << 17;
 const APIC_LVT_TIMER_TSCDEADLINE: u32 = 2 << 17;
+const APIC_TDCR_DIV_1: u32 = 0x0b;
 
 const CPUID_FEAT_ECX_TSC_DEADLINE: u32 = 1 << 24;
 
@@ -537,6 +543,128 @@ fn tsc_deadline_expiry_while_parked_and_rearm_after_tsc_shift() {
 }
 
 #[test]
+fn lapic_oneshot_tmcct_decays_while_parked_and_saved_lapic_restores_it() {
+    let vector: u8 = 0x41;
+    let mut mem = GuestMem::alloc(0x2000);
+    install_real_mode_irq_guest(&mut mem, vector);
+    let (kvm, vm) = create_vm_with_ram(&mem, 0x0000);
+    let mut vcpu = create_cpuid_vcpu(&kvm, &vm, 0, 0x1000);
+
+    // Program one-shot LAPIC timer: 60 ms at 1 GHz APIC bus clock (divide by 1).
+    let initial_count = 60_000_000u32;
+    let mut lapic = vcpu.get_lapic().unwrap();
+    lapic_write_reg(&mut lapic, APIC_SPIV_OFFSET, APIC_SPIV_SW_ENABLE | 0xff);
+    lapic_write_reg(
+        &mut lapic,
+        APIC_LVTT_OFFSET,
+        APIC_LVT_TIMER_ONESHOT | u32::from(vector),
+    );
+    lapic_write_reg(&mut lapic, APIC_TDCR_OFFSET, APIC_TDCR_DIV_1);
+    lapic_write_reg(&mut lapic, APIC_TMICT_OFFSET, initial_count);
+    lapic_write_reg(&mut lapic, APIC_TMCCT_OFFSET, initial_count);
+    vcpu.set_lapic(&lapic).unwrap();
+
+    // Immediate snapshot captures the true remaining TMCCT.
+    let lapic_at_pause = vcpu.get_lapic().unwrap();
+    let tmcct_at_pause = lapic_read_reg(&lapic_at_pause, APIC_TMCCT_OFFSET);
+    assert!(
+        tmcct_at_pause > 40_000_000,
+        "expected ~60M remaining ticks at pause, got {tmcct_at_pause}"
+    );
+
+    // Park in userspace longer than 60 ms.
+    thread::sleep(Duration::from_millis(85));
+
+    // Late KVM_GET_LAPIC sees TMCCT decayed to 0 while APIC_IRR is still untouched.
+    let lapic_late = vcpu.get_lapic().unwrap();
+    assert!(!lapic_irr_has_vector(&lapic_late, vector));
+    assert_eq!(
+        lapic_read_reg(&lapic_late, APIC_TMICT_OFFSET),
+        initial_count
+    );
+    assert_eq!(lapic_read_reg(&lapic_late, APIC_TMCCT_OFFSET), 0);
+
+    // Restoring the pause-time LAPIC state clears pending and re-arms the remaining countdown.
+    vcpu.set_lapic(&lapic_at_pause).unwrap();
+    let lapic_after_restore = vcpu.get_lapic().unwrap();
+    let tmcct_restored = lapic_read_reg(&lapic_after_restore, APIC_TMCCT_OFFSET);
+    assert!(
+        tmcct_restored > 40_000_000,
+        "expected restored TMCCT > 40M, got {tmcct_restored}"
+    );
+
+    let start = Instant::now();
+    match vcpu.run().unwrap() {
+        VcpuExit::IoOut(0x3f8, data) => assert_eq!(data, [vector]),
+        other => panic!("expected one-shot ISR IoOut, got {other:?}"),
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(35),
+        "expected restored one-shot (~60 ms), elapsed={elapsed:?}"
+    );
+
+    eprintln!(
+        "lapic_oneshot: tmcct_at_pause={tmcct_at_pause}, tmcct_late=0, tmcct_restored={tmcct_restored}, elapsed={elapsed:?}",
+    );
+}
+
+#[test]
+fn lapic_oneshot_zero_tmcct_set_lapic_causes_spurious_irq() {
+    let vector: u8 = 0x42;
+    let mut mem = GuestMem::alloc(0x2000);
+    install_real_mode_irq_guest(&mut mem, vector);
+    let (kvm, vm) = create_vm_with_ram(&mem, 0x0000);
+    let mut vcpu = create_cpuid_vcpu(&kvm, &vm, 0, 0x1000);
+
+    // Program a short 5 ms one-shot timer and deliver its legitimate interrupt.
+    let initial_count = 5_000_000u32;
+    let mut lapic = vcpu.get_lapic().unwrap();
+    lapic_write_reg(&mut lapic, APIC_SPIV_OFFSET, APIC_SPIV_SW_ENABLE | 0xff);
+    lapic_write_reg(
+        &mut lapic,
+        APIC_LVTT_OFFSET,
+        APIC_LVT_TIMER_ONESHOT | u32::from(vector),
+    );
+    lapic_write_reg(&mut lapic, APIC_TDCR_OFFSET, APIC_TDCR_DIV_1);
+    lapic_write_reg(&mut lapic, APIC_TMICT_OFFSET, initial_count);
+    lapic_write_reg(&mut lapic, APIC_TMCCT_OFFSET, initial_count);
+    vcpu.set_lapic(&lapic).unwrap();
+
+    match vcpu.run().unwrap() {
+        VcpuExit::IoOut(0x3f8, data) => assert_eq!(data, [vector]),
+        other => panic!("expected first one-shot ISR IoOut, got {other:?}"),
+    }
+
+    // Acknowledge ISR by clearing ISR/IRR via the saved state: TMICT is still non-zero while
+    // TMCCT is 0 after expiry.
+    let mut lapic_after = vcpu.get_lapic().unwrap();
+    assert_eq!(
+        lapic_read_reg(&lapic_after, APIC_TMICT_OFFSET),
+        initial_count
+    );
+    assert_eq!(lapic_read_reg(&lapic_after, APIC_TMCCT_OFFSET), 0);
+    // Clear ISR so the guest can accept another vector 0x42 interrupt after KVM_SET_LAPIC.
+    for i in 0..8 {
+        lapic_write_reg(&mut lapic_after, 0x100 + i * 0x10, 0);
+    }
+
+    // Replaying this (TMICT > 0, TMCCT == 0) state via KVM_SET_LAPIC injects a spurious IRQ.
+    vcpu.set_lapic(&lapic_after).unwrap();
+    let start = Instant::now();
+    match vcpu.run().unwrap() {
+        VcpuExit::IoOut(0x3f8, data) => assert_eq!(data, [vector]),
+        other => panic!("expected spurious one-shot ISR IoOut, got {other:?}"),
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(25),
+        "expected immediate spurious one-shot IRQ, elapsed={elapsed:?}"
+    );
+    eprintln!("lapic_oneshot_zero_tmcct: spurious_irq_elapsed={elapsed:?}");
+}
+
+#[test]
 fn wall_clock_msr_must_follow_set_clock() {
     let mem = GuestMem::alloc(0x1000);
     let (kvm, vm) = create_vm_with_ram(&mem, 0x1000);
@@ -681,6 +809,59 @@ fn tsc_deadline_unexpired_during_pause_fires_early_without_rewrite() {
     eprintln!(
         "tsc_deadline_unexpired: early_without_rewrite={early_elapsed:?}, fixed_with_rewrite={fixed_elapsed:?}",
     );
+}
+
+#[test]
+fn lapic_periodic_stop_at_pause_and_restore_preserves_remaining_phase() {
+    let vector: u8 = 0x44;
+    let mut mem = GuestMem::alloc(0x2000);
+    install_real_mode_irq_guest(&mut mem, vector);
+    let (kvm, vm) = create_vm_with_ram(&mem, 0x0000);
+    let mut vcpu = create_cpuid_vcpu(&kvm, &vm, 0, 0x1000);
+
+    // Program periodic LAPIC timer with 60 ms period.
+    let period = 60_000_000u32;
+    let mut lapic = vcpu.get_lapic().unwrap();
+    lapic_write_reg(&mut lapic, APIC_SPIV_OFFSET, APIC_SPIV_SW_ENABLE | 0xff);
+    lapic_write_reg(
+        &mut lapic,
+        APIC_LVTT_OFFSET,
+        APIC_LVT_TIMER_PERIODIC | u32::from(vector),
+    );
+    lapic_write_reg(&mut lapic, APIC_TDCR_OFFSET, APIC_TDCR_DIV_1);
+    lapic_write_reg(&mut lapic, APIC_TMICT_OFFSET, period);
+    lapic_write_reg(&mut lapic, APIC_TMCCT_OFFSET, period);
+    vcpu.set_lapic(&lapic).unwrap();
+
+    // Capture phase at pause and stop the periodic hrtimer by writing TMICT = 0.
+    let lapic_at_pause = vcpu.get_lapic().unwrap();
+    let tmcct_at_pause = lapic_read_reg(&lapic_at_pause, APIC_TMCCT_OFFSET);
+    assert!(tmcct_at_pause > 40_000_000);
+
+    let mut lapic_stopped = lapic_at_pause;
+    lapic_write_reg(&mut lapic_stopped, APIC_TMICT_OFFSET, 0);
+    lapic_write_reg(&mut lapic_stopped, APIC_TMCCT_OFFSET, 0);
+    vcpu.set_lapic(&lapic_stopped).unwrap();
+
+    // Park longer than the period while stopped.
+    thread::sleep(Duration::from_millis(85));
+    let lapic_while_stopped = vcpu.get_lapic().unwrap();
+    assert!(!lapic_irr_has_vector(&lapic_while_stopped, vector));
+    assert_eq!(lapic_read_reg(&lapic_while_stopped, APIC_TMCCT_OFFSET), 0);
+
+    // Restore saved LAPIC state on resume: first tick arrives after the saved remaining phase.
+    vcpu.set_lapic(&lapic_at_pause).unwrap();
+    let start = Instant::now();
+    match vcpu.run().unwrap() {
+        VcpuExit::IoOut(0x3f8, data) => assert_eq!(data, [vector]),
+        other => panic!("expected restored periodic ISR IoOut, got {other:?}"),
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(35),
+        "expected restored periodic tick after ~60 ms, elapsed={elapsed:?}"
+    );
+    eprintln!("lapic_periodic: tmcct_at_pause={tmcct_at_pause}, restored_first_tick={elapsed:?}",);
 }
 
 #[test]
