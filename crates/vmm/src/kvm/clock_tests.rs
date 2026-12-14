@@ -2,13 +2,13 @@
 //! against real `/dev/kvm`.
 
 use std::ptr::copy_nonoverlapping;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{slice, thread};
 
 use kvm_bindings::{
     KVM_CLOCK_HOST_TSC, KVM_CLOCK_REALTIME, KVM_CLOCK_TSC_STABLE, KVM_MAX_CPUID_ENTRIES,
     KVM_PIT_SPEAKER_DUMMY, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, KVMIO, Msrs, kvm_clock_data,
-    kvm_device_attr, kvm_msr_entry, kvm_pit_config, kvm_userspace_memory_region,
+    kvm_device_attr, kvm_lapic_state, kvm_msr_entry, kvm_pit_config, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
@@ -18,8 +18,18 @@ use vmm_sys_util::ioctl_iow_nr;
 use crate::arch::x86_64::layout::{KVM_IDENTITY_MAP_START, KVM_TSS_START};
 
 const MSR_IA32_TSC: u32 = 0x10;
+const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
 const MSR_KVM_WALL_CLOCK_NEW: u32 = 0x4b56_4d00;
 const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+
+const APIC_SPIV_OFFSET: usize = 0x0f0;
+const APIC_IRR_OFFSET: usize = 0x200;
+const APIC_LVTT_OFFSET: usize = 0x320;
+
+const APIC_SPIV_SW_ENABLE: u32 = 0x100;
+const APIC_LVT_TIMER_TSCDEADLINE: u32 = 2 << 17;
+
+const CPUID_FEAT_ECX_TSC_DEADLINE: u32 = 1 << 24;
 
 ioctl_iow_nr!(KVM_SET_DEVICE_ATTR, KVMIO, 0xe1, kvm_device_attr);
 ioctl_iow_nr!(KVM_GET_DEVICE_ATTR, KVMIO, 0xe2, kvm_device_attr);
@@ -180,6 +190,70 @@ fn set_msr(vcpu: &VcpuFd, index: u32, data: u64) {
     assert_eq!(n, 1);
 }
 
+fn lapic_read_reg(lapic: &kvm_lapic_state, offset: usize) -> u32 {
+    let bytes: [u8; 4] = [
+        lapic.regs[offset] as u8,
+        lapic.regs[offset + 1] as u8,
+        lapic.regs[offset + 2] as u8,
+        lapic.regs[offset + 3] as u8,
+    ];
+    u32::from_le_bytes(bytes)
+}
+
+fn lapic_write_reg(lapic: &mut kvm_lapic_state, offset: usize, val: u32) {
+    let bytes = val.to_le_bytes();
+    for (i, byte) in bytes.into_iter().enumerate() {
+        lapic.regs[offset + i] = byte as i8;
+    }
+}
+
+fn lapic_irr_has_vector(lapic: &kvm_lapic_state, vector: u8) -> bool {
+    let word_idx = usize::from(vector / 32);
+    let bit_idx = u32::from(vector % 32);
+    let word = lapic_read_reg(lapic, APIC_IRR_OFFSET + word_idx * 0x10);
+    (word & (1u32 << bit_idx)) != 0
+}
+
+/// Installs a real-mode program at GPA `0x1000` (`sti; jmp $`) that stays in guest mode without
+/// `hlt`, plus an interrupt handler for `vector` at GPA `0x1100`.
+fn install_real_mode_busy_irq_guest(mem: &mut GuestMem, vector: u8) {
+    let ivt_off = usize::from(vector) * 4;
+    mem.write_at(ivt_off, &[0x00, 0x11, 0x00, 0x00]);
+    mem.write_at(0x1000, &[0xfb, 0xeb, 0xfe]);
+    mem.write_at(0x1100, &[0xba, 0xf8, 0x03, 0xb0, vector, 0xee, 0xcf]);
+}
+
+fn pin_current_thread_to_current_cpu() {
+    // SAFETY: `sched_getcpu` takes no arguments and returns a valid CPU index or -1.
+    let cpu = unsafe { libc::sched_getcpu() };
+    assert!(cpu >= 0, "sched_getcpu failed");
+    // SAFETY: Zero-initialized `cpu_set_t` is valid before calling `CPU_SET`.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpu` is a valid non-negative CPU index within the host CPU set.
+    unsafe {
+        libc::CPU_SET(cpu as usize, &mut set);
+        assert_eq!(
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set),
+            0,
+            "sched_setaffinity failed"
+        );
+    }
+}
+
+/// Installs a real-mode program at GPA `0x1000` (`sti; hlt; jmp $`) and an interrupt handler for
+/// `vector` at GPA `0x1100` (`mov dx, 0x3f8; mov al, vector; out dx, al; iret`).
+fn install_real_mode_irq_guest(mem: &mut GuestMem, vector: u8) {
+    // IVT entry for `vector` at `vector * 4`: offset 0x1100, segment 0x0000.
+    let ivt_off = usize::from(vector) * 4;
+    mem.write_at(ivt_off, &[0x00, 0x11, 0x00, 0x00]);
+
+    // Main loop at 0x1000: sti; hlt; jmp $-2 (halts again after returning from ISR if needed).
+    mem.write_at(0x1000, &[0xfb, 0xf4, 0xeb, 0xfd]);
+
+    // ISR at 0x1100: mov dx, 0x3f8; mov al, vector; out dx, al; iret
+    mem.write_at(0x1100, &[0xba, 0xf8, 0x03, 0xb0, vector, 0xee, 0xcf]);
+}
+
 #[test]
 fn freeze_clock_and_shift_tsc_offset_preserves_master_clock() {
     let mut mem = GuestMem::alloc(0x2000);
@@ -297,6 +371,172 @@ fn freeze_clock_and_shift_tsc_offset_preserves_master_clock() {
 }
 
 #[test]
+fn tsc_deadline_expiry_while_parked_and_rearm_after_tsc_shift() {
+    let vector: u8 = 0x40;
+
+    // Check host CPUID supports TSC_DEADLINE_TIMER.
+    let kvm_probe = Kvm::new().unwrap();
+    let cpuid_probe = kvm_probe
+        .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
+        .unwrap();
+    let has_tsc_deadline = cpuid_probe
+        .as_slice()
+        .iter()
+        .any(|e| e.function == 1 && (e.ecx & CPUID_FEAT_ECX_TSC_DEADLINE) != 0);
+    assert!(has_tsc_deadline, "host KVM does not expose TSC_DEADLINE");
+
+    // Case A: shift TSC_OFFSET without rewriting MSR_IA32_TSC_DEADLINE -> fires immediately.
+    // Use a busy-looping guest so VMX `vcpu_block` cannot accidentally re-arm via `sw_timer`.
+    let premature_elapsed = {
+        let mut mem = GuestMem::alloc(0x2000);
+        install_real_mode_busy_irq_guest(&mut mem, vector);
+        let (kvm, vm) = create_vm_with_ram(&mem, 0x0000);
+        let mut vcpu = create_cpuid_vcpu(&kvm, &vm, 0, 0x1000);
+
+        let mut lapic = vcpu.get_lapic().unwrap();
+        lapic_write_reg(&mut lapic, APIC_SPIV_OFFSET, APIC_SPIV_SW_ENABLE | 0xff);
+        lapic_write_reg(
+            &mut lapic,
+            APIC_LVTT_OFFSET,
+            APIC_LVT_TIMER_TSCDEADLINE | u32::from(vector),
+        );
+        vcpu.set_lapic(&lapic).unwrap();
+
+        let tsc_khz = u64::from(vcpu.get_tsc_khz().unwrap());
+        let offset_pause = get_tsc_offset(&vcpu);
+        let tsc_pause = get_msr(&vcpu, MSR_IA32_TSC);
+        let deadline = tsc_pause.wrapping_add(50 * tsc_khz); // 50 ms ahead
+        set_msr(&vcpu, MSR_IA32_TSC_DEADLINE, deadline);
+
+        // Sleep longer than 50 ms while parked in userspace.
+        thread::sleep(Duration::from_millis(80));
+
+        // While parked, APIC_IRR must NOT be modified and MSR_IA32_TSC_DEADLINE must stay intact.
+        let lapic_parked = vcpu.get_lapic().unwrap();
+        assert!(
+            !lapic_irr_has_vector(&lapic_parked, vector),
+            "expected APIC_IRR to remain clear while vCPU is parked"
+        );
+        assert_eq!(get_msr(&vcpu, MSR_IA32_TSC_DEADLINE), deadline);
+
+        // Shift TSC_OFFSET back to pause time WITHOUT rewriting MSR_IA32_TSC_DEADLINE.
+        let tsc_now = get_msr(&vcpu, MSR_IA32_TSC);
+        let delta_tsc = tsc_now.wrapping_sub(tsc_pause);
+        set_tsc_offset(&vcpu, offset_pause.wrapping_sub(delta_tsc));
+
+        let start = Instant::now();
+        match vcpu.run().unwrap() {
+            VcpuExit::IoOut(0x3f8, data) => assert_eq!(data, [vector]),
+            other => panic!("expected timer ISR IoOut, got {other:?}"),
+        }
+        start.elapsed()
+    };
+
+    assert!(
+        premature_elapsed < Duration::from_millis(25),
+        "expected premature firing without MSR rewrite, elapsed={premature_elapsed:?}"
+    );
+
+    // Case B: let timer expire while parked, then shift TSC_OFFSET and rewrite MSR_IA32_TSC_DEADLINE.
+    let rearmed_after_expiry_elapsed = {
+        let mut mem = GuestMem::alloc(0x2000);
+        install_real_mode_irq_guest(&mut mem, vector);
+        let (kvm, vm) = create_vm_with_ram(&mem, 0x0000);
+        let mut vcpu = create_cpuid_vcpu(&kvm, &vm, 0, 0x1000);
+
+        let mut lapic = vcpu.get_lapic().unwrap();
+        lapic_write_reg(&mut lapic, APIC_SPIV_OFFSET, APIC_SPIV_SW_ENABLE | 0xff);
+        lapic_write_reg(
+            &mut lapic,
+            APIC_LVTT_OFFSET,
+            APIC_LVT_TIMER_TSCDEADLINE | u32::from(vector),
+        );
+        vcpu.set_lapic(&lapic).unwrap();
+
+        let tsc_khz = u64::from(vcpu.get_tsc_khz().unwrap());
+        let offset_pause = get_tsc_offset(&vcpu);
+        let tsc_pause = get_msr(&vcpu, MSR_IA32_TSC);
+        let deadline = tsc_pause.wrapping_add(60 * tsc_khz); // 60 ms ahead
+        set_msr(&vcpu, MSR_IA32_TSC_DEADLINE, deadline);
+
+        thread::sleep(Duration::from_millis(85));
+
+        let lapic_parked = vcpu.get_lapic().unwrap();
+        assert!(!lapic_irr_has_vector(&lapic_parked, vector));
+        assert_eq!(get_msr(&vcpu, MSR_IA32_TSC_DEADLINE), deadline);
+
+        // Shift TSC_OFFSET back, then rewrite MSR_IA32_TSC_DEADLINE to clear pending and re-arm.
+        let tsc_now = get_msr(&vcpu, MSR_IA32_TSC);
+        let delta_tsc = tsc_now.wrapping_sub(tsc_pause);
+        set_tsc_offset(&vcpu, offset_pause.wrapping_sub(delta_tsc));
+        set_msr(&vcpu, MSR_IA32_TSC_DEADLINE, deadline);
+
+        let start = Instant::now();
+        match vcpu.run().unwrap() {
+            VcpuExit::IoOut(0x3f8, data) => assert_eq!(data, [vector]),
+            other => panic!("expected re-armed timer ISR IoOut, got {other:?}"),
+        }
+        start.elapsed()
+    };
+
+    assert!(
+        rearmed_after_expiry_elapsed >= Duration::from_millis(40),
+        "expected re-armed deadline (~60 ms) after rewrite, elapsed={rearmed_after_expiry_elapsed:?}"
+    );
+
+    // Case C: cancel at pause (`MSR_IA32_TSC_DEADLINE = 0`), sleep, shift TSC_OFFSET, restore MSR.
+    let cancelled_then_restored_elapsed = {
+        let mut mem = GuestMem::alloc(0x2000);
+        install_real_mode_irq_guest(&mut mem, vector);
+        let (kvm, vm) = create_vm_with_ram(&mem, 0x0000);
+        let mut vcpu = create_cpuid_vcpu(&kvm, &vm, 0, 0x1000);
+
+        let mut lapic = vcpu.get_lapic().unwrap();
+        lapic_write_reg(&mut lapic, APIC_SPIV_OFFSET, APIC_SPIV_SW_ENABLE | 0xff);
+        lapic_write_reg(
+            &mut lapic,
+            APIC_LVTT_OFFSET,
+            APIC_LVT_TIMER_TSCDEADLINE | u32::from(vector),
+        );
+        vcpu.set_lapic(&lapic).unwrap();
+
+        let tsc_khz = u64::from(vcpu.get_tsc_khz().unwrap());
+        let offset_pause = get_tsc_offset(&vcpu);
+        let tsc_pause = get_msr(&vcpu, MSR_IA32_TSC);
+        let deadline = tsc_pause.wrapping_add(60 * tsc_khz); // 60 ms ahead
+        set_msr(&vcpu, MSR_IA32_TSC_DEADLINE, deadline);
+
+        // Disarm while paused.
+        let saved_deadline = get_msr(&vcpu, MSR_IA32_TSC_DEADLINE);
+        set_msr(&vcpu, MSR_IA32_TSC_DEADLINE, 0);
+
+        thread::sleep(Duration::from_millis(85));
+
+        // Shift TSC_OFFSET back and restore the saved deadline.
+        let tsc_now = get_msr(&vcpu, MSR_IA32_TSC);
+        let delta_tsc = tsc_now.wrapping_sub(tsc_pause);
+        set_tsc_offset(&vcpu, offset_pause.wrapping_sub(delta_tsc));
+        set_msr(&vcpu, MSR_IA32_TSC_DEADLINE, saved_deadline);
+
+        let start = Instant::now();
+        match vcpu.run().unwrap() {
+            VcpuExit::IoOut(0x3f8, data) => assert_eq!(data, [vector]),
+            other => panic!("expected restored timer ISR IoOut, got {other:?}"),
+        }
+        start.elapsed()
+    };
+
+    assert!(
+        cancelled_then_restored_elapsed >= Duration::from_millis(40),
+        "expected cancelled+restored deadline (~60 ms), elapsed={cancelled_then_restored_elapsed:?}"
+    );
+
+    eprintln!(
+        "tsc_deadline: premature={premature_elapsed:?}, rearm_after_expiry={rearmed_after_expiry_elapsed:?}, cancel_then_restore={cancelled_then_restored_elapsed:?}",
+    );
+}
+
+#[test]
 fn wall_clock_msr_must_follow_set_clock() {
     let mem = GuestMem::alloc(0x1000);
     let (kvm, vm) = create_vm_with_ram(&mem, 0x1000);
@@ -339,6 +579,107 @@ fn wall_clock_msr_must_follow_set_clock() {
 
     eprintln!(
         "wall_clock_order: wc_sec_wrong={wc_sec_wrong}, wc_sec_right={wc_sec_right}, diff_sec={diff_sec}",
+    );
+}
+
+#[test]
+fn tsc_deadline_unexpired_during_pause_fires_early_without_rewrite() {
+    let vector: u8 = 0x43;
+
+    // Run on a dedicated pinned thread so vcpu_load does not migrate CPUs and restart hv_timer,
+    // and keep the guest busy-spinning (`sti; jmp $`) so `vcpu_block` does not switch to sw_timer.
+    // Arm 140 ms ahead, pause 60 ms (unexpired), shift TSC_OFFSET back 60 ms:
+    // without rewriting MSR_IA32_TSC_DEADLINE, hv_timer still fires ~60 ms early (~80 ms).
+    let (early_elapsed, fixed_elapsed) = thread::spawn(move || {
+        pin_current_thread_to_current_cpu();
+
+        let early_elapsed = {
+            let mut mem = GuestMem::alloc(0x2000);
+            install_real_mode_busy_irq_guest(&mut mem, vector);
+            let (kvm, vm) = create_vm_with_ram(&mem, 0x0000);
+            let mut vcpu = create_cpuid_vcpu(&kvm, &vm, 0, 0x1000);
+
+            let mut lapic = vcpu.get_lapic().unwrap();
+            lapic_write_reg(&mut lapic, APIC_SPIV_OFFSET, APIC_SPIV_SW_ENABLE | 0xff);
+            lapic_write_reg(
+                &mut lapic,
+                APIC_LVTT_OFFSET,
+                APIC_LVT_TIMER_TSCDEADLINE | u32::from(vector),
+            );
+            vcpu.set_lapic(&lapic).unwrap();
+
+            let tsc_khz = u64::from(vcpu.get_tsc_khz().unwrap());
+            let offset_pause = get_tsc_offset(&vcpu);
+            let tsc_pause = get_msr(&vcpu, MSR_IA32_TSC);
+            let deadline = tsc_pause.wrapping_add(140 * tsc_khz);
+            set_msr(&vcpu, MSR_IA32_TSC_DEADLINE, deadline);
+
+            thread::sleep(Duration::from_millis(60));
+
+            let tsc_now = get_msr(&vcpu, MSR_IA32_TSC);
+            let delta_tsc = tsc_now.wrapping_sub(tsc_pause);
+            set_tsc_offset(&vcpu, offset_pause.wrapping_sub(delta_tsc));
+
+            let start = Instant::now();
+            match vcpu.run().unwrap() {
+                VcpuExit::IoOut(0x3f8, data) => assert_eq!(data, [vector]),
+                other => panic!("expected early timer ISR IoOut, got {other:?}"),
+            }
+            start.elapsed()
+        };
+
+        let fixed_elapsed = {
+            let mut mem = GuestMem::alloc(0x2000);
+            install_real_mode_busy_irq_guest(&mut mem, vector);
+            let (kvm, vm) = create_vm_with_ram(&mem, 0x0000);
+            let mut vcpu = create_cpuid_vcpu(&kvm, &vm, 0, 0x1000);
+
+            let mut lapic = vcpu.get_lapic().unwrap();
+            lapic_write_reg(&mut lapic, APIC_SPIV_OFFSET, APIC_SPIV_SW_ENABLE | 0xff);
+            lapic_write_reg(
+                &mut lapic,
+                APIC_LVTT_OFFSET,
+                APIC_LVT_TIMER_TSCDEADLINE | u32::from(vector),
+            );
+            vcpu.set_lapic(&lapic).unwrap();
+
+            let tsc_khz = u64::from(vcpu.get_tsc_khz().unwrap());
+            let offset_pause = get_tsc_offset(&vcpu);
+            let tsc_pause = get_msr(&vcpu, MSR_IA32_TSC);
+            let deadline = tsc_pause.wrapping_add(140 * tsc_khz);
+            set_msr(&vcpu, MSR_IA32_TSC_DEADLINE, deadline);
+
+            thread::sleep(Duration::from_millis(60));
+
+            let tsc_now = get_msr(&vcpu, MSR_IA32_TSC);
+            let delta_tsc = tsc_now.wrapping_sub(tsc_pause);
+            set_tsc_offset(&vcpu, offset_pause.wrapping_sub(delta_tsc));
+            set_msr(&vcpu, MSR_IA32_TSC_DEADLINE, deadline);
+
+            let start = Instant::now();
+            match vcpu.run().unwrap() {
+                VcpuExit::IoOut(0x3f8, data) => assert_eq!(data, [vector]),
+                other => panic!("expected re-armed timer ISR IoOut, got {other:?}"),
+            }
+            start.elapsed()
+        };
+
+        (early_elapsed, fixed_elapsed)
+    })
+    .join()
+    .unwrap();
+
+    assert!(
+        early_elapsed < Duration::from_millis(110),
+        "expected unexpired deadline to fire ~60 ms early (~80 ms), elapsed={early_elapsed:?}"
+    );
+    assert!(
+        fixed_elapsed >= Duration::from_millis(120),
+        "expected re-armed unexpired deadline (~140 ms), elapsed={fixed_elapsed:?}"
+    );
+
+    eprintln!(
+        "tsc_deadline_unexpired: early_without_rewrite={early_elapsed:?}, fixed_with_rewrite={fixed_elapsed:?}",
     );
 }
 
