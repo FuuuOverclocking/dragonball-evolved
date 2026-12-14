@@ -1,6 +1,8 @@
 #[allow(dead_code, reason = "wired into machine/ and vcpu/ in upcoming work")]
 mod arch;
 #[allow(dead_code, reason = "wired into machine/ and vcpu/ in upcoming work")]
+mod devices;
+#[allow(dead_code, reason = "wired into machine/ and vcpu/ in upcoming work")]
 mod kvm;
 mod lifecycle;
 #[cfg(test)]
