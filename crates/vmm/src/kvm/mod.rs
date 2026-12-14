@@ -4,6 +4,8 @@
 //! `kvm_bindings` register structs, but must submit them through [`KvmVm`] or [`KvmVcpu`].
 
 mod capability;
+#[cfg(test)]
+mod clock_tests;
 mod context;
 #[cfg(test)]
 mod convergence_tests;
