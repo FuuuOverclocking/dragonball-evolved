@@ -5,7 +5,10 @@
 
 use std::mem::size_of_val;
 
-use kvm_bindings::{kvm_fpu, kvm_regs, kvm_segment, kvm_sregs};
+use kvm_bindings::{
+    kvm_cpuid_entry2, kvm_fpu, kvm_lapic_state, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs,
+};
+use primitive::VcpuId;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryError};
 
 use crate::arch::x86_64::layout::{BOOT_GDT_START, BOOT_IDT_START};
@@ -16,6 +19,47 @@ const X86_CR0_PE: u64 = 0x1;
 
 /// CR0 bit 4: Extension Type (hardwired to 1 on modern x86 CPUs).
 const X86_CR0_ET: u64 = 0x10;
+
+/// CPUID.01H:ECX bit 31: running under a hypervisor.
+const CPUID_ECX_HYPERVISOR: u32 = 1 << 31;
+
+/// Architectural x86 MSR index: Time Stamp Counter (`MSR_IA32_TSC`).
+const MSR_IA32_TSC: u32 = 0x10;
+/// Architectural x86 MSR index: SYSENTER CS (`MSR_IA32_SYSENTER_CS`).
+const MSR_IA32_SYSENTER_CS: u32 = 0x174;
+/// Architectural x86 MSR index: SYSENTER ESP (`MSR_IA32_SYSENTER_ESP`).
+const MSR_IA32_SYSENTER_ESP: u32 = 0x175;
+/// Architectural x86 MSR index: SYSENTER EIP (`MSR_IA32_SYSENTER_EIP`).
+const MSR_IA32_SYSENTER_EIP: u32 = 0x176;
+/// Architectural x86 MSR index: Miscellaneous Enable (`MSR_IA32_MISC_ENABLE`).
+const MSR_IA32_MISC_ENABLE: u32 = 0x1a0;
+/// `MSR_IA32_MISC_ENABLE` bit 0: enable fast-string operations.
+const MSR_IA32_MISC_ENABLE_FAST_STRING: u64 = 0x1;
+/// Architectural x86 MSR index: MTRR default memory type (`MSR_MTRRdefType`).
+const MSR_MTRR_DEF_TYPE: u32 = 0x2ff;
+/// `MSR_MTRRdefType` value: MTRR enabled (bit 11) with Write-Back default type (`0x6`).
+const MSR_MTRR_DEF_TYPE_WRITE_BACK: u64 = (1 << 11) | 0x6;
+/// Architectural x86_64 MSR index: legacy SYSCALL target (`MSR_STAR`).
+const MSR_STAR: u32 = 0xc000_0081;
+/// Architectural x86_64 MSR index: 64-bit SYSCALL target (`MSR_LSTAR`).
+const MSR_LSTAR: u32 = 0xc000_0082;
+/// Architectural x86_64 MSR index: compatibility-mode SYSCALL target (`MSR_CSTAR`).
+const MSR_CSTAR: u32 = 0xc000_0083;
+/// Architectural x86_64 MSR index: SYSCALL RFLAGS mask (`MSR_SYSCALL_MASK`).
+const MSR_SYSCALL_MASK: u32 = 0xc000_0084;
+/// Architectural x86_64 MSR index: SWAPGS target GS base (`MSR_KERNEL_GS_BASE`).
+const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
+
+/// Local APIC register byte offset for LVT LINT0 (`APIC_LVT0`).
+const APIC_LVT0_OFFSET: usize = 0x350;
+/// Local APIC register byte offset for LVT LINT1 (`APIC_LVT1`).
+const APIC_LVT1_OFFSET: usize = 0x360;
+/// Local APIC LVT delivery mode field mask (bits 10:8).
+const APIC_DELIVERY_MODE_MASK: u32 = 0x700;
+/// Local APIC LVT delivery mode: Non-Maskable Interrupt (`0b100`).
+const APIC_DELIVERY_MODE_NMI: u32 = 0b100;
+/// Local APIC LVT delivery mode: External Interrupt (`0b111`).
+const APIC_DELIVERY_MODE_EXTINT: u32 = 0b111;
 
 /// Encodes an x86 segment descriptor entry from architectural flags, base, and 20-bit limit.
 pub(crate) const fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
@@ -138,13 +182,110 @@ pub(crate) fn write_boot_gdt<M: GuestMemoryBackend>(mem: &M) -> Result<(), Guest
     Ok(())
 }
 
+/// Applies per-vCPU topology and hypervisor fields onto a KVM-supported CPUID table.
+///
+/// Only the minimum fields required for booting (leaf `0x1` APIC ID, logical CPU count, and
+/// hypervisor bit; leaves `0xb` and `0x1f` x2APIC ID across all subleaves) are modified here.
+/// Full CPU model normalization and feature filtering will be layered on later.
+pub(crate) fn patch_cpuid(entries: &mut [kvm_cpuid_entry2], vcpu: VcpuId, vcpu_count: u32) {
+    let apic_id = vcpu.raw();
+    for entry in entries {
+        match entry.function {
+            0x1 => {
+                entry.ebx = (entry.ebx & 0x0000_ffff)
+                    | ((apic_id & 0xff) << 24)
+                    | ((vcpu_count & 0xff) << 16);
+                entry.ecx |= CPUID_ECX_HYPERVISOR;
+            }
+            0xb | 0x1f => {
+                entry.edx = apic_id;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Builds the initial x86_64 boot MSR entries required before entering a Linux guest.
+pub(crate) fn boot_msrs() -> Vec<kvm_msr_entry> {
+    let zero_msr = |index| kvm_msr_entry {
+        index,
+        data: 0,
+        ..Default::default()
+    };
+
+    vec![
+        zero_msr(MSR_IA32_SYSENTER_CS),
+        zero_msr(MSR_IA32_SYSENTER_ESP),
+        zero_msr(MSR_IA32_SYSENTER_EIP),
+        zero_msr(MSR_STAR),
+        zero_msr(MSR_CSTAR),
+        zero_msr(MSR_KERNEL_GS_BASE),
+        zero_msr(MSR_SYSCALL_MASK),
+        zero_msr(MSR_LSTAR),
+        zero_msr(MSR_IA32_TSC),
+        kvm_msr_entry {
+            index: MSR_IA32_MISC_ENABLE,
+            data: MSR_IA32_MISC_ENABLE_FAST_STRING,
+            ..Default::default()
+        },
+        kvm_msr_entry {
+            index: MSR_MTRR_DEF_TYPE,
+            data: MSR_MTRR_DEF_TYPE_WRITE_BACK,
+            ..Default::default()
+        },
+    ]
+}
+
+fn read_lapic_reg(lapic: &kvm_lapic_state, offset: usize) -> u32 {
+    let bytes = [
+        lapic.regs[offset] as u8,
+        lapic.regs[offset + 1] as u8,
+        lapic.regs[offset + 2] as u8,
+        lapic.regs[offset + 3] as u8,
+    ];
+    u32::from_le_bytes(bytes)
+}
+
+fn write_lapic_reg(lapic: &mut kvm_lapic_state, offset: usize, value: u32) {
+    let bytes = value.to_le_bytes();
+    lapic.regs[offset] = bytes[0] as i8;
+    lapic.regs[offset + 1] = bytes[1] as i8;
+    lapic.regs[offset + 2] = bytes[2] as i8;
+    lapic.regs[offset + 3] = bytes[3] as i8;
+}
+
+fn with_delivery_mode(reg: u32, mode: u32) -> u32 {
+    (reg & !APIC_DELIVERY_MODE_MASK) | ((mode & 0x7) << 8)
+}
+
+/// Sets LAPIC LVT0 (`0x350`) delivery mode to ExtINT and LVT1 (`0x360`) to NMI.
+///
+/// All other bits of both LVT registers and all other LAPIC registers are preserved.
+pub(crate) fn set_lint_delivery_modes(lapic: &mut kvm_lapic_state) {
+    let lvt0 = read_lapic_reg(lapic, APIC_LVT0_OFFSET);
+    write_lapic_reg(
+        lapic,
+        APIC_LVT0_OFFSET,
+        with_delivery_mode(lvt0, APIC_DELIVERY_MODE_EXTINT),
+    );
+    let lvt1 = read_lapic_reg(lapic, APIC_LVT1_OFFSET);
+    write_lapic_reg(
+        lapic,
+        APIC_LVT1_OFFSET,
+        with_delivery_mode(lvt1, APIC_DELIVERY_MODE_NMI),
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use kvm_bindings::kvm_sregs;
+    use kvm_bindings::{kvm_cpuid_entry2, kvm_lapic_state, kvm_sregs};
+    use primitive::VcpuId;
 
     use super::{
-        BOOT_GDT, X86_CR0_ET, X86_CR0_PE, boot_fpu, encode_gdt, pvh_regs, pvh_sregs,
-        segment_from_gdt,
+        APIC_LVT0_OFFSET, APIC_LVT1_OFFSET, BOOT_GDT, CPUID_ECX_HYPERVISOR, MSR_IA32_MISC_ENABLE,
+        MSR_IA32_MISC_ENABLE_FAST_STRING, MSR_MTRR_DEF_TYPE, MSR_MTRR_DEF_TYPE_WRITE_BACK,
+        X86_CR0_ET, X86_CR0_PE, boot_fpu, boot_msrs, encode_gdt, patch_cpuid, pvh_regs, pvh_sregs,
+        read_lapic_reg, segment_from_gdt, set_lint_delivery_modes, write_lapic_reg,
     };
     use crate::arch::x86_64::layout::{BOOT_GDT_START, BOOT_IDT_START, PVH_INFO_START};
     use crate::arch::x86_64::pvh::PvhBoot;
@@ -233,5 +374,95 @@ mod tests {
         let fpu = boot_fpu();
         assert_eq!(fpu.fcw, 0x37f);
         assert_eq!(fpu.mxcsr, 0x1f80);
+    }
+
+    #[test]
+    fn patch_cpuid_updates_topology_and_hypervisor_only() {
+        let mut entries = [
+            kvm_cpuid_entry2 {
+                function: 0x0,
+                eax: 0x1f,
+                ebx: 0x756e_6547,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0x1,
+                ebx: 0xffaa_0801,
+                ecx: 0x0000_0201,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xb,
+                index: 0,
+                edx: 0xdead_beef,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0xb,
+                index: 1,
+                edx: 0xdead_beef,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0x1f,
+                index: 0,
+                edx: 0xcafe_babe,
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: 0x8000_0001,
+                edx: 0x2010_0800,
+                ..Default::default()
+            },
+        ];
+
+        patch_cpuid(&mut entries, VcpuId::new(3), 4);
+
+        // Unrelated leaves remain untouched.
+        assert_eq!(entries[0].eax, 0x1f);
+        assert_eq!(entries[0].ebx, 0x756e_6547);
+        assert_eq!(entries[5].edx, 0x2010_0800);
+
+        // Leaf 1 updates ebx[31:16] and ecx[31] while preserving lower ebx and other ecx bits.
+        assert_eq!(entries[1].ebx, (3 << 24) | (4 << 16) | 0x0801);
+        assert_eq!(entries[1].ecx, 0x0000_0201 | CPUID_ECX_HYPERVISOR);
+
+        // All subleaves of 0xb and 0x1f get x2APIC ID in edx.
+        assert_eq!(entries[2].edx, 3);
+        assert_eq!(entries[3].edx, 3);
+        assert_eq!(entries[4].edx, 3);
+    }
+
+    #[test]
+    fn boot_msrs_include_fast_string_and_write_back_mtrr() {
+        let msrs = boot_msrs();
+        assert_eq!(msrs.len(), 11);
+
+        let misc = msrs
+            .iter()
+            .find(|m| m.index == MSR_IA32_MISC_ENABLE)
+            .expect("MSR_IA32_MISC_ENABLE present");
+        assert_eq!(misc.data, MSR_IA32_MISC_ENABLE_FAST_STRING);
+
+        let mtrr = msrs
+            .iter()
+            .find(|m| m.index == MSR_MTRR_DEF_TYPE)
+            .expect("MSR_MTRRdefType present");
+        assert_eq!(mtrr.data, MSR_MTRR_DEF_TYPE_WRITE_BACK);
+        assert_eq!(mtrr.data, (1 << 11) | 6);
+    }
+
+    #[test]
+    fn set_lint_delivery_modes_updates_only_bits_10_to_8() {
+        let mut lapic = kvm_lapic_state::default();
+        write_lapic_reg(&mut lapic, APIC_LVT0_OFFSET, 0x8001_0255);
+        write_lapic_reg(&mut lapic, APIC_LVT1_OFFSET, 0x0001_07aa);
+        write_lapic_reg(&mut lapic, 0x340, 0x1234_5678);
+
+        set_lint_delivery_modes(&mut lapic);
+
+        assert_eq!(read_lapic_reg(&lapic, APIC_LVT0_OFFSET), 0x8001_0755);
+        assert_eq!(read_lapic_reg(&lapic, APIC_LVT1_OFFSET), 0x0001_04aa);
+        assert_eq!(read_lapic_reg(&lapic, 0x340), 0x1234_5678);
     }
 }
