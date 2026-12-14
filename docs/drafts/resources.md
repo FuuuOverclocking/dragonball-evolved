@@ -14,7 +14,8 @@
 | `pio.rs` | `PioPort`, `PioRange` |
 | `irq.rs` | `Gsi`, `MsiVector`, `MsiMessage` |
 | `pci.rs` | `PciSegment`, `Bdf`, `BarIndex` |
-| `id.rs` | `VcpuId`, `MemslotId`, `DeviceId`, `QueueIndex` |
+| `id.rs` | `VcpuId`, `MemslotId`, `RegionId`, `BackingId`, `DeviceId`, `QueueIndex` |
+| `pow2.rs` | `Pow2` |
 
 全部为本地类型, 直接 `#[derive(Serialize, Deserialize)]`.
 

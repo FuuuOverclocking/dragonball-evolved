@@ -1,0 +1,715 @@
+% !TEX program = xelatex
+\documentclass[aspectratio=169, 11pt]{beamer}
+
+% ---------- Packages ----------
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, calc, positioning}
+\usepackage{xcolor}
+\usepackage{microtype}
+
+% ---------- Fonts ----------
+\setsansfont{Inter}[
+  UprightFont = {Inter Regular},
+  BoldFont = {Inter Bold},
+  ItalicFont = {Inter Italic},
+  BoldItalicFont = {Inter Bold Italic},
+]
+\newfontfamily\displayfont{Inter Display}[
+  UprightFont = {Inter Display Regular},
+  BoldFont = {Inter Display Bold},
+]
+\newfontfamily\displaymed{Inter Display Medium}
+\newfontfamily\displaybold{Inter Display Bold}
+\newfontfamily\intersemi{Inter SemiBold}
+\setmonofont{JetBrains Mono}[
+  Scale = 0.85,
+  UprightFont = {JetBrains Mono Regular},
+  BoldFont = {JetBrains Mono Bold},
+]
+\setCJKsansfont{Noto Sans CJK SC}[
+  BoldFont = {Noto Sans CJK SC Bold},
+]
+\setCJKmainfont{Noto Sans CJK SC}[
+  BoldFont = {Noto Sans CJK SC Bold},
+]
+\setCJKmonofont{Noto Sans Mono CJK SC}
+\xeCJKsetup{
+  CJKecglue = {\hspace{0.18em plus 0.08em minus 0.04em}},
+  PunctStyle = plain,
+}
+
+% Symmetric ASCII double quotes adjacent to CJK characters
+\newcommand{\aq}[1]{{\fontspec{Inter}\char"0022}#1{\fontspec{Inter}\char"0022}}
+
+% ---------- Palette (Restrained Academic: Deep Navy & Pine Green) ----------
+\definecolor{PaperBg}{HTML}{FDFDFC}       % Clean off-white paper
+\definecolor{InkPrimary}{HTML}{1F2937}    % Deep charcoal for body text
+\definecolor{InkSecondary}{HTML}{4B5563}  % Readable slate gray
+\definecolor{RuleGray}{HTML}{D1D5DB}      % Hairline rule
+
+\definecolor{Navy}{HTML}{1B3B6F}          % Academic deep blue (primary)
+\definecolor{NavyTint}{HTML}{F2F6FA}      % Very soft blue wash
+\definecolor{NavyBorder}{HTML}{6B8CAE}    % Muted blue border
+
+\definecolor{Pine}{HTML}{146C55}          % Academic deep teal-green (accent)
+\definecolor{PineTint}{HTML}{EFF7F4}      % Very soft green wash
+\definecolor{PineBorder}{HTML}{5CA48E}    % Muted green border
+
+\definecolor{HarmonyGray}{HTML}{374151}   % Calm harmonious ink for "Dragonball"
+\definecolor{CodeBg}{HTML}{F3F4F6}
+
+% ---------- Beamer Clean Theme ----------
+\usetheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{headline}{}
+\setbeamertemplate{footline}{}
+\setbeamercolor{background canvas}{bg=PaperBg}
+\setbeamercolor{normal text}{fg=InkPrimary}
+\setbeamerfont{normal text}{family=\sffamily}
+
+% Clean inline code
+\newcommand{\code}[1]{%
+  \tikz[baseline=(c.base)]{%
+    \node[
+      rounded corners=1.5pt,
+      fill=CodeBg,
+      inner xsep=2.8pt,
+      inner ysep=0.9pt,
+      font=\ttfamily\footnotesize\color{Navy}
+    ] (c) {#1};%
+  }%
+}
+
+% Standard academic slide header + page number helper
+\newcommand{\slideheader}[2]{%
+  \fill[PaperBg] (current page.south west) rectangle (current page.north east);
+  \node[anchor=west, inner sep=0pt]
+    at ([xshift=1.05cm, yshift=-1.02cm]current page.north west) {#1};
+  \draw[RuleGray, line width=0.55pt]
+    ([xshift=1.05cm, yshift=-1.48cm]current page.north west)
+    --
+    ([xshift=-1.05cm, yshift=-1.48cm]current page.north east);
+  \draw[Navy, line width=1.4pt]
+    ([xshift=1.05cm, yshift=-1.48cm]current page.north west)
+    --
+    ([xshift=3.15cm, yshift=-1.48cm]current page.north west);
+  \node[
+    anchor=east,
+    font=\sffamily\fontsize{8.5}{10}\selectfont,
+    text=InkSecondary
+  ] at ([xshift=-1.05cm, yshift=0.45cm]current page.south east) {#2};
+}
+
+\begin{document}
+
+% ============================================================================
+% SLIDE 1: COVER (Restrained Academic)
+% ============================================================================
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \fill[PaperBg] (current page.south west) rectangle (current page.north east);
+
+  % Quiet top accent bar: thin deep navy line + short pine segment
+  \fill[Navy]
+    ([xshift=1.4cm, yshift=-1.45cm]current page.north west)
+    rectangle
+    ([xshift=3.2cm, yshift=-1.52cm]current page.north west);
+  \fill[Pine]
+    ([xshift=3.2cm, yshift=-1.45cm]current page.north west)
+    rectangle
+    ([xshift=4.1cm, yshift=-1.52cm]current page.north west);
+
+  % Main Title: Dragonball (harmonious charcoal) + Evolved (deep tech teal-green, bold)
+  \node[
+    anchor=base west,
+    inner sep=0pt,
+    font=\displaymed\fontsize{38}{42}\selectfont,
+    text=HarmonyGray
+  ] (word1) at ([xshift=1.38cm, yshift=0.35cm]current page.west) {Dragonball};
+
+  \node[
+    anchor=base west,
+    inner sep=0pt,
+    font=\displaybold\fontsize{38}{42}\selectfont,
+    text=Pine
+  ] (word2) at ([xshift=0.30cm]word1.base east) {Evolved};
+
+  % Subtitle (aligned strictly with Dragonball left edge)
+  \node[
+    anchor=west,
+    inner sep=0pt,
+    font=\sffamily\fontsize{13.5}{18}\selectfont,
+    text=InkSecondary
+  ] at ([xshift=1.40cm, yshift=-0.88cm]current page.west)
+    {VMM 架构 \& 内存子系统};
+
+  % Minimal bottom rule
+  \draw[RuleGray, line width=0.5pt]
+    ([xshift=1.4cm, yshift=1.15cm]current page.south west)
+    --
+    ([xshift=-1.4cm, yshift=1.15cm]current page.south east);
+
+  % Quiet footer (date only)
+  \node[
+    anchor=east,
+    font=\sffamily\fontsize{9}{11}\selectfont,
+    text=InkSecondary
+  ] at ([xshift=-1.4cm, yshift=0.72cm]current page.south east)
+    {2026/12};
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================================
+% SLIDE 2: WHAT DOES "EVOLVED" MEAN?
+% ============================================================================
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \slideheader{%
+    {\displayfont\bfseries\fontsize{22}{25}\selectfont\color{Navy}What does\ }%
+    {\displaybold\bfseries\fontsize{22}{25}\selectfont\color{Pine}\char"0022 Evolved\char"0022}%
+    {\displayfont\bfseries\fontsize{22}{25}\selectfont\color{Navy}\ mean?}%
+  }{2}
+
+  % ---------- Left Column: Clean Academic Points ----------
+  \def\lx{1.05}
+
+  \begin{scope}[shift={([xshift=\lx cm, yshift=-2.15cm]current page.north west)}]
+    \fill[Navy] (0, -0.04) rectangle (0.09, -1.04);
+    \node[anchor=west, font=\intersemi\fontsize{11}{13}\selectfont, text=Navy]
+      at (0.30, -0.24) {Beyond \aq{C-style Rust}};
+    \node[anchor=west, font=\sffamily\fontsize{9.6}{13}\selectfont, text=InkPrimary]
+      at (0.30, -0.80) {告别 \code{Arc<Mutex<T>>} 与隐式约定};
+  \end{scope}
+
+  \begin{scope}[shift={([xshift=\lx cm, yshift=-3.62cm]current page.north west)}]
+    \fill[Navy] (0, -0.04) rectangle (0.09, -1.04);
+    \node[anchor=west, font=\intersemi\fontsize{11}{13}\selectfont, text=Navy]
+      at (0.30, -0.24) {Functional Core};
+    \node[anchor=west, font=\sffamily\fontsize{9.6}{13}\selectfont, text=InkPrimary]
+      at (0.30, -0.80) {决策与副作用隔离, 不可变数据与精确可重放};
+  \end{scope}
+
+  \begin{scope}[shift={([xshift=\lx cm, yshift=-5.09cm]current page.north west)}]
+    \fill[Pine] (0, -0.04) rectangle (0.09, -1.04);
+    \node[anchor=west, font=\intersemi\fontsize{11}{13}\selectfont, text=Pine]
+      at (0.30, -0.24) {Capability \& Typestate};
+    \node[anchor=west, font=\sffamily\fontsize{9.6}{13}\selectfont, text=InkPrimary]
+      at (0.30, -0.80) {用类型和所有权证明权限与时序};
+  \end{scope}
+
+  \begin{scope}[shift={([xshift=\lx cm, yshift=-6.56cm]current page.north west)}]
+    \fill[Pine] (0, -0.04) rectangle (0.09, -1.04);
+    \node[anchor=west, font=\intersemi\fontsize{11}{13}\selectfont, text=Pine]
+      at (0.30, -0.24) {Formal Verification};
+    \node[anchor=west, font=\sffamily\fontsize{9.6}{13}\selectfont, text=InkPrimary]
+      at (0.30, -0.80) {从 \aq{测不出 Bug} 走向 \aq{证明不会错}};
+  \end{scope}
+
+  % ---------- Right Column: Simple Geometric Architecture Diagram ----------
+  \def\dw{6.50}
+  \begin{scope}[shift={([xshift=8.45cm, yshift=-2.10cm]current page.north west)}]
+    \fill[NavyTint] (0, 0) rectangle (\dw, -4.45);
+    \draw[Navy, line width=0.9pt] (0, 0) rectangle (\dw, -4.45);
+
+    \node[anchor=west, font=\intersemi\fontsize{10.2}{12}\selectfont, text=Navy]
+      at (0.32, -0.40) {Async Runtime (壳)};
+
+    \node[anchor=west, font=\sffamily\fontsize{8.5}{11}\selectfont, text=InkSecondary]
+      at (0.32, -0.86) {API / fd 传递 \;\textperiodcentered\; KVM \& I/O \;\textperiodcentered\; Logger};
+
+    \draw[-{Stealth[length=4.5pt, width=3.5pt]}, line width=0.9pt, color=Navy]
+      (2.55, -1.16) -- (2.55, -1.92);
+    \node[anchor=east, font=\sffamily\fontsize{8.2}{10}\selectfont, text=Navy]
+      at (2.40, -1.54) {Events / Facts};
+
+    \draw[-{Stealth[length=4.5pt, width=3.5pt]}, line width=0.9pt, color=Pine]
+      (3.95, -1.92) -- (3.95, -1.16);
+    \node[anchor=west, font=\sffamily\fontsize{8.2}{10}\selectfont, text=Pine]
+      at (4.10, -1.54) {Effects / Plans};
+
+    \fill[PineTint] (0.32, -1.96) rectangle (\dw-0.32, -4.14);
+    \draw[Pine, line width=1.1pt] (0.32, -1.96) rectangle (\dw-0.32, -4.14);
+
+    \node[anchor=west, font=\displayfont\bfseries\fontsize{10.2}{12}\selectfont, text=Pine]
+      at (0.60, -2.38) {Pure Functional Core (核)};
+
+    \node[anchor=west, font=\sffamily\fontsize{8.6}{12}\selectfont, text=InkPrimary]
+      at (0.60, -2.92) {\textbullet\;\;Immutable State \& Replay};
+    \node[anchor=west, font=\sffamily\fontsize{8.6}{12}\selectfont, text=InkPrimary]
+      at (0.60, -3.34) {\textbullet\;\;Typestate \& Capabilities};
+    \node[anchor=west, font=\sffamily\fontsize{8.6}{12}\selectfont, text=InkPrimary]
+      at (0.60, -3.76) {\textbullet\;\;Pure State Transitions};
+
+    \draw[{Stealth[length=4pt, width=3pt]}-{Stealth[length=4pt, width=3pt]}, line width=0.85pt, color=Pine]
+      (\dw/2, -4.14) -- (\dw/2, -4.82);
+
+    \fill[PaperBg] (0, -4.84) rectangle (\dw, -5.60);
+    \draw[PineBorder, line width=0.9pt, dashed] (0, -4.84) rectangle (\dw, -5.60);
+
+    \node[anchor=center, font=\intersemi\fontsize{9.4}{11}\selectfont, text=Pine]
+      at (\dw/2, -5.22) {Formal Verification (TLA+ / Invariants)};
+  \end{scope}
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================================
+% SLIDE 3: PROCESS SHELL (Minimal Unordered List, Generous Breathing Room)
+% ============================================================================
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \slideheader{%
+    {\displayfont\bfseries\fontsize{21}{24}\selectfont\color{Navy}进程外壳中一些有意思的东西}%
+  }{3}
+
+  % Minimal unordered list with plenty of whitespace for the speaker
+  \begin{scope}[shift={([xshift=1.45cm, yshift=-2.85cm]current page.north west)}]
+    % Bullet 1: api/
+    \fill[Navy] (0, 0) circle (3.0pt);
+    \node[anchor=west, font=\ttfamily\bfseries\fontsize{16}{18}\selectfont, text=Navy]
+      at (0.45, 0) {api/};
+
+    \node[anchor=west, font=\sffamily\fontsize{11.5}{16}\selectfont, text=InkPrimary]
+      at (0.85, -0.78) {\textendash\quad 请求-响应类型编译期一一绑定};
+    \node[anchor=west, font=\sffamily\fontsize{11.5}{16}\selectfont, text=InkPrimary]
+      at (0.85, -1.36) {\textendash\quad 注释即配置 Schema 与 SDK 说明};
+    \node[anchor=west, font=\sffamily\fontsize{11.5}{16}\selectfont, text=InkPrimary]
+      at (0.85, -1.94) {\textendash\quad 兼容 HTTP, 同时支持在请求/响应中传递 \texttt{fd}};
+
+    % Bullet 2: logger & logger-backend
+    \fill[Pine] (0, -3.15) circle (3.0pt);
+    \node[anchor=west, font=\ttfamily\bfseries\fontsize{16}{18}\selectfont, text=Pine]
+      at (0.45, -3.15) {logger \& logger-backend};
+
+    \node[anchor=west, font=\sffamily\fontsize{11.5}{16}\selectfont, text=InkPrimary]
+      at (0.85, -3.93) {\textendash\quad 自动限流、异步日志与 \texttt{async-signal-safe} crash 日志};
+  \end{scope}
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================================
+% SLIDE 4: CRATES DIRECTORY STRUCTURE (docs/crates.md Section 5 Only)
+% ============================================================================
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \slideheader{%
+    {\displayfont\bfseries\fontsize{21}{24}\selectfont\color{Navy}Crates 目录规划}%
+  }{4}
+
+  % Left tree: crates/  |  Right tree: vmm/src/  (strictly from docs/crates.md §5)
+  \begin{scope}[shift={([xshift=0.95cm, yshift=-1.98cm]current page.north west)}]
+    % Left root
+    \node[anchor=west, font=\ttfamily\bfseries\fontsize{9.6}{11}\selectfont, text=Navy]
+      at (0, -0.15) {crates/};
+
+    % Clean vertical tree trunk for crates/
+    \draw[RuleGray, line width=0.65pt] (0.22, -0.38) -- (0.22, -6.18);
+
+    \foreach \name/\note/\col/\yy in {
+      {api/}/{控制面契约 (含 api-macros)}/{Navy}/{-0.68},
+      {api-schema/}/{JSON Schema / OpenAPI 导出}/{Navy}/{-1.18},
+      {hyper-uds/}/{UDS 上的 HTTP 传输}/{Navy}/{-1.68},
+      {logger/}/{限流日志门面}/{Navy}/{-2.18},
+      {logger-backend/}/{日志后端与 crash handler}/{Navy}/{-2.68},
+      {primitive/}/{强类型坐标/ID, 不可变账本}/{Pine}/{-3.18},
+      {acpi/}/{ACPI 表与 AML 构建}/{Pine}/{-3.68},
+      {pci/}/{配置空间, BAR, ECAM, MSI-X}/{Pine}/{-4.18},
+      {memory/}/{MemoryPlan, 宿主映射, 内存视图}/{Pine}/{-4.68},
+      {seccomp/}/{BPF 编译与线程级安装}/{Pine}/{-5.18},
+      {virtio/}/{队列, virtio-pci, blk/console}/{Pine}/{-5.68},
+      {vmm/}/{生命周期与唯一 KVM Owner}/{Navy}/{-6.18}%
+    }{
+      \draw[RuleGray, line width=0.65pt] (0.22, \yy) -- (0.48, \yy);
+      \node[anchor=west, font=\ttfamily\bfseries\fontsize{7.5}{9.5}\selectfont, text=\col]
+        at (0.56, \yy) {\name};
+      \node[anchor=west, font=\sffamily\fontsize{7.6}{9.5}\selectfont, text=InkSecondary]
+        at (2.92, \yy) {\note};
+    }
+
+    % Quiet vertical divider
+    \draw[RuleGray, line width=0.5pt] (7.22, -0.05) -- (7.22, -6.30);
+
+    % Right root: vmm/src/
+    \node[anchor=west, font=\ttfamily\bfseries\fontsize{9.6}{11}\selectfont, text=Navy]
+      at (7.55, -0.15) {vmm/src/};
+
+    % Clean vertical tree trunk for vmm/src/
+    \draw[RuleGray, line width=0.65pt] (7.77, -0.38) -- (7.77, -5.62);
+
+    \foreach \name/\note/\col/\yy in {
+      {lib.rs}/{start() 与 vmm-main 事件循环}/{Navy}/{-0.76},
+      {vmm\_server.rs}/{process\_ctx 与控制面服务}/{Navy}/{-1.30},
+      {decision/}/{纯函数决策: VmSpec, ExitFacts}/{Pine}/{-1.84},
+      {state/}/{Vmm / Guest typestate 与证明}/{Pine}/{-2.38},
+      {kvm/}/{唯一的 KVM Owner 封装}/{Navy}/{-2.92},
+      {machine/}/{Machine 组装与慢路径分发}/{Navy}/{-3.46},
+      {vcpu/}/{vCPU 线程生命周期}/{Navy}/{-4.00},
+      {chardev/}/{宿主字符端点 (stdio / unix)}/{Navy}/{-4.54},
+      {arch/x86\_64/}/{布局, CPUID, PVH 引导, 串口}/{Navy}/{-5.08},
+      {snapshot/}/{快照导出与有序恢复}/{Pine}/{-5.62}%
+    }{
+      \draw[RuleGray, line width=0.65pt] (7.77, \yy) -- (8.03, \yy);
+      \node[anchor=west, font=\ttfamily\bfseries\fontsize{7.5}{9.5}\selectfont, text=\col]
+        at (8.11, \yy) {\name};
+      \node[anchor=west, font=\sffamily\fontsize{7.6}{9.5}\selectfont, text=InkSecondary]
+        at (10.30, \yy) {\note};
+    }
+  \end{scope}
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================================
+% SLIDE 5: WORKSPACE DEPENDENCY GRAPH (Compact Nodes, Downward Smooth Bezier DAG)
+% ============================================================================
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \slideheader{%
+    {\displayfont\bfseries\fontsize{21}{24}\selectfont\color{Navy}Workspace }%
+    {\displaybold\bfseries\fontsize{21}{24}\selectfont\color{Pine}依赖图}%
+  }{5}
+
+  \begin{scope}[shift={([xshift=0.95cm, yshift=-1.92cm]current page.north west)}]
+    \tikzset{
+      shellnode/.style={
+        draw=Navy, fill=NavyTint, line width=0.8pt,
+        rounded corners=4pt, minimum height=0.52cm, inner xsep=8pt,
+        font=\ttfamily\fontsize{7.8}{9.5}\selectfont, text=Navy
+      },
+      vmmnode/.style={
+        draw=Navy, fill=Navy, line width=0.95pt,
+        rounded corners=4pt, minimum height=0.56cm, minimum width=1.95cm,
+        font=\ttfamily\bfseries\fontsize{8.6}{10}\selectfont, text=white
+      },
+      domainnode/.style={
+        draw=Pine, fill=PineTint, line width=0.8pt,
+        rounded corners=4pt, minimum height=0.52cm, minimum width=1.45cm, inner xsep=7pt,
+        font=\ttfamily\fontsize{7.8}{9.5}\selectfont, text=Pine
+      },
+      leafnode/.style={
+        draw=Navy, fill=PaperBg, line width=0.8pt,
+        rounded corners=4pt, minimum height=0.52cm, minimum width=1.75cm, inner xsep=8pt,
+        font=\ttfamily\bfseries\fontsize{8.0}{9.5}\selectfont, text=Navy
+      },
+      edge/.style={-{Stealth[length=4pt, width=3pt]}, line width=0.75pt, color=NavyBorder},
+      edgeg/.style={-{Stealth[length=4pt, width=3pt]}, line width=0.75pt, color=PineBorder},
+      edgeopt/.style={-{Stealth[length=4pt, width=3pt]}, line width=0.7pt, dashed, color=InkSecondary},
+    }
+
+    % Level 1: Entry binaries / tools (y = -0.35)
+    \node[shellnode, font=\ttfamily\bfseries\fontsize{8.0}{9.5}\selectfont] (root) at (5.95, -0.35) {dragonball-evolved};
+    \node[shellnode] (apis) at (11.55, -0.35) {api-schema};
+
+    % Level 2: VMM & shell helpers (y = -1.68) — open corridors for seccomp & api-schema
+    \node[vmmnode] (vmm) at (4.35, -1.68) {vmm};
+    \node[shellnode] (logb) at (9.35, -1.68) {logger-backend};
+    \node[shellnode] (huds) at (13.00, -1.68) {hyper-uds};
+
+    % Level 3: Upper domain layer (y = -3.05) — virtio above pci/memory so all arrows flow down
+    \node[domainnode] (acpi) at (1.75, -3.05) {acpi};
+    \node[domainnode] (virtio) at (4.35, -3.05) {virtio};
+    \node[domainnode] (sec) at (7.35, -3.05) {seccomp};
+
+    % Level 4: Lower domain layer (y = -4.40)
+    \node[domainnode] (pci) at (3.25, -4.40) {pci};
+    \node[domainnode] (mem) at (5.75, -4.40) {memory};
+
+    % Level 5: Pure leaf crates (y = -5.78)
+    \node[leafnode, draw=Pine, text=Pine] (prim) at (3.25, -5.78) {primitive};
+    \node[leafnode] (api) at (10.10, -5.78) {api};
+    \node[leafnode, draw=InkSecondary, text=InkSecondary, minimum width=1.55cm] (log) at (12.60, -5.78) {logger};
+
+    % All edges flow cleanly downward with smooth Bezier curves (zero box intersections)
+    % From root
+    \draw[edge] ([xshift=-0.65cm]root.south) to[out=-115, in=70] (vmm.north);
+    \draw[edge] ([xshift=0.15cm]root.south) to[out=-82, in=102] (sec.north);
+    \draw[edge] ([xshift=0.70cm]root.south) to[out=-58, in=132] (logb.north);
+    \draw[edge] ([xshift=1.10cm]root.south) to[out=-38, in=150] (huds.north);
+
+    % From vmm
+    \draw[edge] ([xshift=-0.55cm]vmm.south) to[out=-120, in=72] (acpi.north);
+    \draw[edge] (vmm.south) -- (virtio.north);
+    \draw[edge] ([xshift=-0.25cm]vmm.south) to[out=-108, in=105] ([xshift=-0.28cm]pci.north);
+    \draw[edge] ([xshift=0.35cm]vmm.south) to[out=-62, in=100] ([xshift=-0.05cm]mem.north);
+    \draw[edge] ([xshift=0.65cm]vmm.south) to[out=-42, in=138] ([xshift=-0.25cm]sec.north);
+
+    % From virtio (strictly downward to pci, memory, and dashed api — routing clear of memory)
+    \draw[edgeg] ([xshift=-0.25cm]virtio.south) to[out=-108, in=72] ([xshift=0.18cm]pci.north);
+    \draw[edgeg] ([xshift=0.22cm]virtio.south) to[out=-70, in=115] ([xshift=-0.35cm]mem.north);
+    \draw[edgeopt] (virtio.south east) to[out=-30, in=138] ([xshift=-0.38cm]api.north);
+
+    % Domain -> primitive (downward)
+    \draw[edgeg] (acpi.south) to[out=-80, in=148] (prim.north west);
+    \draw[edgeg] (pci.south) -- (prim.north);
+    \draw[edgeg] ([xshift=-0.22cm]mem.south) to[out=-108, in=35] (prim.north east);
+
+    % Boundary / leaf edges -> api (downward)
+    \draw[edgeopt] ([xshift=0.25cm]mem.south) to[out=-55, in=155] (api.north west);
+    \draw[edgeopt] (logb.south) to[out=-86, in=96] ([xshift=0.05cm]api.north);
+    \draw[edgeopt] ([xshift=-0.25cm]apis.south) to[out=-108, in=62] ([xshift=0.45cm]api.north);
+  \end{scope}
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================================
+% SLIDE 6: VMM LIFECYCLE (Rigorous UML State Machine: Left 4 States, Right Owned)
+% ============================================================================
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \slideheader{%
+    {\displayfont\bfseries\fontsize{21}{24}\selectfont\color{Navy}VMM 生命周期}%
+  }{6}
+
+  \begin{scope}[shift={([xshift=0.95cm, yshift=-1.92cm]current page.north west)}]
+    \tikzset{
+      outerstate/.style={
+        draw=Navy, fill=PaperBg, line width=0.9pt,
+        rounded corners=4pt, minimum width=2.75cm, minimum height=0.76cm,
+        font=\ttfamily\bfseries\fontsize{8.3}{10}\selectfont, text=Navy, align=center
+      },
+      innerstate/.style={
+        draw=Pine, fill=PaperBg, line width=0.95pt,
+        rounded corners=4pt, minimum width=2.45cm, minimum height=0.84cm,
+        font=\ttfamily\bfseries\fontsize{8.1}{10.5}\selectfont, text=Pine, align=center
+      },
+      trans/.style={-{Stealth[length=4.5pt, width=3.5pt]}, line width=0.85pt, color=Navy},
+      gtrans/.style={-{Stealth[length=4.5pt, width=3.5pt]}, line width=0.85pt, color=Pine},
+      errtrans/.style={-{Stealth[length=4.5pt, width=3.5pt]}, line width=0.8pt, dashed, color=InkSecondary},
+    }
+
+    % ---------- Left Side: Initial, Final, and the 4 outer Vmm states ----------
+    % UML Initial pseudostate (filled circle)
+    \coordinate (init) at (0.35, -1.45);
+    \fill[Navy] (init) circle (3.5pt);
+
+    % 4 outer Vmm states on the left
+    \node[outerstate] (cfg) at (2.85, -0.75) {Configuring(..)};
+    \node[outerstate] (imp) at (2.85, -2.15) {Importing(..)};
+    \node[outerstate, fill=NavyTint] (stop) at (2.85, -3.72)
+      {Stopping(..)\\{\normalfont\ttfamily\fontsize{6.8}{8}\selectfont AllExited}};
+    \node[outerstate, draw=InkPrimary, text=InkPrimary, minimum height=0.88cm] (err) at (2.85, -5.42)
+      {ErrorHeld(..)\\{\normalfont\sffamily\fontsize{6.9}{8.5}\selectfont\color{InkSecondary}一致性 / 正确性无法保证}};
+
+    % UML Final state (bullseye: outer ring + inner filled circle)
+    \coordinate (final) at (0.35, -3.72);
+    \draw[Navy, line width=0.9pt] (final) circle (5.4pt);
+    \fill[Navy] (final) circle (3.0pt);
+
+    % Initial -> Configuring / Importing
+    \draw[trans] (init) to[out=35, in=180] (cfg.west);
+    \draw[trans] (init) to[out=-35, in=180] (imp.west);
+
+    % Stopping -> Final (terminates cleanly on outer ring perimeter)
+    \draw[trans] (stop.west) -- ([xshift=5.6pt]final);
+
+    % ---------- Right Side: Vmm::Owned(..) containing Guest state machine ----------
+    \fill[NavyTint, rounded corners=6pt] (6.65, -0.10) rectangle (14.05, -4.55);
+    \draw[Navy, line width=1.1pt, rounded corners=6pt] (6.65, -0.10) rectangle (14.05, -4.55);
+    \node[anchor=west, font=\ttfamily\bfseries\fontsize{9.6}{11}\selectfont, text=Navy]
+      at (6.95, -0.52) {Vmm::Owned(..)};
+
+    % Inner Guest states inside Vmm::Owned(..)
+    \node[innerstate, fill=PineTint] (paused) at (8.35, -1.78)
+      {Guest::Paused(..)\\{\normalfont\ttfamily\fontsize{6.6}{8}\selectfont AllParked + Frozen}};
+
+    \node[innerstate] (running) at (12.35, -1.78)
+      {Guest::Running(..)};
+
+    \node[innerstate, minimum width=5.10cm, minimum height=0.88cm] (busy) at (10.35, -3.68)
+      {Guest::Busy(..)\\{\normalfont\ttfamily\fontsize{6.7}{8.5}\selectfont pausing / resuming / capturing / cpu plugging \dots}};
+
+    % Clean inner Guest transitions (connecting directly to Busy top edge)
+    \draw[gtrans] (paused.east) -- node[above=2pt, font=\sffamily\fontsize{7.4}{9}\selectfont, text=Pine]{Start} (running.west);
+    \draw[{Stealth[length=4pt, width=3pt]}-{Stealth[length=4pt, width=3pt]}, line width=0.85pt, color=Pine]
+      (paused.south) to[out=-82, in=98] ([xshift=-1.65cm]busy.north);
+    \draw[{Stealth[length=4pt, width=3pt]}-{Stealth[length=4pt, width=3pt]}, line width=0.85pt, color=Pine]
+      (running.south) to[out=-98, in=82] ([xshift=1.65cm]busy.north);
+
+    % ---------- Transitions between Left 4 States and Right Vmm::Owned(..) ----------
+    % Place labels cleanly in the open corridor x = 4.65 .. 6.65 (clear of vertical fault bus at x = 4.52)
+    \draw[trans] (cfg.east) -- node[pos=0.58, above=2pt, font=\sffamily\fontsize{7.6}{9.5}\selectfont, text=Navy]{Build / Start} (6.65, -0.75);
+    \draw[trans] (imp.east) -- node[pos=0.58, above=2pt, font=\sffamily\fontsize{7.6}{9.5}\selectfont, text=Navy]{就绪} (6.65, -2.15);
+    \draw[trans] (6.65, -3.72) -- node[pos=0.42, above=2pt, font=\sffamily\fontsize{7.5}{9.5}\selectfont, text=Navy]{Shutdown / Exit} (stop.east);
+
+    % ---------- Multi-state fault paths into ErrorHeld(..) ----------
+    % Multiple states (Configuring / Importing / Owned / Stopping) may transition to ErrorHeld(..)
+    \draw[errtrans] (stop.south) -- (err.north);
+    \draw[errtrans] (10.35, -4.55) to[out=-90, in=0] node[pos=0.58, below=3pt, font=\sffamily\fontsize{7.6}{9.5}\selectfont, text=InkSecondary]{多状态不可恢复故障 / 状态不一致} (err.east);
+    \draw[errtrans] ([yshift=-0.16cm]cfg.east) -- (4.50, -0.91) |- ([yshift=0.18cm]err.east);
+    \draw[dashed, line width=0.8pt, color=InkSecondary] ([yshift=-0.16cm]imp.east) -- (4.50, -2.31);
+  \end{scope}
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================================
+% SLIDE 7: WHY CLH's remove_region HAS 0 CALLERS (Mechanism Diagram)
+% ============================================================================
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \slideheader{%
+    {\displayfont\bfseries\fontsize{19.5}{23}\selectfont\color{Navy}为什么 CLH 的\ }%
+    {\ttfamily\bfseries\fontsize{18.5}{23}\selectfont\color{Pine}remove\_region}%
+    {\displayfont\bfseries\fontsize{19.5}{23}\selectfont\color{Navy}\ 是 0 调用?}%
+  }{7}
+
+  % Concise empirical anchor
+  \node[anchor=west, font=\sffamily\fontsize{10.2}{14}\selectfont, text=InkPrimary]
+    at ([xshift=1.05cm, yshift=-2.12cm]current page.north west)
+    {\code{GuestMemory::remove\_region} 已实现但全仓生产代码 \textbf{\color{Navy}0 调用} (\code{\_EJ0} 无法卸载内存)};
+
+  % Clean geometric mechanism diagram
+  \begin{scope}[shift={([xshift=1.05cm, yshift=-2.72cm]current page.north west)}]
+    % Left container: GuestMemory / Arc<GuestRegionCollection>
+    \fill[NavyTint, rounded corners=6pt] (0, -0.15) rectangle (4.95, -5.00);
+    \draw[Navy, line width=1.0pt, rounded corners=6pt] (0, -0.15) rectangle (4.95, -5.00);
+
+    \node[anchor=west, font=\ttfamily\bfseries\fontsize{9.0}{11}\selectfont, text=Navy]
+      at (0.30, -0.58) {GuestMemory (ArcSwap)};
+    \node[anchor=west, font=\ttfamily\fontsize{7.5}{9.5}\selectfont, text=InkSecondary]
+      at (0.30, -1.00) {Arc<GuestRegionCollection>};
+
+    % Region A inside collection
+    \fill[PaperBg, rounded corners=4pt] (0.30, -1.42) rectangle (4.65, -2.72);
+    \draw[NavyBorder, line width=0.85pt, rounded corners=4pt] (0.30, -1.42) rectangle (4.65, -2.72);
+    \node[anchor=west, font=\ttfamily\bfseries\fontsize{8.4}{10.5}\selectfont, text=Navy]
+      at (0.54, -1.84) {Region A {\normalfont\sffamily\fontsize{7.9}{10}\selectfont\color{InkSecondary}(Boot RAM)}};
+    \node[anchor=west, font=\sffamily\fontsize{7.9}{10}\selectfont, text=InkPrimary]
+      at (0.54, -2.32) {常规磁盘 I/O 读写中};
+
+    % Region B inside collection
+    \fill[PineTint, rounded corners=4pt] (0.30, -3.02) rectangle (4.65, -4.64);
+    \draw[Pine, line width=0.95pt, rounded corners=4pt] (0.30, -3.02) rectangle (4.65, -4.64);
+    \node[anchor=west, font=\ttfamily\bfseries\fontsize{8.4}{10.5}\selectfont, text=Pine]
+      at (0.54, -3.46) {Region B {\normalfont\sffamily\fontsize{7.9}{10}\selectfont\color{Pine}(待拔除, 已闲置)}};
+    \node[anchor=west, font=\ttfamily\fontsize{7.2}{9.5}\selectfont, text=InkPrimary]
+      at (0.54, -4.08) {Drop: delete\_memslot + munmap};
+
+    % Right top: virtio-blk worker doing normal I/O on Region A
+    \fill[PaperBg, rounded corners=5pt] (7.45, -0.30) rectangle (13.90, -2.30);
+    \draw[Navy, line width=0.9pt, rounded corners=5pt] (7.45, -0.30) rectangle (13.90, -2.30);
+    \node[anchor=west, font=\intersemi\bfseries\fontsize{9.4}{11.5}\selectfont, text=Navy]
+      at (7.80, -0.76) {\texttt{virtio-blk} 异步读写 \texttt{Region A}};
+    \node[anchor=west, font=\ttfamily\fontsize{7.8}{10}\selectfont, text=InkPrimary]
+      at (7.80, -1.32) {mem.memory().into\_inner()};
+    \node[anchor=west, font=\sffamily\fontsize{8.3}{10.5}\selectfont, text=InkSecondary]
+      at (7.80, -1.84) {\texttt{io\_uring} 在途期间持有\textbf{\color{InkPrimary}整表 \texttt{Arc}}};
+
+    % Right bottom: control plane calling remove_region(B)
+    \fill[PaperBg, rounded corners=5pt] (7.45, -2.80) rectangle (13.90, -5.00);
+    \draw[Pine, line width=0.9pt, rounded corners=5pt] (7.45, -2.80) rectangle (13.90, -5.00);
+    \node[anchor=west, font=\intersemi\bfseries\fontsize{9.4}{11.5}\selectfont, text=Pine]
+      at (7.80, -3.28) {控制面调用 \texttt{remove\_region(B)}};
+    \node[anchor=west, font=\sffamily\fontsize{8.3}{10.5}\selectfont, text=InkPrimary]
+      at (7.80, -3.86) {1.\;\;\texttt{ArcSwap::replace} 立即返回, \textbf{无排空屏障}};
+    \node[anchor=west, font=\sffamily\fontsize{8.3}{10.5}\selectfont, text=InkPrimary]
+      at (7.80, -4.44) {2.\;\;慢 I/O 结束后在\textbf{数据面线程} \texttt{Drop} 删槽};
+
+    % Clean arrows in open corridor (x = 4.95 .. 7.45, zero border crossings)
+    \draw[-{Stealth[length=4.5pt, width=3.5pt]}, line width=0.9pt, color=Navy]
+      (7.45, -1.30) --
+      node[above=2pt, font=\sffamily\fontsize{7.6}{9.5}\selectfont, text=Navy]{抓整表 \texttt{Arc}}
+      node[below=2pt, font=\sffamily\fontsize{7.6}{9.5}\selectfont, text=InkSecondary]{连带锁死 \texttt{B}}
+      (4.95, -1.30);
+
+    \draw[-{Stealth[length=4.5pt, width=3.5pt]}, line width=0.85pt, dashed, color=Pine]
+      (4.95, -3.90) --
+      node[above=2pt, font=\sffamily\fontsize{7.6}{9.5}\selectfont, text=Pine]{\texttt{Drop} 被延迟}
+      node[below=2pt, font=\sffamily\fontsize{7.6}{9.5}\selectfont, text=InkSecondary]{卸载时机失控}
+      (7.45, -3.90);
+  \end{scope}
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================================
+% SLIDE 8: ARCHITECTURAL CATCH-22 (Two Dead-End Paths)
+% ============================================================================
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \slideheader{%
+    {\displayfont\bfseries\fontsize{20.5}{24}\selectfont\color{Navy}缺失排空屏障造成的\ }%
+    {\displaybold\bfseries\fontsize{20.5}{24}\selectfont\color{Pine}架构两难}%
+  }{8}
+
+  \begin{scope}[shift={([xshift=1.05cm, yshift=-2.15cm]current page.north west)}]
+    % Left root box
+    \node[
+      draw=Navy, fill=NavyTint, line width=1.0pt,
+      rounded corners=5pt, minimum width=3.20cm, minimum height=1.82cm,
+      align=center, anchor=west
+    ] (root) at (0, -2.65) {%
+      {\intersemi\bfseries\fontsize{10.0}{13.5}\selectfont\color{Navy}需要动态增删的}\\[2pt]
+      {\intersemi\bfseries\fontsize{10.0}{13.5}\selectfont\color{Navy}内存区域}\\[4pt]
+      {\ttfamily\fontsize{7.5}{9.5}\selectfont\color{InkSecondary}DIMM / pmem / DAX}%
+    };
+
+    % Upper branch box: Inside GuestMemory
+    \fill[PaperBg, rounded corners=5pt] (4.90, -0.20) rectangle (13.90, -2.42);
+    \draw[Navy, line width=0.95pt, rounded corners=5pt] (4.90, -0.20) rectangle (13.90, -2.42);
+
+    \node[anchor=west, font=\intersemi\bfseries\fontsize{10.0}{13}\selectfont, text=Navy]
+      at (5.30, -0.68) {放进 \texttt{GuestMemory} \;\textendash\; 只增不减, 退不出来};
+    \node[anchor=west, font=\sffamily\fontsize{8.7}{12}\selectfont, text=InkPrimary]
+      at (5.30, -1.30) {\textbullet\;\;整表 \code{Arc} 被无关慢 I/O 锁死, 控制面无法等待卸载完成};
+    \node[anchor=west, font=\sffamily\fontsize{8.7}{12}\selectfont, text=InkPrimary]
+      at (5.30, -1.88) {\textbullet\;\;单区 \code{Arc::clone} 轮询计数: 16 核争用退化 \textbf{\color{Navy}90x}};
+
+    % Lower branch box: Outside GuestMemory
+    \fill[PaperBg, rounded corners=5pt] (4.90, -2.88) rectangle (13.90, -5.10);
+    \draw[Pine, line width=0.95pt, rounded corners=5pt] (4.90, -2.88) rectangle (13.90, -5.10);
+
+    \node[anchor=west, font=\intersemi\bfseries\fontsize{10.0}{13}\selectfont, text=Pine]
+      at (5.30, -3.36) {游离在 \texttt{GuestMemory} 外 \;\textendash\; 视图割裂\;{\normalfont\sffamily\fontsize{8.8}{12}\selectfont\color{InkSecondary}(如 \texttt{virtio-pmem})}};
+    \node[anchor=west, font=\sffamily\fontsize{8.7}{12}\selectfont, text=InkPrimary]
+      at (5.30, -3.98) {\textbullet\;\;私有持有 \code{GuestRegion}, 仅在整设备热拔时 \code{Drop}};
+    \node[anchor=west, font=\sffamily\fontsize{8.7}{12}\selectfont, text=InkPrimary]
+      at (5.30, -4.56) {\textbullet\;\;仅有 KVM memslot, 对 \code{blk} / \code{net} / VFIO \textbf{\color{Pine}完全不可见}};
+
+    % Smooth Bezier fork edges
+    \draw[-{Stealth[length=4.5pt, width=3.5pt]}, line width=0.9pt, color=Navy]
+      ([yshift=0.28cm]root.east) to[out=18, in=180] (4.90, -1.31);
+    \draw[-{Stealth[length=4.5pt, width=3.5pt]}, line width=0.9pt, color=Pine]
+      ([yshift=-0.28cm]root.east) to[out=-18, in=180] (4.90, -3.99);
+  \end{scope}
+\end{tikzpicture}
+\end{frame}
+
+% ============================================================================
+% SLIDE 9: REAL CAPABILITY GAPS VS QEMU (Minimal Spacious List)
+% ============================================================================
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture, overlay]
+  \slideheader{%
+    {\displayfont\bfseries\fontsize{20.5}{24}\selectfont\color{Navy}相对于 QEMU 的\ }%
+    {\displaybold\bfseries\fontsize{20.5}{24}\selectfont\color{Pine}真实能力差}%
+  }{9}
+
+  \begin{scope}[shift={([xshift=1.35cm, yshift=-2.55cm]current page.north west)}]
+    % 1. Regional memory hot-unplug
+    \fill[Navy] (0, 0) circle (2.8pt);
+    \node[anchor=west, font=\sffamily\fontsize{10.8}{15}\selectfont, text=InkPrimary]
+      at (0.42, 0) {{\bfseries\color{Navy}区域级内存热拔缺失}\;\;\textendash\;\;无 ACPI DIMM 热拔, 无法运行期归还 \code{hugetlbfs} 大页};
+
+    % 2. virtio-mem dynamic memslots
+    \fill[Navy] (0, -1.12) circle (2.8pt);
+    \node[anchor=west, font=\sffamily\fontsize{10.8}{15}\selectfont, text=InkPrimary]
+      at (0.42, -1.12) {{\bfseries\color{Navy}\texttt{virtio-mem} 动态分槽缺失}\;\;\textendash\;\;单一大槽永驻, 空槽长期背负 KVM 元数据税};
+
+    % 3. virtio-pmem DAX zero-copy DMA
+    \fill[Pine] (0, -2.24) circle (2.8pt);
+    \node[anchor=west, font=\sffamily\fontsize{10.8}{15}\selectfont, text=InkPrimary]
+      at (0.42, -2.24) {{\bfseries\color{Pine}\texttt{virtio-pmem} 零拷贝断裂}\;\;\textendash\;\;DAX 映射无法向 \code{net} / \code{blk} / VFIO 直接发起 DMA};
+
+    % 4. Dynamic shared memory windows
+    \fill[Pine] (0, -3.36) circle (2.8pt);
+    \node[anchor=west, font=\sffamily\fontsize{10.8}{15}\selectfont, text=InkPrimary]
+      at (0.42, -3.36) {{\bfseries\color{Pine}动态共享内存窗口缺失}\;\;\textendash\;\;\code{virtio-fs} DAX 被移除, 无 \code{SHMEM\_MAP} 与 GPU blob};
+
+    % 5. virtio-iommu async UNMAP draining
+    \fill[Pine] (0, -4.48) circle (2.8pt);
+    \node[anchor=west, font=\sffamily\fontsize{10.8}{15}\selectfont, text=InkPrimary]
+      at (0.42, -4.48) {{\bfseries\color{Pine}\texttt{virtio-iommu} 撤销无排空}\;\;\textendash\;\;模拟设备在途 \code{io\_uring} 缺乏细粒度租约保护};
+  \end{scope}
+\end{tikzpicture}
+\end{frame}
+
+\end{document}
