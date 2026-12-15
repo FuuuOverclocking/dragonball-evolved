@@ -1,0 +1,192 @@
+//! Concrete enum-based slow-path PIO/MMIO dispatch executed synchronously on `vmm-main`.
+
+use std::io::Write;
+
+use primitive::PioPort;
+
+use crate::devices::i8042::{self, I8042_COMMAND_PORT, I8042_DATA_PORT};
+use crate::devices::serial::{SerialPort, com1_offset};
+use crate::lifecycle::{GuestExitEvent, StopCause};
+use crate::vcpu::SlowAccess;
+
+/// Target device decoded from a guest PIO port address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PioRoute {
+    Com1(u8),
+    I8042,
+    Unclaimed,
+}
+
+/// Pure decoder mapping an x86 PIO port to a concrete slow-path device route.
+pub(crate) const fn route_pio(port: PioPort) -> PioRoute {
+    if let Some(offset) = com1_offset(port) {
+        PioRoute::Com1(offset)
+    } else if port.raw() == I8042_DATA_PORT.raw() || port.raw() == I8042_COMMAND_PORT.raw() {
+        PioRoute::I8042
+    } else {
+        PioRoute::Unclaimed
+    }
+}
+
+/// Result of handling one slow-path guest access on `vmm-main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlowOutcome {
+    /// Bytes returned to the vCPU (`len` bytes for reads; empty for writes).
+    pub reply: Vec<u8>,
+    /// Optional lifecycle stop cause raised by this device access (e.g. i8042 CPU reset).
+    pub stop: Option<StopCause>,
+}
+
+/// Dispatches a single slow-path PIO or MMIO exit to concrete `vmm-main` devices.
+pub(crate) fn handle_slow_access<W: Write>(
+    serial: &mut SerialPort<W>,
+    access: &SlowAccess,
+) -> SlowOutcome {
+    match access {
+        SlowAccess::PioWrite { port, data } => {
+            let mut stop = None;
+            match route_pio(*port) {
+                PioRoute::Com1(offset) => {
+                    for &byte in data {
+                        // An irqfd write fails only on eventfd counter overflow; this is a local
+                        // device fault and the guest keeps running.
+                        let _ = serial.pio_write(offset, byte);
+                    }
+                }
+                PioRoute::I8042 => {
+                    if data.iter().any(|&b| i8042::write(*port, b).is_some()) {
+                        stop = Some(StopCause::Guest(GuestExitEvent::Reset));
+                    }
+                }
+                PioRoute::Unclaimed => {}
+            }
+            SlowOutcome {
+                reply: Vec::new(),
+                stop,
+            }
+        }
+        SlowAccess::PioRead { port, len } => {
+            let reply = match route_pio(*port) {
+                PioRoute::Com1(offset) => (0..*len).map(|_| serial.pio_read(offset)).collect(),
+                PioRoute::I8042 => vec![i8042::read(*port); *len],
+                PioRoute::Unclaimed => vec![0xff; *len],
+            };
+            SlowOutcome { reply, stop: None }
+        }
+        SlowAccess::MmioRead { len, .. } => SlowOutcome {
+            reply: vec![0xff; *len],
+            stop: None,
+        },
+        SlowAccess::MmioWrite { .. } => SlowOutcome {
+            reply: Vec::new(),
+            stop: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use primitive::PioPort;
+    use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
+
+    use super::{PioRoute, SlowOutcome, handle_slow_access, route_pio};
+    use crate::devices::serial::SerialPort;
+    use crate::lifecycle::{GuestExitEvent, StopCause};
+    use crate::vcpu::SlowAccess;
+
+    fn test_serial() -> SerialPort<Vec<u8>> {
+        let irq = EventFd::new(EFD_NONBLOCK).unwrap();
+        SerialPort::new(irq, Vec::new())
+    }
+
+    #[test]
+    fn route_pio_handles_boundaries() {
+        assert_eq!(route_pio(PioPort::new(0x5f)), PioRoute::Unclaimed);
+        assert_eq!(route_pio(PioPort::new(0x60)), PioRoute::I8042);
+        assert_eq!(route_pio(PioPort::new(0x61)), PioRoute::Unclaimed);
+        assert_eq!(route_pio(PioPort::new(0x64)), PioRoute::I8042);
+        assert_eq!(route_pio(PioPort::new(0x3f7)), PioRoute::Unclaimed);
+        assert_eq!(route_pio(PioPort::new(0x3f8)), PioRoute::Com1(0));
+        assert_eq!(route_pio(PioPort::new(0x3ff)), PioRoute::Com1(7));
+        assert_eq!(route_pio(PioPort::new(0x400)), PioRoute::Unclaimed);
+    }
+
+    #[test]
+    fn com1_write_is_captured_and_lsr_read_succeeds() {
+        let mut serial = test_serial();
+        let out = handle_slow_access(
+            &mut serial,
+            &SlowAccess::PioWrite {
+                port: PioPort::new(0x3f8),
+                data: b"ok".to_vec(),
+            },
+        );
+        assert_eq!(
+            out,
+            SlowOutcome {
+                reply: Vec::new(),
+                stop: None,
+            }
+        );
+        assert_eq!(serial.output(), b"ok");
+
+        let lsr = handle_slow_access(
+            &mut serial,
+            &SlowAccess::PioRead {
+                port: PioPort::new(0x3fd),
+                len: 1,
+            },
+        );
+        assert_eq!(lsr.stop, None);
+        assert_eq!(lsr.reply.len(), 1);
+        assert_ne!(lsr.reply[0] & (1 << 5), 0);
+    }
+
+    #[test]
+    fn i8042_reset_yields_guest_reset_and_unclaimed_reads_ff() {
+        let mut serial = test_serial();
+        let reset = handle_slow_access(
+            &mut serial,
+            &SlowAccess::PioWrite {
+                port: PioPort::new(0x64),
+                data: vec![0xfe],
+            },
+        );
+        assert_eq!(
+            reset,
+            SlowOutcome {
+                reply: Vec::new(),
+                stop: Some(StopCause::Guest(GuestExitEvent::Reset)),
+            }
+        );
+
+        let status = handle_slow_access(
+            &mut serial,
+            &SlowAccess::PioRead {
+                port: PioPort::new(0x64),
+                len: 1,
+            },
+        );
+        assert_eq!(status.reply, vec![0]);
+
+        let unclaimed_pio = handle_slow_access(
+            &mut serial,
+            &SlowAccess::PioRead {
+                port: PioPort::new(0x80),
+                len: 2,
+            },
+        );
+        assert_eq!(unclaimed_pio.reply, vec![0xff, 0xff]);
+        assert_eq!(unclaimed_pio.stop, None);
+
+        let unclaimed_mmio = handle_slow_access(
+            &mut serial,
+            &SlowAccess::MmioRead {
+                addr: 0xd000_0000.into(),
+                len: 4,
+            },
+        );
+        assert_eq!(unclaimed_mmio.reply, vec![0xff; 4]);
+        assert_eq!(unclaimed_mmio.stop, None);
+    }
+}
