@@ -11,6 +11,8 @@ mod memlab;
 mod process_ctx;
 #[cfg(test)]
 mod smoke;
+#[allow(dead_code, reason = "wired into vmm_main in upcoming work")]
+mod vcpu;
 mod vmm_server;
 
 use std::sync::{Arc, Mutex};
