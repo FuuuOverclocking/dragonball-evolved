@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::arch::x86_64::pvh::tests::guest_kernel;
 use crate::devices::serial::com1_offset;
+use crate::devices::serial::testing::CaptureConsole;
 use crate::kvm::{KickSignal, KvmContext, VcpuExit};
 use crate::machine::{Machine, MachineConfig, build_pvh_machine};
 
@@ -57,12 +58,13 @@ fn boots_pvh_kernel_to_serial_banner() {
 
     // Bind `host` first, then `vm`, then `serial`/`vcpus` so teardown strictly drops
     // `bound` -> `serial` -> `vm` -> `host`, even on panic unwind.
+    let console = CaptureConsole::default();
     let Machine {
         host,
         vm,
         mut serial,
         mut vcpus,
-    } = build_pvh_machine(&ctx, &config, Vec::new()).unwrap();
+    } = build_pvh_machine(&ctx, &config, Box::new(console.clone())).unwrap();
     let vcpu = vcpus.pop().unwrap();
 
     let signal = KickSignal::install().unwrap();
@@ -95,7 +97,7 @@ fn boots_pvh_kernel_to_serial_banner() {
                         for &byte in data {
                             serial.pio_write(offset, byte).unwrap();
                         }
-                        if let Some(line) = complete_banner_line(serial.output()) {
+                        if let Some(line) = complete_banner_line(&console.contents()) {
                             banner = Some(line);
                             break;
                         }
@@ -139,7 +141,7 @@ fn boots_pvh_kernel_to_serial_banner() {
     if let Some(line) = banner {
         eprintln!("PVH boot reached serial banner in {elapsed:?}: {line}");
     } else {
-        let out = serial.output();
+        let out = console.contents();
         let tail_start = out.len().saturating_sub(FAILURE_TAIL_BYTES);
         let tail = String::from_utf8_lossy(&out[tail_start..]);
         let regs = bound.vcpu().regs().ok();

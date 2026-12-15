@@ -44,15 +44,14 @@ impl Trigger for IrqfdTrigger {
 #[error("serial port I/O error: {0}")]
 pub(crate) struct SerialError(#[from] serial::Error<io::Error>);
 
-/// Emulated 16550A serial port with owned `irqfd` trigger and byte sink `W`.
-#[derive(Debug)]
-pub(crate) struct SerialPort<W: Write> {
-    inner: Serial<IrqfdTrigger, NoEvents, W>,
+/// Emulated 16550A serial port with owned `irqfd` trigger and boxed output writer.
+pub(crate) struct SerialPort {
+    inner: Serial<IrqfdTrigger, NoEvents, Box<dyn Write + Send>>,
 }
 
-impl<W: Write> SerialPort<W> {
+impl SerialPort {
     /// Creates a new serial port that signals interrupts via `irq` and writes guest output to `out`.
-    pub(crate) fn new(irq: EventFd, out: W) -> Self {
+    pub(crate) fn new(irq: EventFd, out: Box<dyn Write + Send>) -> Self {
         Self {
             inner: Serial::new(IrqfdTrigger(irq), out),
         }
@@ -68,15 +67,39 @@ impl<W: Write> SerialPort<W> {
         self.inner.write(offset, value)?;
         Ok(())
     }
+}
 
-    /// Returns a shared reference to the underlying output sink.
-    pub(crate) fn output(&self) -> &W {
-        self.inner.writer()
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    /// Cloneable in-memory byte sink for capturing COM1 output in tests.
+    #[derive(Clone, Default)]
+    pub(crate) struct CaptureConsole(Arc<Mutex<Vec<u8>>>);
+
+    impl CaptureConsole {
+        /// Returns a snapshot of all bytes written to this console so far.
+        pub(crate) fn contents(&self) -> Vec<u8> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
     }
 
-    /// Consumes the serial port and returns its underlying output sink.
-    pub(crate) fn into_output(self) -> W {
-        self.inner.into_writer()
+    impl Write for CaptureConsole {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 }
 
@@ -85,6 +108,7 @@ mod tests {
     use primitive::PioPort;
     use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+    use super::testing::CaptureConsole;
     use super::{SerialPort, com1_offset};
 
     #[test]
@@ -99,11 +123,12 @@ mod tests {
     #[test]
     fn writes_to_thr_appear_in_output() {
         let irq = EventFd::new(EFD_NONBLOCK).unwrap();
-        let mut serial = SerialPort::new(irq, Vec::new());
+        let console = CaptureConsole::default();
+        let mut serial = SerialPort::new(irq, Box::new(console.clone()));
 
         serial.pio_write(0, b'H').unwrap();
         serial.pio_write(0, b'i').unwrap();
-        assert_eq!(serial.output(), b"Hi");
+        assert_eq!(console.contents(), b"Hi");
     }
 
     #[test]
@@ -112,7 +137,7 @@ mod tests {
         const LSR_THR_EMPTY_BIT: u8 = 1 << 5;
 
         let irq = EventFd::new(EFD_NONBLOCK).unwrap();
-        let mut serial = SerialPort::new(irq, Vec::new());
+        let mut serial = SerialPort::new(irq, Box::new(CaptureConsole::default()));
 
         let lsr = serial.pio_read(LSR_OFFSET);
         assert_ne!(lsr & LSR_THR_EMPTY_BIT, 0);

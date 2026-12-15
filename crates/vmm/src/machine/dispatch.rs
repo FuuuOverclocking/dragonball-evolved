@@ -1,7 +1,5 @@
 //! Concrete enum-based slow-path PIO/MMIO dispatch executed synchronously on `vmm-main`.
 
-use std::io::Write;
-
 use primitive::PioPort;
 
 use crate::devices::i8042::{self, I8042_COMMAND_PORT, I8042_DATA_PORT};
@@ -38,10 +36,7 @@ pub(crate) struct SlowOutcome {
 }
 
 /// Dispatches a single slow-path PIO or MMIO exit to concrete `vmm-main` devices.
-pub(crate) fn handle_slow_access<W: Write>(
-    serial: &mut SerialPort<W>,
-    access: &SlowAccess,
-) -> SlowOutcome {
+pub(crate) fn handle_slow_access(serial: &mut SerialPort, access: &SlowAccess) -> SlowOutcome {
     match access {
         SlowAccess::PioWrite { port, data } => {
             let mut stop = None;
@@ -91,12 +86,14 @@ mod tests {
 
     use super::{PioRoute, SlowOutcome, handle_slow_access, route_pio};
     use crate::devices::serial::SerialPort;
+    use crate::devices::serial::testing::CaptureConsole;
     use crate::lifecycle::{GuestExitEvent, StopCause};
     use crate::vcpu::SlowAccess;
 
-    fn test_serial() -> SerialPort<Vec<u8>> {
+    fn test_serial() -> (SerialPort, CaptureConsole) {
         let irq = EventFd::new(EFD_NONBLOCK).unwrap();
-        SerialPort::new(irq, Vec::new())
+        let console = CaptureConsole::default();
+        (SerialPort::new(irq, Box::new(console.clone())), console)
     }
 
     #[test]
@@ -113,7 +110,7 @@ mod tests {
 
     #[test]
     fn com1_write_is_captured_and_lsr_read_succeeds() {
-        let mut serial = test_serial();
+        let (mut serial, console) = test_serial();
         let out = handle_slow_access(
             &mut serial,
             &SlowAccess::PioWrite {
@@ -128,7 +125,7 @@ mod tests {
                 stop: None,
             }
         );
-        assert_eq!(serial.output(), b"ok");
+        assert_eq!(console.contents(), b"ok");
 
         let lsr = handle_slow_access(
             &mut serial,
@@ -144,7 +141,7 @@ mod tests {
 
     #[test]
     fn i8042_reset_yields_guest_reset_and_unclaimed_reads_ff() {
-        let mut serial = test_serial();
+        let (mut serial, _console) = test_serial();
         let reset = handle_slow_access(
             &mut serial,
             &SlowAccess::PioWrite {

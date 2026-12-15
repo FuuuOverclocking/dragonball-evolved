@@ -1,7 +1,6 @@
 //! Single-threaded `vmm-main` async event loop driving vCPU executors to clean teardown.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -17,12 +16,6 @@ use crate::lifecycle::{
 };
 use crate::machine::{Machine, handle_slow_access};
 use crate::vcpu::{REPORTS_PER_VCPU, RunTargetWriter, VcpuReport, run_target_slot, spawn_vcpu};
-
-/// Converged exit facts and captured console output returned by [`run_machine`].
-pub(crate) struct Exited<W> {
-    pub facts: ExitFacts,
-    pub console: W,
-}
 
 struct VcpuHandle {
     writer: RunTargetWriter,
@@ -71,12 +64,12 @@ fn advance(
 }
 
 /// Runs `machine` on the single-threaded `vmm-main` event loop until all executors exit or time out.
-pub(crate) async fn run_machine<W: Write>(
-    machine: Machine<W>,
+pub(crate) async fn run_machine(
+    machine: Machine,
     signal: KickSignal,
     mut host_stops: mpsc::Receiver<HostStopTrigger>,
     stopping_timeout: Duration,
-) -> Exited<W> {
+) -> ExitFacts {
     // Bind `host` first so unwinding drops `vcpus` -> `serial` -> `vm` -> `host`.
     let Machine {
         host,
@@ -236,8 +229,8 @@ pub(crate) async fn run_machine<W: Write>(
     }
 
     drop(handles);
-    let console = serial.into_output();
-    let facts = match finished.expect("loop exits only when Finished") {
+    drop(serial);
+    match finished.expect("loop exits only when Finished") {
         Finished::AllExited(facts, proof) => {
             drop(vm);
             release_host_memory(host, proof);
@@ -250,9 +243,7 @@ pub(crate) async fn run_machine<W: Write>(
             std::mem::forget(host);
             facts
         }
-    };
-
-    Exited { facts, console }
+    }
 }
 
 #[cfg(test)]
@@ -262,16 +253,17 @@ mod tests {
 
     use tokio::sync::mpsc;
 
-    use super::{Exited, run_machine};
+    use super::run_machine;
     use crate::arch::x86_64::pvh::tests::guest_kernel;
+    use crate::devices::serial::testing::CaptureConsole;
     use crate::kvm::{KickSignal, KvmContext};
-    use crate::lifecycle::{GuestExitEvent, HostStopTrigger, derive_exit_code};
+    use crate::lifecycle::{ExitFacts, GuestExitEvent, HostStopTrigger, derive_exit_code};
     use crate::machine::{MachineConfig, build_pvh_machine};
 
     const MIB: u64 = 1 << 20;
     const GUEST_RAM_SIZE: u64 = 256 * MIB;
 
-    fn run_kernel(pre_stop: Option<HostStopTrigger>) -> Option<(Exited<Vec<u8>>, Duration)> {
+    fn run_kernel(pre_stop: Option<HostStopTrigger>) -> Option<(ExitFacts, Vec<u8>, Duration)> {
         let Some(kernel) = guest_kernel() else {
             eprintln!("skipping machine::run test: no guest kernel image found");
             return None;
@@ -283,7 +275,8 @@ mod tests {
             kernel: &kernel,
             cmdline: "console=ttyS0 reboot=k panic=-1",
         };
-        let machine = build_pvh_machine(&ctx, &config, Vec::new()).unwrap();
+        let console = CaptureConsole::default();
+        let machine = build_pvh_machine(&ctx, &config, Box::new(console.clone())).unwrap();
         let signal = KickSignal::install().unwrap();
         let (tx, rx) = mpsc::channel(4);
         if let Some(trigger) = pre_stop {
@@ -295,7 +288,7 @@ mod tests {
             .build()
             .unwrap();
         let start = Instant::now();
-        let exited = rt.block_on(async {
+        let facts = rt.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(30),
                 run_machine(machine, signal, rx, Duration::from_secs(10)),
@@ -304,51 +297,50 @@ mod tests {
             .expect("machine did not converge within 30s")
         });
         drop(tx);
-        Some((exited, start.elapsed()))
+        Some((facts, console.contents(), start.elapsed()))
     }
 
     #[test]
     fn guest_reboot_converges_to_all_exited() {
-        let Some((exited, elapsed)) = run_kernel(None) else {
+        let Some((facts, output, elapsed)) = run_kernel(None) else {
             return;
         };
-        let console = String::from_utf8_lossy(&exited.console);
+        let console = String::from_utf8_lossy(&output);
         let panic_line = console
             .lines()
             .find(|line| line.contains("Kernel panic"))
             .unwrap_or("<no panic line>");
         eprintln!(
-            "guest reboot converged in {elapsed:?}: facts={:?}, panic_line={panic_line}",
-            exited.facts
+            "guest reboot converged in {elapsed:?}: facts={facts:?}, panic_line={panic_line}"
         );
 
         assert!(
-            exited.facts.faults.is_empty(),
+            facts.faults.is_empty(),
             "unexpected faults: {:?}\nconsole:\n{console}",
-            exited.facts.faults
+            facts.faults
         );
         assert_eq!(
-            exited.facts.guest_events,
+            facts.guest_events,
             BTreeSet::from([GuestExitEvent::Reset]),
             "unexpected guest events: {:?}\nconsole:\n{console}",
-            exited.facts.guest_events
+            facts.guest_events
         );
-        assert!(exited.facts.host_triggers.is_empty());
-        assert_eq!(derive_exit_code(&exited.facts), 0);
+        assert!(facts.host_triggers.is_empty());
+        assert_eq!(derive_exit_code(&facts), 0);
         assert!(console.contains("Linux version"), "console:\n{console}");
         assert!(console.contains("Kernel panic"), "console:\n{console}");
     }
 
     #[test]
     fn host_shutdown_converges_to_all_exited() {
-        let Some((exited, _)) = run_kernel(Some(HostStopTrigger::ShutdownVmm)) else {
+        let Some((facts, _, _)) = run_kernel(Some(HostStopTrigger::ShutdownVmm)) else {
             return;
         };
         assert_eq!(
-            exited.facts.host_triggers,
+            facts.host_triggers,
             BTreeSet::from([HostStopTrigger::ShutdownVmm])
         );
-        assert!(exited.facts.faults.is_empty());
-        assert_eq!(derive_exit_code(&exited.facts), 0);
+        assert!(facts.faults.is_empty());
+        assert_eq!(derive_exit_code(&facts), 0);
     }
 }

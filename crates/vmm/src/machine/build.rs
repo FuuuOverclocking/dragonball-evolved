@@ -24,9 +24,9 @@ use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};
 /// Field declaration order encodes teardown drop order: vCPUs and devices drop first, then
 /// [`KvmVm`], and [`HostMemory`] drops last so guest HVAs remain mapped until KVM and all
 /// device owners have been released.
-pub(crate) struct Machine<W: Write> {
+pub(crate) struct Machine {
     pub vcpus: Vec<KvmVcpu>,
-    pub serial: SerialPort<W>,
+    pub serial: SerialPort,
     pub vm: KvmVm,
     pub host: HostMemory,
 }
@@ -67,11 +67,11 @@ pub(crate) enum BuildError {
 ///
 /// Currently configures a single bootstrap processor (vCPU 0); multi-vCPU support will be added
 /// once minimal ACPI MADT generation lands.
-pub(crate) fn build_pvh_machine<W: Write>(
+pub(crate) fn build_pvh_machine(
     ctx: &KvmContext,
     config: &MachineConfig<'_>,
-    console: W,
-) -> Result<Machine<W>, BuildError> {
+    console: Box<dyn Write + Send>,
+) -> Result<Machine, BuildError> {
     // Declare `host` before `vm` so an early error return still drops `vm` before `host`.
     let map = plan_guest_ram(config.mem_size, host_page_size())?;
     let mut host = HostMemory::new(config.mem_size)?;
