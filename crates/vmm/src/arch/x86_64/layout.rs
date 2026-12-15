@@ -21,11 +21,23 @@ pub(crate) const CMDLINE_MAX_SIZE: usize = 0x1_0000;
 /// Start of the EBDA / legacy BIOS boot area reserved in the guest memory map.
 pub(crate) const EBDA_START: Gpa = Gpa::new(0x9_fc00);
 
+/// Start of the ACPI SDT area, equal to `EBDA_START` inside the reserved PVH memmap window.
+pub(crate) const ACPI_TABLES_START: Gpa = Gpa::new(0x9_fc00);
+
+/// Start of the ACPI RSDP inside the BIOS scan window, also marking the end of the SDT area.
+pub(crate) const RSDP_START: Gpa = Gpa::new(0xe_0000);
+
 /// Start of high guest RAM above the 1 MiB legacy BIOS window.
 pub(crate) const HIGH_MEM_START: Gpa = Gpa::new(0x10_0000);
 
 /// Start of the 32-bit PCI / MMIO / APIC device hole (3 GiB).
 pub(crate) const MMIO32_START: Gpa = Gpa::new(0xc000_0000);
+
+/// Guest physical base address of the in-kernel IOAPIC MMIO registers.
+pub(crate) const IOAPIC_START: Gpa = Gpa::new(0xfec0_0000);
+
+/// Guest physical base address of the in-kernel Local APIC MMIO registers.
+pub(crate) const LAPIC_START: Gpa = Gpa::new(0xfee0_0000);
 
 /// 1-page identity map address required by KVM before creating vCPUs; must be below `KVM_TSS_START`.
 pub(crate) const KVM_IDENTITY_MAP_START: Gpa = Gpa::new(0xfffb_c000);
