@@ -73,6 +73,11 @@ impl<W: Write> SerialPort<W> {
     pub(crate) fn output(&self) -> &W {
         self.inner.writer()
     }
+
+    /// Consumes the serial port and returns its underlying output sink.
+    pub(crate) fn into_output(self) -> W {
+        self.inner.into_writer()
+    }
 }
 
 #[cfg(test)]
