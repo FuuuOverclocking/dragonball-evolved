@@ -188,7 +188,7 @@ pub(super) mod tests {
 
     fn assert_send<T: Send>() {}
 
-    pub(in crate::kvm) fn setup_real_mode_vcpu(code: &[u8]) -> (KvmVm, TestPage, KvmVcpu) {
+    pub(crate) fn setup_real_mode_vcpu(code: &[u8]) -> (KvmVm, TestPage, KvmVcpu) {
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let vm = KvmVm::create(&ctx).unwrap();
         let mut page = TestPage::alloc_page();

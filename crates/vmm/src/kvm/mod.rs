@@ -25,6 +25,8 @@ pub(crate) use self::error::{KvmError, KvmOp};
     reason = "wired into machine/ and vcpu/ in upcoming work"
 )]
 pub(crate) use self::kick::{BoundVcpu, KickError, KickSignal, VcpuKicker};
+#[cfg(test)]
+pub(crate) use self::vcpu::tests::setup_real_mode_vcpu;
 #[allow(
     unused_imports,
     reason = "wired into machine/ and vcpu/ in upcoming work"

@@ -180,13 +180,13 @@ pub(super) mod tests {
     use super::{KvmVm, MemslotFlags};
     use crate::kvm::context::KvmContext;
 
-    pub(in crate::kvm) struct TestPage {
+    pub(crate) struct TestPage {
         ptr: NonNull<u8>,
         len: usize,
     }
 
     impl TestPage {
-        pub(in crate::kvm) fn alloc_page() -> Self {
+        pub(crate) fn alloc_page() -> Self {
             let len = 0x1000;
             // SAFETY: Anonymous private mapping with null address hint and non-zero length.
             let raw = unsafe {
@@ -204,11 +204,11 @@ pub(super) mod tests {
             }
         }
 
-        pub(in crate::kvm) fn ptr(&self) -> NonNull<u8> {
+        pub(crate) fn ptr(&self) -> NonNull<u8> {
             self.ptr
         }
 
-        pub(in crate::kvm) fn write_bytes(&mut self, bytes: &[u8]) {
+        pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
             assert!(bytes.len() <= self.len);
             // SAFETY: `self.ptr` points to a valid writable `self.len`-byte mapping.
             unsafe {
