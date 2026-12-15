@@ -6,6 +6,8 @@ mod devices;
 mod kvm;
 #[allow(dead_code, reason = "wired into vmm_main in upcoming work")]
 mod lifecycle;
+#[allow(dead_code, reason = "wired into vmm_main in upcoming work")]
+mod machine;
 #[cfg(test)]
 mod memlab;
 mod process_ctx;
