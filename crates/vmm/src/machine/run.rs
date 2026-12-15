@@ -249,6 +249,7 @@ pub(crate) async fn run_machine(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::num::NonZeroU8;
     use std::time::{Duration, Instant};
 
     use tokio::sync::mpsc;
@@ -263,7 +264,10 @@ mod tests {
     const MIB: u64 = 1 << 20;
     const GUEST_RAM_SIZE: u64 = 256 * MIB;
 
-    fn run_kernel(pre_stop: Option<HostStopTrigger>) -> Option<(ExitFacts, Vec<u8>, Duration)> {
+    fn run_kernel(
+        vcpu_count: NonZeroU8,
+        pre_stop: Option<HostStopTrigger>,
+    ) -> Option<(ExitFacts, Vec<u8>, Duration)> {
         let Some(kernel) = guest_kernel() else {
             eprintln!("skipping machine::run test: no guest kernel image found");
             return None;
@@ -271,6 +275,7 @@ mod tests {
 
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let config = MachineConfig {
+            vcpu_count,
             mem_size: GUEST_RAM_SIZE,
             kernel: &kernel,
             cmdline: "console=ttyS0 reboot=k panic=-1",
@@ -302,7 +307,7 @@ mod tests {
 
     #[test]
     fn guest_reboot_converges_to_all_exited() {
-        let Some((facts, output, elapsed)) = run_kernel(None) else {
+        let Some((facts, output, elapsed)) = run_kernel(NonZeroU8::MIN, None) else {
             return;
         };
         let console = String::from_utf8_lossy(&output);
@@ -332,8 +337,46 @@ mod tests {
     }
 
     #[test]
+    fn smp_guest_reboot_converges_to_all_exited() {
+        let Some((facts, output, elapsed)) = run_kernel(NonZeroU8::new(4).unwrap(), None) else {
+            return;
+        };
+        let console = String::from_utf8_lossy(&output);
+        let smp_line = console
+            .lines()
+            .find(|line| line.contains("smp: Brought up"))
+            .unwrap_or("<no smp line>");
+        let panic_line = console
+            .lines()
+            .find(|line| line.contains("Kernel panic"))
+            .unwrap_or("<no panic line>");
+        eprintln!(
+            "4-vCPU guest reboot converged in {elapsed:?}: facts={facts:?}, smp_line={smp_line}, panic_line={panic_line}"
+        );
+
+        assert!(
+            console.contains("smp: Brought up 1 node, 4 CPUs"),
+            "missing 4-CPU bring-up line\nconsole:\n{console}"
+        );
+        assert!(
+            facts.faults.is_empty(),
+            "unexpected faults: {:?}\nconsole:\n{console}",
+            facts.faults
+        );
+        assert_eq!(
+            facts.guest_events,
+            BTreeSet::from([GuestExitEvent::Reset]),
+            "unexpected guest events: {:?}\nconsole:\n{console}",
+            facts.guest_events
+        );
+        assert!(facts.host_triggers.is_empty());
+        assert_eq!(derive_exit_code(&facts), 0);
+    }
+
+    #[test]
     fn host_shutdown_converges_to_all_exited() {
-        let Some((facts, _, _)) = run_kernel(Some(HostStopTrigger::ShutdownVmm)) else {
+        let Some((facts, _, _)) = run_kernel(NonZeroU8::MIN, Some(HostStopTrigger::ShutdownVmm))
+        else {
             return;
         };
         assert_eq!(

@@ -33,8 +33,9 @@ pub(crate) struct Machine {
     pub host: HostMemory,
 }
 
-/// Parameters required to assemble a single-vCPU PVH machine.
+/// Parameters required to assemble a PVH guest machine.
 pub(crate) struct MachineConfig<'a> {
+    pub vcpu_count: NonZeroU8,
     pub mem_size: u64,
     pub kernel: &'a Path,
     pub cmdline: &'a str,
@@ -69,17 +70,21 @@ pub(crate) enum BuildError {
     MsrsIncomplete { expected: usize, written: usize },
 }
 
-/// Assembles a ready-to-run single-BSP PVH guest machine.
+/// Assembles a ready-to-run PVH guest machine with `config.vcpu_count` vCPUs.
 ///
-/// Currently configures a single bootstrap processor (vCPU 0); multi-vCPU support will be added
-/// once minimal ACPI MADT generation lands.
+/// vCPU 0 (the BSP) is created first and initialized for 32-bit protected-mode PVH entry;
+/// secondary vCPUs (APs) receive CPUID, boot MSRs, and LAPIC configuration while staying in KVM's
+/// wait-for-SIPI state until the guest brings them up via INIT-SIPI through the in-kernel LAPIC.
 pub(crate) fn build_pvh_machine(
     ctx: &KvmContext,
     config: &MachineConfig<'_>,
     console: Box<dyn Write + Send>,
 ) -> Result<Machine, BuildError> {
-    // Declare `host` before `vm` so an early error return still drops `vm` before `host`.
+    // Validate RAM layout and ACPI/vCPU count before allocating host memory or opening a KVM VM.
     let map = plan_guest_ram(config.mem_size, host_page_size())?;
+    let acpi = build_acpi_tables(config.vcpu_count)?;
+
+    // Declare `host` before `vm` so an early error return still drops `vm` before `host`.
     let mut host = HostMemory::new(config.mem_size)?;
     host.realize(&map)?;
 
@@ -105,43 +110,55 @@ pub(crate) fn build_pvh_machine(
     // SAFETY: `host` outlives `boot_mem`, no region is unmapped while active, and no vCPU has
     // been created or entered `KVM_RUN` yet.
     let boot_mem = unsafe { boot_guest_memory(&host, &map) }?;
-    let acpi = build_acpi_tables(NonZeroU8::MIN)?;
     write_acpi_tables(&boot_mem, &acpi).map_err(BuildError::WriteAcpi)?;
     let boot = load_pvh_kernel(&boot_mem, &map, config.kernel, config.cmdline, acpi.rsdp)?;
     write_boot_gdt(&boot_mem)?;
     drop(boot_mem);
 
-    let vcpu = vm.create_vcpu(VcpuId::new(0))?;
-
-    let mut cpuid = ctx.supported_cpuid().clone();
-    patch_cpuid(cpuid.as_mut_slice(), VcpuId::new(0), 1);
-    vcpu.set_cpuid2(&cpuid)?;
-
     let msr_entries = boot_msrs();
     let msrs = Msrs::from_entries(&msr_entries)?;
-    let written = vcpu.set_msrs(&msrs)?;
-    if written != msr_entries.len() {
-        return Err(BuildError::MsrsIncomplete {
-            expected: msr_entries.len(),
-            written,
-        });
+    let total_vcpus = config.vcpu_count.get();
+    let mut vcpus = Vec::with_capacity(usize::from(total_vcpus));
+
+    // vCPU 0 must be created first because KVM treats index 0 as the reset BSP.
+    for i in 0..total_vcpus {
+        let id = VcpuId::new(u32::from(i));
+        let vcpu = vm.create_vcpu(id)?;
+
+        let mut cpuid = ctx.supported_cpuid().clone();
+        patch_cpuid(cpuid.as_mut_slice(), id, u32::from(total_vcpus));
+        vcpu.set_cpuid2(&cpuid)?;
+
+        let written = vcpu.set_msrs(&msrs)?;
+        if written != msr_entries.len() {
+            return Err(BuildError::MsrsIncomplete {
+                expected: msr_entries.len(),
+                written,
+            });
+        }
+
+        if i == 0 {
+            let sregs = pvh_sregs(vcpu.sregs()?);
+            vcpu.set_sregs(&sregs)?;
+            vcpu.set_regs(&pvh_regs(boot))?;
+            vcpu.set_fpu(&boot_fpu())?;
+        }
+        // APs stay in KVM's wait-for-SIPI state and the guest starts them with INIT-SIPI through
+        // the in-kernel LAPIC.
+
+        let mut lapic = vcpu.lapic()?;
+        set_lint_delivery_modes(&mut lapic);
+        vcpu.set_lapic(&lapic)?;
+
+        vcpus.push(vcpu);
     }
-
-    let sregs = pvh_sregs(vcpu.sregs()?);
-    vcpu.set_sregs(&sregs)?;
-    vcpu.set_regs(&pvh_regs(boot))?;
-    vcpu.set_fpu(&boot_fpu())?;
-
-    let mut lapic = vcpu.lapic()?;
-    set_lint_delivery_modes(&mut lapic);
-    vcpu.set_lapic(&lapic)?;
 
     let irq_evt = EventFd::new(EFD_NONBLOCK).map_err(BuildError::EventFd)?;
     vm.register_irqfd(&irq_evt, COM1_GSI)?;
     let serial = SerialPort::new(irq_evt, console);
 
     Ok(Machine {
-        vcpus: vec![vcpu],
+        vcpus,
         serial,
         vm,
         host,

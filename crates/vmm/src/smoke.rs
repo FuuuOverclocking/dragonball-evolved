@@ -1,5 +1,6 @@
 //! End-to-end single-vCPU PVH boot smoke test against a real Linux kernel image.
 
+use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -51,6 +52,7 @@ fn boots_pvh_kernel_to_serial_banner() {
 
     let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
     let config = MachineConfig {
+        vcpu_count: NonZeroU8::MIN,
         mem_size: GUEST_RAM_SIZE,
         kernel: &kernel,
         cmdline: "console=ttyS0 earlyprintk=ttyS0 panic=-1",
