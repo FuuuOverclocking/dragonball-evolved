@@ -122,6 +122,7 @@ fn boots_pvh_kernel_to_serial_banner() {
                         break;
                     }
                 }
+                VcpuExit::Again => {}
                 exit @ (VcpuExit::Hlt
                 | VcpuExit::Shutdown
                 | VcpuExit::SystemEvent { .. }

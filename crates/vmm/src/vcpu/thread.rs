@@ -26,17 +26,18 @@ impl Drop for ExitedGuard {
     }
 }
 
-/// Maps non-slow-path, non-`Interrupted` vCPU exits into a lifecycle [`StopCause`].
+/// Maps non-slow-path, non-`Interrupted`, non-`Again` vCPU exits into a lifecycle [`StopCause`].
 ///
-/// Returns `None` for slow-path I/O exits and [`VcpuExit::Interrupted`], which are handled by the
-/// vCPU loop directly.
+/// Returns `None` for slow-path I/O exits, [`VcpuExit::Interrupted`], and [`VcpuExit::Again`],
+/// which are handled by the vCPU loop directly.
 pub(crate) fn stop_cause(vcpu: VcpuId, exit: &VcpuExit<'_>) -> Option<StopCause> {
     match exit {
         VcpuExit::IoIn { .. }
         | VcpuExit::IoOut { .. }
         | VcpuExit::MmioRead { .. }
         | VcpuExit::MmioWrite { .. }
-        | VcpuExit::Interrupted => None,
+        | VcpuExit::Interrupted
+        | VcpuExit::Again => None,
         VcpuExit::Shutdown => Some(StopCause::Guest(GuestExitEvent::TripleFault)),
         VcpuExit::SystemEvent { event_type } => Some(match *event_type {
             KVM_SYSTEM_EVENT_SHUTDOWN => StopCause::Guest(GuestExitEvent::Poweroff),
@@ -178,8 +179,9 @@ fn run_vcpu_thread(
                 RunTarget::Run => continue,
                 RunTarget::Exit => return,
             },
+            Ok(VcpuExit::Again) => continue,
             Ok(other) => stop_cause(id, &other)
-                .expect("slow-path and Interrupted exits are handled in earlier match arms"),
+                .expect("slow-path, Interrupted, and Again exits are handled in earlier arms"),
             Err(err) => StopCause::Fault(FaultFact::VcpuRunFailed {
                 vcpu: id,
                 errno: err.source.errno(),
@@ -302,6 +304,7 @@ mod tests {
         let v0 = VcpuId::new(0);
         let cases = [
             (VcpuExit::Interrupted, None),
+            (VcpuExit::Again, None),
             (
                 VcpuExit::Shutdown,
                 Some(StopCause::Guest(GuestExitEvent::TripleFault)),

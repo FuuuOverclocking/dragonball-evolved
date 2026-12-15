@@ -39,6 +39,10 @@ pub(crate) enum VcpuExit<'a> {
     /// `KVM_RUN` returned `EINTR` because a kick (or another signal) arrived; callers must
     /// re-check their pending requests on every `Interrupted` (see `kick` module docs).
     Interrupted,
+    /// `KVM_RUN` returned `EAGAIN`, for example when an AP leaves `KVM_MP_STATE_UNINITIALIZED`
+    /// after INIT-SIPI. The caller must re-enter `KVM_RUN`; `immediate_exit` is left untouched so
+    /// any pending kick still takes effect on re-entry.
+    Again,
     Hlt,
     Shutdown,
     SystemEvent {
@@ -85,6 +89,7 @@ impl KvmVcpu {
                 unsafe { (*immediate_exit).store(0, Ordering::Relaxed) };
                 return Ok(VcpuExit::Interrupted);
             }
+            Err(err) if err.errno() == libc::EAGAIN => return Ok(VcpuExit::Again),
             Err(err) => return Err(kvm_op(KvmOp::Run)(err)),
         };
         Ok(match exit {
