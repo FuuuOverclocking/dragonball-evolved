@@ -4,6 +4,7 @@ mod arch;
 mod devices;
 #[allow(dead_code, reason = "wired into machine/ and vcpu/ in upcoming work")]
 mod kvm;
+#[allow(dead_code, reason = "wired into vmm_main in upcoming work")]
 mod lifecycle;
 #[cfg(test)]
 mod memlab;
