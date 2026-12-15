@@ -109,7 +109,7 @@ pub(crate) fn build_memmap(map: &MemoryMap) -> Vec<MemmapEntry> {
 /// - `12..16`: `nr_modules` (`0`)
 /// - `16..24`: `modlist_paddr` (`0`)
 /// - `24..32`: `cmdline_paddr`
-/// - `32..40`: `rsdp_paddr` (`0`)
+/// - `32..40`: `rsdp_paddr`
 /// - `40..48`: `memmap_paddr`
 /// - `48..52`: `memmap_entries`
 /// - `52..56`: `reserved` (`0`)
@@ -117,11 +117,13 @@ pub(crate) fn encode_start_info(
     cmdline: Gpa,
     memmap: Gpa,
     memmap_entries: u32,
+    rsdp: Gpa,
 ) -> [u8; START_INFO_SIZE] {
     let mut buf = [0u8; START_INFO_SIZE];
     buf[0..4].copy_from_slice(&XEN_HVM_START_MAGIC_VALUE.to_le_bytes());
     buf[4..8].copy_from_slice(&1u32.to_le_bytes());
     buf[24..32].copy_from_slice(&cmdline.raw().to_le_bytes());
+    buf[32..40].copy_from_slice(&rsdp.raw().to_le_bytes());
     buf[40..48].copy_from_slice(&memmap.raw().to_le_bytes());
     buf[48..52].copy_from_slice(&memmap_entries.to_le_bytes());
     buf
@@ -176,6 +178,7 @@ pub(crate) fn load_pvh_kernel<M: GuestMemoryBackend>(
     map: &MemoryMap,
     kernel: &Path,
     cmdline: &str,
+    rsdp: Gpa,
 ) -> Result<PvhBoot, BootError> {
     let mut file = File::open(kernel).map_err(BootError::OpenKernel)?;
     let loaded = Elf::load(
@@ -203,7 +206,7 @@ pub(crate) fn load_pvh_kernel<M: GuestMemoryBackend>(
     mem.write_slice(&memmap_bytes, GuestAddress(MEMMAP_START.raw()))?;
 
     let entry_count = u32::try_from(memmap.len()).expect("PVH memmap entry count fits in u32");
-    let start_info_bytes = encode_start_info(CMDLINE_START, MEMMAP_START, entry_count);
+    let start_info_bytes = encode_start_info(CMDLINE_START, MEMMAP_START, entry_count, rsdp);
     mem.write_slice(&start_info_bytes, GuestAddress(PVH_INFO_START.raw()))?;
 
     Ok(PvhBoot {
@@ -231,6 +234,7 @@ pub(crate) mod tests {
     };
     use crate::arch::x86_64::layout::{
         CMDLINE_START, EBDA_START, HIGH_MEM_START, MEMMAP_START, PVH_INFO_START, RAM_64BIT_START,
+        RSDP_START,
     };
     use crate::arch::x86_64::memory::{LOW_RAM, MIN_GUEST_RAM, plan_guest_ram};
 
@@ -310,7 +314,7 @@ pub(crate) mod tests {
 
     #[test]
     fn encode_start_info_matches_xen_abi_offsets() {
-        let bytes = encode_start_info(CMDLINE_START, MEMMAP_START, 3);
+        let bytes = encode_start_info(CMDLINE_START, MEMMAP_START, 3, RSDP_START);
         let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
         let u64_at = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
 
@@ -320,7 +324,7 @@ pub(crate) mod tests {
         assert_eq!(u32_at(12), 0);
         assert_eq!(u64_at(16), 0);
         assert_eq!(u64_at(24), CMDLINE_START.raw());
-        assert_eq!(u64_at(32), 0);
+        assert_eq!(u64_at(32), RSDP_START.raw());
         assert_eq!(u64_at(40), MEMMAP_START.raw());
         assert_eq!(u32_at(48), 3);
         assert_eq!(u32_at(52), 0);
@@ -408,7 +412,7 @@ pub(crate) mod tests {
         let boot_mem = unsafe { boot_guest_memory(&host, &map) }.unwrap();
 
         let cmdline = "console=ttyS0 panic=-1";
-        let boot = load_pvh_kernel(&boot_mem, &map, &kernel, cmdline).unwrap();
+        let boot = load_pvh_kernel(&boot_mem, &map, &kernel, cmdline, RSDP_START).unwrap();
         eprintln!(
             "loaded PVH kernel: entry={:#x}, start_info={:#x}",
             boot.entry.raw(),
@@ -432,6 +436,10 @@ pub(crate) mod tests {
         assert_eq!(
             u64::from_le_bytes(info[24..32].try_into().unwrap()),
             CMDLINE_START.raw()
+        );
+        assert_eq!(
+            u64::from_le_bytes(info[32..40].try_into().unwrap()),
+            RSDP_START.raw()
         );
         assert_eq!(
             u64::from_le_bytes(info[40..48].try_into().unwrap()),
@@ -461,6 +469,7 @@ pub(crate) mod tests {
             &map,
             Path::new("/nonexistent/dragonball-vmlinux"),
             "console=ttyS0",
+            RSDP_START,
         )
         .unwrap_err();
         assert!(matches!(err, BootError::OpenKernel(_)));

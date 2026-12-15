@@ -1,6 +1,7 @@
 //! PVH guest machine assembly from pure layout/CPU builders and KVM/memory shells.
 
 use std::io::{self, Write};
+use std::num::NonZeroU8;
 use std::path::Path;
 
 use kvm_bindings::Msrs;
@@ -11,6 +12,7 @@ use primitive::{MemslotId, VcpuId};
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use crate::arch::x86_64::acpi::{AcpiError, build_acpi_tables, write_acpi_tables};
 use crate::arch::x86_64::cpu::{
     boot_fpu, boot_msrs, patch_cpuid, pvh_regs, pvh_sregs, set_lint_delivery_modes, write_boot_gdt,
 };
@@ -43,6 +45,8 @@ pub(crate) struct MachineConfig<'a> {
 pub(crate) enum BuildError {
     #[error("plan guest RAM layout: {0}")]
     Layout(#[from] LayoutError),
+    #[error("build ACPI tables: {0}")]
+    Acpi(#[from] AcpiError),
     #[error("realize host memory: {0}")]
     HostMemory(#[from] ShellError),
     #[error("KVM setup failed: {0}")]
@@ -51,6 +55,8 @@ pub(crate) enum BuildError {
     BootAdapter(#[from] AdapterError),
     #[error("load PVH kernel: {0}")]
     BootKernel(#[from] BootError),
+    #[error("write ACPI tables into guest memory: {0}")]
+    WriteAcpi(#[source] GuestMemoryError),
     #[error("write boot GDT/IDT into guest memory: {0}")]
     WriteBootGdt(#[from] GuestMemoryError),
     #[error("create COM1 irqfd eventfd: {0}")]
@@ -99,7 +105,9 @@ pub(crate) fn build_pvh_machine(
     // SAFETY: `host` outlives `boot_mem`, no region is unmapped while active, and no vCPU has
     // been created or entered `KVM_RUN` yet.
     let boot_mem = unsafe { boot_guest_memory(&host, &map) }?;
-    let boot = load_pvh_kernel(&boot_mem, &map, config.kernel, config.cmdline)?;
+    let acpi = build_acpi_tables(NonZeroU8::MIN)?;
+    write_acpi_tables(&boot_mem, &acpi).map_err(BuildError::WriteAcpi)?;
+    let boot = load_pvh_kernel(&boot_mem, &map, config.kernel, config.cmdline, acpi.rsdp)?;
     write_boot_gdt(&boot_mem)?;
     drop(boot_mem);
 
