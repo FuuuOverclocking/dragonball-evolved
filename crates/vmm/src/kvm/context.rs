@@ -3,14 +3,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use kvm_bindings::{CpuId, KVM_API_VERSION, KVM_MAX_CPUID_ENTRIES};
+use kvm_bindings::KVM_API_VERSION;
+#[cfg(target_arch = "x86_64")]
+use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES};
 use kvm_ioctls::Kvm;
 
 use crate::kvm::capability::REQUIRED_CAPS;
-use crate::kvm::error::{KvmError, KvmOp, kvm_op};
 
 pub struct KvmContext {
     pub fd: Kvm,
+    #[cfg(target_arch = "x86_64")]
+    supported_cpuid: CpuId,
 }
 
 impl KvmContext {
@@ -36,14 +39,25 @@ impl KvmContext {
             "missing required KVM capabilities: {missing:?}"
         );
 
-        Ok(Self { fd })
+        #[cfg(target_arch = "x86_64")]
+        let supported_cpuid = fd
+            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
+            .context("query KVM supported CPUID")?;
+
+        Ok(Self {
+            fd,
+            #[cfg(target_arch = "x86_64")]
+            supported_cpuid,
+        })
     }
 
-    /// Queries the host KVM supported CPUID table (`KVM_GET_SUPPORTED_CPUID`).
-    pub(crate) fn supported_cpuid(&self) -> Result<CpuId, KvmError> {
-        self.fd
-            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
-            .map_err(kvm_op(KvmOp::GetSupportedCpuid))
+    /// Returns the host KVM supported CPUID table queried once when the KVM device was opened.
+    ///
+    /// The table is host-wide and immutable for the lifetime of the KVM fd; callers clone it and
+    /// patch per-vCPU fields before calling `KVM_SET_CPUID2`.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn supported_cpuid(&self) -> &CpuId {
+        &self.supported_cpuid
     }
 }
 
@@ -68,11 +82,11 @@ mod tests {
         KvmContext::from_dev_path("/dev/kvm").unwrap();
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn supported_cpuid_contains_leaf_1() {
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
-        let cpuid = ctx.supported_cpuid().unwrap();
-        let entries = cpuid.as_slice();
+        let entries = ctx.supported_cpuid().as_slice();
         assert!(!entries.is_empty());
         assert!(entries.iter().any(|entry| entry.function == 1));
     }

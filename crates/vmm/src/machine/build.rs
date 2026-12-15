@@ -105,7 +105,7 @@ pub(crate) fn build_pvh_machine<W: Write>(
 
     let vcpu = vm.create_vcpu(VcpuId::new(0))?;
 
-    let mut cpuid = ctx.supported_cpuid()?;
+    let mut cpuid = ctx.supported_cpuid().clone();
     patch_cpuid(cpuid.as_mut_slice(), VcpuId::new(0), 1);
     vcpu.set_cpuid2(&cpuid)?;
 

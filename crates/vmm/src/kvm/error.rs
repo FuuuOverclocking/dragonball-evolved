@@ -10,8 +10,6 @@ pub(crate) struct KvmError {
 /// Identifies which KVM ioctl failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, displaydoc::Display)]
 pub(crate) enum KvmOp {
-    /// KVM_GET_SUPPORTED_CPUID
-    GetSupportedCpuid,
     /// KVM_CREATE_VM
     CreateVm,
     /// KVM_SET_IDENTITY_MAP_ADDR
@@ -53,6 +51,7 @@ pub(crate) enum KvmOp {
     /// KVM_SET_MP_STATE
     SetMpState,
     /// KVM_SET_CPUID2
+    #[cfg(target_arch = "x86_64")]
     SetCpuid2,
     /// KVM_GET_MSRS
     GetMsrs,

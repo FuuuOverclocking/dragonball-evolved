@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use kvm_bindings::{
-    CpuId, Msrs, kvm_fpu, kvm_lapic_state, kvm_mp_state, kvm_regs, kvm_run, kvm_sregs,
-};
+#[cfg(target_arch = "x86_64")]
+use kvm_bindings::CpuId;
+use kvm_bindings::{Msrs, kvm_fpu, kvm_lapic_state, kvm_mp_state, kvm_regs, kvm_run, kvm_sregs};
 use kvm_ioctls::VcpuFd;
 use primitive::{Gpa, PioPort, VcpuId};
 
@@ -164,6 +164,7 @@ impl KvmVcpu {
             .map_err(kvm_op(KvmOp::SetMpState))
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn set_cpuid2(&self, cpuid: &CpuId) -> Result<(), KvmError> {
         self.fd.set_cpuid2(cpuid).map_err(kvm_op(KvmOp::SetCpuid2))
     }
