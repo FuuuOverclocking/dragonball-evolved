@@ -21,26 +21,26 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result};
-use tokio::sync::mpsc;
 
 pub use crate::kvm::KvmContext;
-pub use crate::lifecycle::VmmExitStatus;
+pub use crate::lifecycle::{HostSignal, VmmExitStatus};
 pub use crate::process_ctx::ProcessContext;
-pub use crate::vmm_server::VmmClient;
 use crate::vmm_server::VmmServer;
+pub use crate::vmm_server::{SendError, SignalForwarder, VmmClient};
 
-pub fn start(ctx: ProcessContext) -> Result<VmmClient> {
-    let (tx, rx) = mpsc::unbounded_channel();
+pub fn start(ctx: ProcessContext) -> Result<(VmmClient, SignalForwarder)> {
+    let (server, tx, signals) = vmm_server::channels();
 
     let thread_handle = thread::Builder::new()
         .name("vmm-main".into())
-        .spawn(move || vmm_main(VmmServer::new(rx), ctx))
+        .spawn(move || vmm_main(server, ctx))
         .context("spawn vmm-main thread")?;
 
-    Ok(VmmClient {
+    let client = VmmClient {
         thread_handle: Arc::new(Mutex::new(Some(thread_handle))),
         tx,
-    })
+    };
+    Ok((client, signals))
 }
 
 #[tokio::main(flavor = "local")]

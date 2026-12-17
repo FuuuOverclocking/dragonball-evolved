@@ -15,7 +15,7 @@ use primitive::VcpuId;
 
 /// POSIX termination signals handled by the VMM control plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum HostSignal {
+pub enum HostSignal {
     Int,
     Term,
     Hup,

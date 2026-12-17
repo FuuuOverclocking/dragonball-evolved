@@ -2,6 +2,7 @@ use std::mem;
 
 use anyhow::{Context, Ok, Result};
 use dragonball_evolved::cli::ParsedConfig;
+use dragonball_evolved::init::ShutdownSignals;
 use dragonball_evolved::{VERSION, VERSION_LONG, api_server, cli, cmds, init};
 use logger::{error_unlimited, info_unlimited};
 use vmm::{KvmContext, ProcessContext};
@@ -15,27 +16,25 @@ async fn main() -> Result<()> {
         return cmds::run_subcommand(cmd).await;
     }
     // Setup process environment, including signal handling, logging, etc.
-    let (_flush_guard, shutdown_signal) = init::init(&cfg).context("init vmm environment")?;
+    let (_flush_guard, shutdown_signals) = init::init(&cfg).context("init vmm environment")?;
 
     info_unlimited!("Dragonball starting, version = {VERSION_LONG}, config = {cfg:?}");
-    start(cfg, shutdown_signal)
+    start(cfg, shutdown_signals)
         .await
         .inspect(|_| info_unlimited!("Dragonball exited cleanly"))
         .inspect_err(|e| error_unlimited!("Dragonball exited with error: {e:?}"))
 }
 
-async fn start(
-    mut cfg: api::config::Config,
-    shutdown_signal: impl Future<Output = ()> + Send + 'static,
-) -> Result<()> {
+async fn start(mut cfg: api::config::Config, mut shutdown_signals: ShutdownSignals) -> Result<()> {
     // Spawn a thread to run the VMM.
-    let vmm_client = vmm::start(make_process_ctx(&cfg)?).context("start vmm")?;
+    let (vmm_client, signal_forwarder) =
+        vmm::start(make_process_ctx(&cfg)?).context("start vmm")?;
 
-    // Shut down VMM when receiving SIGINT or SIGTERM, in a background task.
-    let vmm_client2 = vmm_client.clone();
+    // Forward every shutdown signal to the VMM, in a background task.
     tokio::task::spawn_local(async move {
-        shutdown_signal.await;
-        vmm_client2.send_cmd(api::lifecycle::ShutdownVmm).ok();
+        loop {
+            signal_forwarder.forward(shutdown_signals.recv().await);
+        }
     });
 
     // Configure VMM and start API server if `api_sock` provided.

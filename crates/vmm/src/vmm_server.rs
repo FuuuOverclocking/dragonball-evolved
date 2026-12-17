@@ -1,21 +1,61 @@
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use api::{RawVmmOp, VmmRequest};
-use tokio::sync::mpsc;
+use api::{ApiError, ApiErrorKind, RawVmmOp, VmmRequest};
+use tokio::sync::{mpsc, watch};
 
 use crate::VmmExitStatus;
+use crate::lifecycle::HostSignal;
 
-/// The vmm thread's end of the request channel.
+/// Requests that may wait in the queue to `vmm-main`; a full queue rejects new requests instead of
+/// blocking their senders.
+pub(crate) const REQUEST_QUEUE_CAPACITY: usize = 64;
+
+/// The vmm thread's ends of the request queue and of the shutdown signal channel.
 pub(crate) struct VmmServer {
-    rx: mpsc::UnboundedReceiver<VmmRequest>,
+    pub(crate) requests: mpsc::Receiver<VmmRequest>,
+    pub(crate) signals: watch::Receiver<BTreeSet<HostSignal>>,
 }
 
-impl VmmServer {
-    pub(crate) fn new(rx: mpsc::UnboundedReceiver<VmmRequest>) -> Self {
-        Self { rx }
+/// Creates the channels between `vmm-main` and its clients.
+pub(crate) fn channels() -> (VmmServer, mpsc::Sender<VmmRequest>, SignalForwarder) {
+    let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
+    let (signals_tx, signals) = watch::channel(BTreeSet::new());
+    let server = VmmServer { requests, signals };
+    (server, requests_tx, SignalForwarder(signals_tx))
+}
+
+/// Forwards host termination signals to `vmm-main`.
+///
+/// The channel carries the set of signals received so far. The set only grows, so keeping just
+/// its latest value loses no signal, and API requests can never fill the channel.
+pub struct SignalForwarder(watch::Sender<BTreeSet<HostSignal>>);
+
+impl SignalForwarder {
+    pub fn forward(&self, signal: HostSignal) {
+        self.0.send_if_modified(|signals| signals.insert(signal));
+    }
+}
+
+/// A request that could not be queued to `vmm-main`; it was discarded without running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SendError {
+    #[error("vmm request queue is full")]
+    Full,
+    #[error("vmm server is no longer running")]
+    Closed,
+}
+
+impl From<SendError> for ApiError {
+    fn from(error: SendError) -> Self {
+        let kind = match error {
+            SendError::Full => ApiErrorKind::Overloaded,
+            SendError::Closed => ApiErrorKind::ShuttingDown,
+        };
+        ApiError::new(kind, error)
     }
 }
 
@@ -23,7 +63,7 @@ impl VmmServer {
 #[derive(Clone)]
 pub struct VmmClient {
     pub(crate) thread_handle: Arc<Mutex<Option<thread::JoinHandle<VmmExitStatus>>>>,
-    pub(crate) tx: mpsc::UnboundedSender<VmmRequest>,
+    pub(crate) tx: mpsc::Sender<VmmRequest>,
 }
 
 impl VmmClient {
@@ -46,17 +86,23 @@ impl VmmClient {
     ///
     /// Success says the request was queued and nothing more: whether the operation
     /// ran, and what it produced, is still only what its reply says. An error means
-    /// the vmm is gone, so the request it took with it will never be answered.
-    pub fn send(&self, request: VmmRequest) -> Result<()> {
-        self.tx.send(request).map_err(|error| {
-            error.0.discard();
-            anyhow!("vmm server is no longer running")
+    /// the queue is full or the vmm is gone; the request was discarded unanswered.
+    pub fn send(&self, request: VmmRequest) -> Result<(), SendError> {
+        self.tx.try_send(request).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(request) => {
+                request.discard();
+                SendError::Full
+            }
+            mpsc::error::TrySendError::Closed(request) => {
+                request.discard();
+                SendError::Closed
+            }
         })
     }
 
     pub fn send_cmd<Req: RawVmmOp>(&self, request: Req) -> Result<()> {
         let (op, _) = request.into_vmm_request();
-        self.send(op)
+        Ok(self.send(op)?)
     }
 
     /// Blocks for a typed reply; channel failures are outer errors, while operation results stay in `Resp`.
@@ -87,5 +133,70 @@ impl VmmClient {
         let (op, rx) = request.into_vmm_request();
         self.send(op)?;
         rx.await.context("receive vmm reply")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use api::lifecycle::Build;
+    use api::{ApiErrorKind, RawVmmOp};
+
+    use super::*;
+
+    fn client(tx: mpsc::Sender<VmmRequest>) -> VmmClient {
+        VmmClient {
+            thread_handle: Arc::new(Mutex::new(None)),
+            tx,
+        }
+    }
+
+    #[test]
+    fn full_and_closed_queues_discard_the_request() {
+        let (server, tx, _signals) = channels();
+        let client = client(tx);
+        let mut queued = Vec::new();
+        for _ in 0..REQUEST_QUEUE_CAPACITY {
+            let (request, reply) = Build.into_vmm_request();
+            client.send(request).unwrap();
+            queued.push(reply);
+        }
+
+        let (request, reply) = Build.into_vmm_request();
+        assert_eq!(client.send(request), Err(SendError::Full));
+        assert!(reply.recv().is_err());
+        assert_eq!(
+            ApiError::from(SendError::Full).kind(),
+            ApiErrorKind::Overloaded
+        );
+
+        let VmmServer { mut requests, .. } = server;
+        requests.close();
+        while let Ok(request) = requests.try_recv() {
+            request.reject(ApiError::new(ApiErrorKind::ShuttingDown, "test"));
+        }
+        let (request, reply) = Build.into_vmm_request();
+        assert_eq!(client.send(request), Err(SendError::Closed));
+        assert!(reply.recv().is_err());
+        for reply in queued {
+            let error = reply.recv().unwrap().unwrap_err();
+            assert_eq!(error.kind(), ApiErrorKind::ShuttingDown);
+        }
+    }
+
+    #[test]
+    fn forwarded_signals_accumulate_into_a_set() {
+        let (mut server, _tx, forwarder) = channels();
+        forwarder.forward(HostSignal::Term);
+        forwarder.forward(HostSignal::Int);
+        forwarder.forward(HostSignal::Term);
+        assert!(server.signals.has_changed().unwrap());
+        assert_eq!(
+            *server.signals.borrow_and_update(),
+            BTreeSet::from([HostSignal::Int, HostSignal::Term])
+        );
+        forwarder.forward(HostSignal::Int);
+        assert!(!server.signals.has_changed().unwrap());
     }
 }

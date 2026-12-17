@@ -13,11 +13,8 @@ pub async fn service(vmm_client: VmmClient, req: Request<Body>) -> Response<Body
     };
 
     let (request, waiter) = vmm_command.into_request();
-    if vmm_client.send(request).is_err() {
-        return operation_error(ApiError::new(
-            ApiErrorKind::ShuttingDown,
-            "vmm already exited",
-        ));
+    if let Err(error) = vmm_client.send(request) {
+        return operation_error(error.into());
     }
 
     wait_and_respond(waiter).await

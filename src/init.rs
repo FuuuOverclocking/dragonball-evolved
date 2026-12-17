@@ -10,13 +10,14 @@ use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
 use rustix::process::{Resource, getrlimit, umask};
 use tokio::select;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use vmm::HostSignal;
 use vmm_sys_util::terminal::Terminal;
 
 // Size the fd table is pre-expanded to, big enough for most use cases.
 const FDTABLE_SIZE: u64 = 4096;
 
-pub fn init(cfg: &Config) -> Result<(FlushGuard, impl Future<Output = ()> + Send + 'static)> {
+pub fn init(cfg: &Config) -> Result<(FlushGuard, ShutdownSignals)> {
     // Ensure all created files (e.g. sockets) are only accessible by this user.
     umask(0o077.into());
 
@@ -33,11 +34,10 @@ pub fn init(cfg: &Config) -> Result<(FlushGuard, impl Future<Output = ()> + Send
     // Setup panic hook.
     setup_panic_hook();
 
-    // Install signal handlers and return a future that will resolve
-    // when a SIGINT or SIGTERM is received.
-    let shutdown_signal = setup_signal_handlers()?;
+    // Install the handlers of the signals that shut the VMM down.
+    let shutdown_signals = ShutdownSignals::install()?;
 
-    Ok((flush_guard, shutdown_signal))
+    Ok((flush_guard, shutdown_signals))
 }
 
 fn setup_panic_hook() {
@@ -105,23 +105,38 @@ pub fn expand_fdtable() -> Result<()> {
     }
 }
 
-pub fn setup_signal_handlers() -> Result<impl Future<Output = ()> + Send + 'static> {
-    // The fatal signals (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT/SIGSYS) belong to
-    // the crash log, installed by `logger_backend::init`.
-    // TODO: Handle SIGXFSZ/SIGXCPU/SIGHUP.
-    // TODO: Ignore SIGPIPE.
+/// Process-directed termination signals that shut the VMM down.
+///
+/// The fatal signals (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT/SIGSYS) belong to
+/// the crash log, installed by `logger_backend::init`.
+// TODO: Handle SIGXFSZ/SIGXCPU.
+// TODO: Ignore SIGPIPE.
+pub struct ShutdownSignals {
+    interrupt: Signal,
+    terminate: Signal,
+    hangup: Signal,
+}
 
-    // Handle `SIGINT`, `SIGTERM`. These are process-directed and recoverable, so
-    // they go through tokio: its handler only writes to a self-pipe and the
-    // shutdown itself runs on the runtime.
-    let mut interrupt = signal(SignalKind::interrupt()).context("register SIGINT handler")?;
-    let mut terminate = signal(SignalKind::terminate()).context("register SIGTERM handler")?;
+impl ShutdownSignals {
+    /// Registers the handlers. These signals are recoverable, so they go through
+    /// tokio: its handler only writes to a self-pipe and the shutdown itself runs
+    /// on the runtime.
+    pub fn install() -> Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt()).context("register SIGINT handler")?,
+            terminate: signal(SignalKind::terminate()).context("register SIGTERM handler")?,
+            hangup: signal(SignalKind::hangup()).context("register SIGHUP handler")?,
+        })
+    }
 
-    Ok(async move {
-        let received = select! {
-            _ = interrupt.recv() => "SIGINT",
-            _ = terminate.recv() => "SIGTERM",
+    /// Waits for the next shutdown signal.
+    pub async fn recv(&mut self) -> HostSignal {
+        let (signal, name) = select! {
+            _ = self.interrupt.recv() => (HostSignal::Int, "SIGINT"),
+            _ = self.terminate.recv() => (HostSignal::Term, "SIGTERM"),
+            _ = self.hangup.recv() => (HostSignal::Hup, "SIGHUP"),
         };
-        info_unlimited!("Received {received}, shutting down");
-    })
+        info_unlimited!("Received {name}, shutting down");
+        signal
+    }
 }

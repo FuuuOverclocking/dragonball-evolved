@@ -3,10 +3,10 @@ mod stopping;
 
 pub type VmmExitStatus = anyhow::Result<()>;
 
+pub use self::facts::HostSignal;
 #[allow(unused_imports, reason = "wired into vmm_main in upcoming work")]
 pub(crate) use self::facts::{
-    Executor, ExitFacts, FaultFact, GuestExitEvent, HostSignal, HostStopTrigger, StopCause,
-    derive_exit_code,
+    Executor, ExitFacts, FaultFact, GuestExitEvent, HostStopTrigger, StopCause, derive_exit_code,
 };
 #[allow(unused_imports, reason = "wired into vmm_main in upcoming work")]
 pub(crate) use self::stopping::{
