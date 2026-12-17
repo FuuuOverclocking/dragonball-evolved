@@ -8,6 +8,14 @@ pub struct Build;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Start;
 
+/// Cuts the VM's power: stops every vCPU and device, then the VMM process exits.
+///
+/// Accepted only while the VMM owns a running or paused VM.
+#[api_macros::api_type]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PowerOffVm;
+
+/// Shuts down the VMM process from any state; `SIGINT`, `SIGTERM` and `SIGHUP` do the same.
 #[api_macros::api_type]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShutdownVmm;
