@@ -106,9 +106,9 @@ async fn configure_vmm(client: &vmm::VmmClient, commands: Vec<api::VmmCommand>) 
     }
     if auto_start {
         client
-            .call_async(api::lifecycle::Start)
+            .call_async(api::lifecycle::StartVm)
             .await?
-            .map_err(|error| anyhow::anyhow!("Start: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("StartVm: {error}"))?;
     }
     Ok(())
 }

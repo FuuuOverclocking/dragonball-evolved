@@ -180,13 +180,13 @@ fn on_request(vmm: Vmm, request: VmmRequest, shell: &Shell) -> ControlFlow<ExitF
         }
         VmmOp::SetBoot(boot, reply) => edit(vmm, reply, |c| c.with_boot(boot.0)),
         VmmOp::AddDisk(disk, reply) => edit(vmm, reply, |c| c.with_disk(&disk.0)),
-        VmmOp::Build(_, reply) => {
+        VmmOp::BuildVm(_, reply) => {
             reply.reject(unsupported(
                 "building without starting is not supported yet",
             ));
             ControlFlow::Continue(vmm)
         }
-        VmmOp::Start(_, reply) => start(vmm, reply, shell),
+        VmmOp::StartVm(_, reply) => start(vmm, reply, shell),
         VmmOp::PowerOffVm(_, reply) => match vmm {
             Vmm::Owned(machine) if !machine.is_stopping() => {
                 let progress = machine.stop(StopCause::Host(HostStopTrigger::PowerOffVm));

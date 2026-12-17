@@ -162,7 +162,7 @@ mod tests {
 
     use super::*;
     use crate::RawVmmOp;
-    use crate::lifecycle::Build;
+    use crate::lifecycle::BuildVm;
 
     #[test]
     fn send_and_reject_consume_the_token() {
@@ -171,14 +171,14 @@ mod tests {
         assert_eq!(receiver.recv().unwrap(), Ok(7));
 
         let error = ApiError::new(ApiErrorKind::InvalidState, "not now");
-        let (request, receiver) = Build.into_vmm_request();
+        let (request, receiver) = BuildVm.into_vmm_request();
         request.reject(error.clone());
         assert_eq!(receiver.recv().unwrap(), Err(error));
     }
 
     #[test]
     fn dropping_an_unanswered_token_still_replies() {
-        let (request, receiver) = Build.into_vmm_request();
+        let (request, receiver) = BuildVm.into_vmm_request();
         let dropped = catch_unwind(AssertUnwindSafe(|| drop(request)));
         assert_eq!(dropped.is_err(), cfg!(debug_assertions));
         let error = receiver.recv().unwrap().unwrap_err();

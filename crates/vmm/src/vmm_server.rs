@@ -139,7 +139,7 @@ impl VmmClient {
 mod tests {
     use std::collections::BTreeSet;
 
-    use api::lifecycle::Build;
+    use api::lifecycle::BuildVm;
     use api::{ApiErrorKind, RawVmmOp};
 
     use super::*;
@@ -157,12 +157,12 @@ mod tests {
         let client = client(tx);
         let mut queued = Vec::new();
         for _ in 0..REQUEST_QUEUE_CAPACITY {
-            let (request, reply) = Build.into_vmm_request();
+            let (request, reply) = BuildVm.into_vmm_request();
             client.send(request).unwrap();
             queued.push(reply);
         }
 
-        let (request, reply) = Build.into_vmm_request();
+        let (request, reply) = BuildVm.into_vmm_request();
         assert_eq!(client.send(request), Err(SendError::Full));
         let error = reply.recv().unwrap().unwrap_err();
         assert_eq!(error.kind(), ApiErrorKind::Overloaded);
@@ -172,7 +172,7 @@ mod tests {
         while let Ok(request) = requests.try_recv() {
             request.reject(ApiError::new(ApiErrorKind::ShuttingDown, "test"));
         }
-        let (request, reply) = Build.into_vmm_request();
+        let (request, reply) = BuildVm.into_vmm_request();
         assert_eq!(client.send(request), Err(SendError::Closed));
         let error = reply.recv().unwrap().unwrap_err();
         assert_eq!(error.kind(), ApiErrorKind::ShuttingDown);

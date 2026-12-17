@@ -67,7 +67,7 @@ pub enum Guest {
 ```mermaid
 stateDiagram-v2
     [*] --> Configuring
-    Configuring --> Owned: Build / Start
+    Configuring --> Owned: BuildVm / StartVm
     Configuring --> [*]: ShutdownVmm
 
     [*] --> Importing

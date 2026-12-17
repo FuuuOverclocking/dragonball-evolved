@@ -30,10 +30,10 @@ pub trait RawVmmOp {
 
 define_schema! {
     VmmOp {
-        lifecycle::Build -> ApiResult<()> {
+        lifecycle::BuildVm -> ApiResult<()> {
             route: POST /v1/build-vm;
         }
-        lifecycle::Start -> ApiResult<()> {
+        lifecycle::StartVm -> ApiResult<()> {
             route: POST /v1/start-vm;
         }
         lifecycle::PowerOffVm -> ApiResult<()> {

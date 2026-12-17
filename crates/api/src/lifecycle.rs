@@ -1,12 +1,12 @@
 /// Builds the VM from the current configuration without running any vCPU.
 #[api_macros::api_type]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Build;
+pub struct BuildVm;
 
 /// Builds the VM from the current configuration (if not yet), then boots it.
 #[api_macros::api_type]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Start;
+pub struct StartVm;
 
 /// Cuts the VM's power: stops every vCPU and device, then the VMM process exits.
 ///
