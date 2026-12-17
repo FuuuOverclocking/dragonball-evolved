@@ -8,9 +8,10 @@ use crate::{ApiError, ApiErrorKind, ApiResult};
 /// Obligation to reply to one VMM request exactly once.
 ///
 /// [`Self::send`] and [`Self::reject`] consume the token, so a request is answered at most once.
-/// Dropping an unanswered token still replies with [`ApiErrorKind::ReplyDropped`], so a request
-/// that reached the VMM is answered at least once; debug builds also treat such a drop outside
-/// unwinding as a bug. [`Self::discard`] releases a token whose request never reached the VMM.
+/// Dropping an unanswered token still replies with [`ApiErrorKind::ReplyDropped`], so every
+/// request is answered at least once; debug builds also treat such a drop outside unwinding as a
+/// bug. There is no way to release a token without replying, not even for a request that never
+/// reached the VMM: such a request is rejected instead.
 pub struct ReplyToken<T> {
     sender: Option<oneshot::Sender<T>>,
     reject: fn(ApiError) -> T,
@@ -35,11 +36,6 @@ impl<T> ReplyToken<T> {
     pub fn reject(self, error: ApiError) {
         let value = (self.reject)(error);
         self.send(value);
-    }
-
-    /// Releases a token whose request was never delivered to the VMM, closing the reply channel.
-    pub fn discard(mut self) {
-        self.sender = None;
     }
 }
 
@@ -187,12 +183,5 @@ mod tests {
         assert_eq!(dropped.is_err(), cfg!(debug_assertions));
         let error = receiver.recv().unwrap().unwrap_err();
         assert_eq!(error.kind(), ApiErrorKind::ReplyDropped);
-    }
-
-    #[test]
-    fn discarding_an_undelivered_request_closes_the_channel_silently() {
-        let (request, receiver) = Build.into_vmm_request();
-        request.discard();
-        assert!(receiver.recv().is_err());
     }
 }

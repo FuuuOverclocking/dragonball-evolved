@@ -56,13 +56,6 @@ fn operations(schema: &Schema) -> TokenStream {
                     #(Self::#variants(_, reply) => reply.reject(error),)*
                 }
             }
-
-            /// Releases a request that never reached the VMM without replying to it.
-            pub fn discard(self) {
-                match self {
-                    #(Self::#variants(_, reply) => reply.discard(),)*
-                }
-            }
         }
 
         impl<M: crate::op_mode::OpMode> ::core::fmt::Debug for #name<M> {

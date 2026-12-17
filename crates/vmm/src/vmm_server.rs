@@ -40,7 +40,8 @@ impl SignalForwarder {
     }
 }
 
-/// A request that could not be queued to `vmm-main`; it was discarded without running.
+/// A request that could not be queued to `vmm-main`; it was rejected with this error without
+/// running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SendError {
     #[error("vmm request queue is full")]
@@ -86,18 +87,16 @@ impl VmmClient {
     ///
     /// Success says the request was queued and nothing more: whether the operation
     /// ran, and what it produced, is still only what its reply says. An error means
-    /// the queue is full or the vmm is gone; the request was discarded unanswered.
+    /// the queue is full or the vmm is gone; the request never ran, and its reply carries
+    /// the same error.
     pub fn send(&self, request: VmmRequest) -> Result<(), SendError> {
-        self.tx.try_send(request).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(request) => {
-                request.discard();
-                SendError::Full
-            }
-            mpsc::error::TrySendError::Closed(request) => {
-                request.discard();
-                SendError::Closed
-            }
-        })
+        let (request, error) = match self.tx.try_send(request) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(request)) => (request, SendError::Full),
+            Err(mpsc::error::TrySendError::Closed(request)) => (request, SendError::Closed),
+        };
+        request.reject(error.into());
+        Err(error)
     }
 
     pub fn send_cmd<Req: RawVmmOp>(&self, request: Req) -> Result<()> {
@@ -153,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn full_and_closed_queues_discard_the_request() {
+    fn full_and_closed_queues_reject_the_request() {
         let (server, tx, _signals) = channels();
         let client = client(tx);
         let mut queued = Vec::new();
@@ -165,11 +164,8 @@ mod tests {
 
         let (request, reply) = Build.into_vmm_request();
         assert_eq!(client.send(request), Err(SendError::Full));
-        assert!(reply.recv().is_err());
-        assert_eq!(
-            ApiError::from(SendError::Full).kind(),
-            ApiErrorKind::Overloaded
-        );
+        let error = reply.recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), ApiErrorKind::Overloaded);
 
         let VmmServer { mut requests, .. } = server;
         requests.close();
@@ -178,7 +174,8 @@ mod tests {
         }
         let (request, reply) = Build.into_vmm_request();
         assert_eq!(client.send(request), Err(SendError::Closed));
-        assert!(reply.recv().is_err());
+        let error = reply.recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), ApiErrorKind::ShuttingDown);
         for reply in queued {
             let error = reply.recv().unwrap().unwrap_err();
             assert_eq!(error.kind(), ApiErrorKind::ShuttingDown);
