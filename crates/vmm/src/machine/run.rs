@@ -1,6 +1,7 @@
-//! Single-threaded `vmm-main` async event loop driving vCPU executors to clean teardown.
+//! A running machine driven by `vmm-main`, one event at a time, until all executors exit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::mem::ManuallyDrop;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -9,10 +10,11 @@ use primitive::VcpuId;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
-use crate::kvm::{KickSignal, VcpuKicker};
+use crate::devices::serial::SerialPort;
+use crate::kvm::{KickSignal, KvmVm, VcpuKicker};
 use crate::lifecycle::{
-    Action, AllExited, Event, Executor, ExitFacts, FaultFact, Finished, HostStopTrigger, Phase,
-    Running, Step, StopCause, step,
+    Action, AllExited, Event, Executor, ExitFacts, FaultFact, Finished, Phase, Running, Step,
+    StopCause, step,
 };
 use crate::machine::{Machine, handle_slow_access};
 use crate::vcpu::{REPORTS_PER_VCPU, RunTargetWriter, VcpuReport, run_target_slot, spawn_vcpu};
@@ -23,6 +25,41 @@ struct VcpuHandle {
     join: Option<JoinHandle<()>>,
 }
 
+/// Event observed by a [`RunningMachine`], returned by [`RunningMachine::next_event`].
+pub(crate) enum MachineEvent {
+    Report(VcpuReport),
+    ReportsClosed,
+    StoppingDeadline,
+}
+
+/// Outcome of feeding an event or stop cause to a [`RunningMachine`].
+#[allow(
+    clippy::large_enum_variant,
+    reason = "short-lived and moved once per control-plane event"
+)]
+pub(crate) enum Progress {
+    Running(RunningMachine),
+    /// Every executor exited or stopping timed out; the machine has been torn down.
+    Exited(ExitFacts),
+}
+
+/// A machine whose vCPU threads are spawned, tracked by the pure stopping decision layer.
+///
+/// Field declaration order encodes drop order. [`HostMemory`] is never dropped implicitly: only
+/// teardown with an [`AllExited`] proof unmaps it, and dropping a machine any other way (such as
+/// unwinding) leaves guest RAM mapped for process exit to reclaim.
+pub(crate) struct RunningMachine {
+    phase: Phase,
+    deadline: Option<Instant>,
+    stopping_timeout: Duration,
+    handles: BTreeMap<VcpuId, VcpuHandle>,
+    reports: mpsc::Receiver<VcpuReport>,
+    reports_open: bool,
+    serial: SerialPort,
+    vm: KvmVm,
+    host: ManuallyDrop<HostMemory>,
+}
+
 /// Drops and unmaps guest backing memory.
 ///
 /// This is the only path that unmaps [`HostMemory`]; requiring an unforgeable [`AllExited`] proof
@@ -31,216 +68,203 @@ fn release_host_memory(host: HostMemory, _proof: AllExited) {
     drop(host);
 }
 
-fn advance(
-    phase: &mut Option<Phase>,
-    event: Event,
-    handles: &mut BTreeMap<VcpuId, VcpuHandle>,
-    deadline: &mut Option<Instant>,
-    stopping_timeout: Duration,
-) -> Option<Finished> {
-    let current = phase.take().expect("lifecycle phase present while active");
-    match step(current, event) {
-        Step::Continue(next, actions) => {
-            *phase = Some(next);
-            for action in actions {
-                match action {
-                    Action::ExitAll => {
-                        for handle in handles.values() {
-                            handle.writer.set_exit();
-                            if let Some(kicker) = &handle.kicker {
-                                let _ = kicker.kick();
-                            }
-                        }
-                    }
-                    Action::ArmStoppingTimer => {
-                        *deadline = Some(Instant::now() + stopping_timeout);
-                    }
-                }
-            }
-            None
-        }
-        Step::Finished(done) => Some(done),
-    }
-}
+impl RunningMachine {
+    /// Spawns one thread per vCPU of `machine` and starts tracking them.
+    pub(crate) fn start(
+        machine: Machine,
+        signal: KickSignal,
+        stopping_timeout: Duration,
+    ) -> Progress {
+        let Machine {
+            vcpus,
+            serial,
+            vm,
+            host,
+        } = machine;
+        let host = ManuallyDrop::new(host);
 
-/// Runs `machine` on the single-threaded `vmm-main` event loop until all executors exit or time out.
-pub(crate) async fn run_machine(
-    machine: Machine,
-    signal: KickSignal,
-    mut host_stops: mpsc::Receiver<HostStopTrigger>,
-    stopping_timeout: Duration,
-) -> ExitFacts {
-    // Bind `host` first so unwinding drops `vcpus` -> `serial` -> `vm` -> `host`.
-    let Machine {
-        host,
-        vm,
-        mut serial,
-        vcpus,
-    } = machine;
+        let report_cap = (REPORTS_PER_VCPU * vcpus.len()).max(1);
+        let (report_tx, reports) = mpsc::channel(report_cap);
 
-    let report_cap = (REPORTS_PER_VCPU * vcpus.len()).max(1);
-    let (report_tx, mut report_rx) = mpsc::channel(report_cap);
-
-    let mut handles = BTreeMap::new();
-    let mut spawned = BTreeSet::new();
-    let mut spawn_faults = Vec::new();
-
-    for vcpu in vcpus {
-        let id = vcpu.id();
-        let (writer, reader) = run_target_slot();
-        match spawn_vcpu(vcpu, signal, reader, report_tx.clone()) {
-            Ok(join) => {
-                spawned.insert(Executor::Vcpu(id));
-                handles.insert(
-                    id,
-                    VcpuHandle {
+        let mut handles = BTreeMap::new();
+        let mut spawn_faults = Vec::new();
+        for vcpu in vcpus {
+            let id = vcpu.id();
+            let (writer, reader) = run_target_slot();
+            match spawn_vcpu(vcpu, signal, reader, report_tx.clone()) {
+                Ok(join) => {
+                    let handle = VcpuHandle {
                         writer,
                         kicker: None,
                         join: Some(join),
-                    },
-                );
-            }
-            Err(_) => {
-                spawn_faults.push(StopCause::Fault(FaultFact::VcpuSpawnFailed { vcpu: id }));
+                    };
+                    handles.insert(id, handle);
+                }
+                Err(_) => {
+                    spawn_faults.push(StopCause::Fault(FaultFact::VcpuSpawnFailed { vcpu: id }));
+                }
             }
         }
-    }
-    drop(report_tx);
+        drop(report_tx);
 
-    let mut phase = Some(Phase::Running(Running::new(spawned)));
-    let mut deadline: Option<Instant> = None;
-    let mut finished = None;
-
-    for fault in spawn_faults {
-        finished = advance(
-            &mut phase,
-            Event::Stop(fault),
-            &mut handles,
-            &mut deadline,
+        let executors = handles.keys().map(|&id| Executor::Vcpu(id)).collect();
+        let mut progress = Progress::Running(Self {
+            phase: Phase::Running(Running::new(executors)),
+            deadline: None,
             stopping_timeout,
-        );
-        if finished.is_some() {
-            break;
+            handles,
+            reports,
+            reports_open: true,
+            serial,
+            vm,
+            host,
+        });
+        for fault in spawn_faults {
+            progress = match progress {
+                Progress::Running(machine) => machine.stop(fault),
+                exited @ Progress::Exited(_) => exited,
+            };
         }
+        progress
     }
 
-    let mut reports_open = true;
-    let mut host_open = true;
+    /// Returns whether the machine has started stopping; it never runs again once it has.
+    pub(crate) fn is_stopping(&self) -> bool {
+        matches!(self.phase, Phase::Stopping(_))
+    }
 
-    while finished.is_none() {
+    /// Waits for the next event. Cancel-safe: dropping the future loses no event.
+    pub(crate) async fn next_event(&mut self) -> MachineEvent {
+        let deadline = self.deadline;
         tokio::select! {
-            report = report_rx.recv(), if reports_open => {
-                match report {
-                    Some(VcpuReport::Started { vcpu, kicker }) => {
-                        if let Some(handle) = handles.get_mut(&vcpu) {
-                            if matches!(phase, Some(Phase::Stopping(_))) {
-                                let _ = kicker.kick();
-                            }
-                            handle.kicker = Some(kicker);
-                        }
-                    }
-                    Some(VcpuReport::SlowExit(slow)) => {
-                        let outcome = handle_slow_access(&mut serial, &slow.access);
-                        if let Some(stop) = outcome.stop {
-                            finished = advance(
-                                &mut phase,
-                                Event::Stop(stop),
-                                &mut handles,
-                                &mut deadline,
-                                stopping_timeout,
-                            );
-                        }
-                        let _ = slow.reply.send(outcome.reply);
-                    }
-                    Some(VcpuReport::Stop { cause, .. }) => {
-                        finished = advance(
-                            &mut phase,
-                            Event::Stop(cause),
-                            &mut handles,
-                            &mut deadline,
-                            stopping_timeout,
-                        );
-                    }
-                    Some(VcpuReport::Exited { vcpu, panicked }) => {
-                        if let Some(handle) = handles.get_mut(&vcpu)
-                            && let Some(join) = handle.join.take()
-                        {
-                            // Returns promptly because the thread's drop guard sends `Exited`
-                            // immediately before returning from its entry point.
-                            let _ = join.join();
-                        }
-                        finished = advance(
-                            &mut phase,
-                            Event::Exited {
-                                executor: Executor::Vcpu(vcpu),
-                                panicked,
-                            },
-                            &mut handles,
-                            &mut deadline,
-                            stopping_timeout,
-                        );
-                    }
-                    None => {
-                        // A closed report channel cannot occur before the last `Exited` report
-                        // when vCPUs were spawned because each thread's drop guard sends `Exited`
-                        // before dropping its sender clone. Fall back defensively if it ever does.
-                        reports_open = false;
-                        if matches!(phase, Some(Phase::Stopping(_))) {
-                            finished = advance(
-                                &mut phase,
-                                Event::StoppingTimeout,
-                                &mut handles,
-                                &mut deadline,
-                                stopping_timeout,
-                            );
-                        }
-                    }
-                }
-            }
-            trigger = host_stops.recv(), if host_open => {
-                match trigger {
-                    Some(trigger) => {
-                        finished = advance(
-                            &mut phase,
-                            Event::Stop(StopCause::Host(trigger)),
-                            &mut handles,
-                            &mut deadline,
-                            stopping_timeout,
-                        );
-                    }
-                    None => host_open = false,
-                }
-            }
+            report = self.reports.recv(), if self.reports_open => match report {
+                Some(report) => MachineEvent::Report(report),
+                None => MachineEvent::ReportsClosed,
+            },
             _ = async {
                 if let Some(at) = deadline {
                     sleep_until(at).await;
                 }
-            }, if deadline.is_some() => {
-                deadline = None;
-                finished = advance(
-                    &mut phase,
-                    Event::StoppingTimeout,
-                    &mut handles,
-                    &mut deadline,
-                    stopping_timeout,
-                );
+            }, if deadline.is_some() => MachineEvent::StoppingDeadline,
+            else => std::future::pending().await,
+        }
+    }
+
+    /// Stops the machine for `cause`; causes after the first are only recorded.
+    pub(crate) fn stop(self, cause: StopCause) -> Progress {
+        self.advance(Event::Stop(cause))
+    }
+
+    pub(crate) fn on_event(mut self, event: MachineEvent) -> Progress {
+        match event {
+            MachineEvent::Report(report) => self.on_report(report),
+            MachineEvent::ReportsClosed => {
+                // A closed report channel cannot occur before the last `Exited` report when vCPUs
+                // were spawned because each thread's drop guard sends `Exited` before dropping its
+                // sender clone. Fall back defensively if it ever does.
+                self.reports_open = false;
+                if self.is_stopping() {
+                    self.advance(Event::StoppingTimeout)
+                } else {
+                    Progress::Running(self)
+                }
+            }
+            MachineEvent::StoppingDeadline => {
+                self.deadline = None;
+                self.advance(Event::StoppingTimeout)
             }
         }
     }
 
+    fn on_report(mut self, report: VcpuReport) -> Progress {
+        match report {
+            VcpuReport::Started { vcpu, kicker } => {
+                if let Some(handle) = self.handles.get_mut(&vcpu) {
+                    if matches!(self.phase, Phase::Stopping(_)) {
+                        let _ = kicker.kick();
+                    }
+                    handle.kicker = Some(kicker);
+                }
+                Progress::Running(self)
+            }
+            VcpuReport::SlowExit(slow) => {
+                let outcome = handle_slow_access(&mut self.serial, &slow.access);
+                // Publish `Exit` and kick every vCPU before replying, so the replying vCPU observes
+                // its exit target on its next `Interrupted` exit.
+                let progress = match outcome.stop {
+                    Some(stop) => self.stop(stop),
+                    None => Progress::Running(self),
+                };
+                let _ = slow.reply.send(outcome.reply);
+                progress
+            }
+            VcpuReport::Stop { cause, .. } => self.stop(cause),
+            VcpuReport::Exited { vcpu, panicked } => {
+                if let Some(handle) = self.handles.get_mut(&vcpu)
+                    && let Some(join) = handle.join.take()
+                {
+                    // Returns promptly because the thread's drop guard sends `Exited` immediately
+                    // before returning from its entry point.
+                    let _ = join.join();
+                }
+                self.advance(Event::Exited {
+                    executor: Executor::Vcpu(vcpu),
+                    panicked,
+                })
+            }
+        }
+    }
+
+    fn advance(mut self, event: Event) -> Progress {
+        match step(self.phase, event) {
+            Step::Continue(next, actions) => {
+                self.phase = next;
+                for action in actions {
+                    match action {
+                        Action::ExitAll => {
+                            for handle in self.handles.values() {
+                                handle.writer.set_exit();
+                                if let Some(kicker) = &handle.kicker {
+                                    let _ = kicker.kick();
+                                }
+                            }
+                        }
+                        Action::ArmStoppingTimer => {
+                            self.deadline = Some(Instant::now() + self.stopping_timeout);
+                        }
+                    }
+                }
+                Progress::Running(self)
+            }
+            Step::Finished(finished) => Progress::Exited(teardown(
+                self.handles,
+                self.serial,
+                self.vm,
+                self.host,
+                finished,
+            )),
+        }
+    }
+}
+
+fn teardown(
+    handles: BTreeMap<VcpuId, VcpuHandle>,
+    serial: SerialPort,
+    vm: KvmVm,
+    host: ManuallyDrop<HostMemory>,
+    finished: Finished,
+) -> ExitFacts {
     drop(handles);
     drop(serial);
-    match finished.expect("loop exits only when Finished") {
+    drop(vm);
+    match finished {
         Finished::AllExited(facts, proof) => {
-            drop(vm);
-            release_host_memory(host, proof);
+            release_host_memory(ManuallyDrop::into_inner(host), proof);
             facts
         }
         Finished::TimedOut(facts) => {
-            drop(vm);
             // Stuck threads may still hold guest HVAs; skip munmap and let process exit reclaim
             // the address space atomically.
-            std::mem::forget(host);
             facts
         }
     }
@@ -252,14 +276,26 @@ mod tests {
     use std::num::NonZeroU8;
     use std::time::{Duration, Instant};
 
-    use tokio::sync::mpsc;
-
-    use super::run_machine;
+    use super::{Progress, RunningMachine};
     use crate::arch::x86_64::pvh::tests::guest_kernel;
     use crate::devices::serial::testing::CaptureConsole;
     use crate::kvm::{KickSignal, KvmContext};
-    use crate::lifecycle::{ExitFacts, GuestExitEvent, HostStopTrigger, derive_exit_code};
+    use crate::lifecycle::{
+        ExitFacts, GuestExitEvent, HostStopTrigger, StopCause, derive_exit_code,
+    };
     use crate::machine::{MachineConfig, build_pvh_machine};
+
+    async fn run_to_exit(mut progress: Progress) -> ExitFacts {
+        loop {
+            match progress {
+                Progress::Running(mut machine) => {
+                    let event = machine.next_event().await;
+                    progress = machine.on_event(event);
+                }
+                Progress::Exited(facts) => return facts,
+            }
+        }
+    }
 
     const MIB: u64 = 1 << 20;
     const GUEST_RAM_SIZE: u64 = 256 * MIB;
@@ -283,10 +319,6 @@ mod tests {
         let console = CaptureConsole::default();
         let machine = build_pvh_machine(&ctx, &config, Box::new(console.clone())).unwrap();
         let signal = KickSignal::install().unwrap();
-        let (tx, rx) = mpsc::channel(4);
-        if let Some(trigger) = pre_stop {
-            tx.try_send(trigger).unwrap();
-        }
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -294,14 +326,17 @@ mod tests {
             .unwrap();
         let start = Instant::now();
         let facts = rt.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                run_machine(machine, signal, rx, Duration::from_secs(10)),
-            )
-            .await
-            .expect("machine did not converge within 30s")
+            let started = RunningMachine::start(machine, signal, Duration::from_secs(10));
+            let progress = match (started, pre_stop) {
+                (Progress::Running(machine), Some(trigger)) => {
+                    machine.stop(StopCause::Host(trigger))
+                }
+                (progress, _) => progress,
+            };
+            tokio::time::timeout(Duration::from_secs(30), run_to_exit(progress))
+                .await
+                .expect("machine did not converge within 30s")
         });
-        drop(tx);
         Some((facts, console.contents(), start.elapsed()))
     }
 

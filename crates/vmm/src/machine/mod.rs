@@ -10,4 +10,4 @@ pub(crate) use self::config::VmConfig;
 #[allow(unused_imports, reason = "wired into vmm_main in upcoming work")]
 pub(crate) use self::dispatch::{PioRoute, SlowOutcome, handle_slow_access, route_pio};
 #[allow(unused_imports, reason = "wired into vmm_main in upcoming work")]
-pub(crate) use self::run::run_machine;
+pub(crate) use self::run::{MachineEvent, Progress, RunningMachine};
