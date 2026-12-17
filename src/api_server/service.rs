@@ -1,7 +1,7 @@
 use api::helpers::fd::MergeFd;
 use api::helpers::{SerializedReplyError, SerializedReplyWaiter};
 use api::metadata::{OPERATIONS, Op};
-use api::{ApiError, ApiResult, VmmCommand};
+use api::{ApiError, ApiErrorKind, ApiResult, VmmCommand};
 use hyper_uds::{Body, Request, Response, StatusCode, header};
 use logger::error;
 use vmm::VmmClient;
@@ -14,10 +14,10 @@ pub async fn service(vmm_client: VmmClient, req: Request<Body>) -> Response<Body
 
     let (request, waiter) = vmm_command.into_request();
     if vmm_client.send(request).is_err() {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ApiError::msg("vmm already exited"),
-        );
+        return operation_error(ApiError::new(
+            ApiErrorKind::ShuttingDown,
+            "vmm already exited",
+        ));
     }
 
     wait_and_respond(waiter).await
@@ -26,18 +26,16 @@ pub async fn service(vmm_client: VmmClient, req: Request<Body>) -> Response<Body
 async fn wait_and_respond(waiter: SerializedReplyWaiter) -> Response<Body> {
     let reply = match waiter.await {
         Ok(reply) => reply,
-        Err(SerializedReplyError::Operation(error)) => {
-            return error_response(StatusCode::BAD_REQUEST, error);
-        }
+        Err(SerializedReplyError::Operation(error)) => return operation_error(error),
         Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ApiError::msg(format!("wait and make response: {error}")),
-            );
+            return operation_error(ApiError::new(
+                ApiErrorKind::Internal,
+                format_args!("wait and make response: {error}"),
+            ));
         }
     };
 
-    let result = (|| -> ApiResult<Body> {
+    let result = (|| -> std::io::Result<Body> {
         let mut body = Body::json(&reply.value)?;
         for fd in reply.fds {
             body.fds_mut().push(fd)?;
@@ -47,10 +45,10 @@ async fn wait_and_respond(waiter: SerializedReplyWaiter) -> Response<Body> {
 
     match result {
         Ok(body) => json_response(StatusCode::OK, body),
-        Err(error) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ApiError::msg(format!("wait and make response: {error}")),
-        ),
+        Err(error) => operation_error(ApiError::new(
+            ApiErrorKind::Internal,
+            format_args!("wait and make response: {error}"),
+        )),
     }
 }
 
@@ -78,7 +76,7 @@ fn parse(req: Request<Body>) -> Result<VmmCommand, Box<Response<Body>>> {
 
     let cmd = match parse_body(op, body) {
         Ok(cmd) => cmd,
-        Err(error) => return Err(Box::new(error_response(StatusCode::BAD_REQUEST, error))),
+        Err(error) => return Err(Box::new(operation_error(error))),
     };
 
     Ok(cmd)
@@ -86,12 +84,15 @@ fn parse(req: Request<Body>) -> Result<VmmCommand, Box<Response<Body>>> {
 
 fn method_not_match(allow_list: String) -> Response<Body> {
     if allow_list.is_empty() {
-        return error_response(StatusCode::NOT_FOUND, ApiError::msg("route not found"));
+        return error_response(
+            StatusCode::NOT_FOUND,
+            ApiError::new(ApiErrorKind::InvalidArgument, "route not found"),
+        );
     }
 
     let mut response = error_response(
         StatusCode::METHOD_NOT_ALLOWED,
-        ApiError::msg("method not allowed"),
+        ApiError::new(ApiErrorKind::InvalidArgument, "method not allowed"),
     );
     if let Ok(allow_list) = allow_list.parse() {
         response.headers_mut().insert(header::ALLOW, allow_list);
@@ -108,6 +109,19 @@ fn json_response(status: StatusCode, body: Body) -> Response<Body> {
         header::HeaderValue::from_static("application/json"),
     );
     response
+}
+
+fn status_of(kind: ApiErrorKind) -> StatusCode {
+    match kind {
+        ApiErrorKind::InvalidArgument | ApiErrorKind::Unsupported => StatusCode::BAD_REQUEST,
+        ApiErrorKind::InvalidState => StatusCode::CONFLICT,
+        ApiErrorKind::Overloaded | ApiErrorKind::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+        ApiErrorKind::ReplyDropped | ApiErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn operation_error(error: ApiError) -> Response<Body> {
+    error_response(status_of(error.kind()), error)
 }
 
 fn error_response(status: StatusCode, error: ApiError) -> Response<Body> {
@@ -132,14 +146,18 @@ fn parse_body(op: &Op, mut body: Body) -> ApiResult<VmmCommand> {
         body.as_bytes()
     };
 
-    let mut command = (op.parse)(input.into())?;
+    let mut command = (op.parse)(input.into())
+        .map_err(|error| ApiError::new(ApiErrorKind::InvalidArgument, error))?;
     let mut fds: Vec<_> = (0..body.fds().len())
         .map(|index| body.fds_mut().take(index))
         .collect();
     command.merge_fd(&mut fds)?;
 
     if fds.iter().any(Option::is_some) {
-        return Err(ApiError::msg("unexpected file descriptors"));
+        return Err(ApiError::new(
+            ApiErrorKind::InvalidArgument,
+            "unexpected file descriptors",
+        ));
     }
 
     Ok(command)

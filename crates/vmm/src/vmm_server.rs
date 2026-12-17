@@ -48,9 +48,10 @@ impl VmmClient {
     /// ran, and what it produced, is still only what its reply says. An error means
     /// the vmm is gone, so the request it took with it will never be answered.
     pub fn send(&self, request: VmmRequest) -> Result<()> {
-        self.tx
-            .send(request)
-            .map_err(|_| anyhow!("vmm server is no longer running"))
+        self.tx.send(request).map_err(|error| {
+            error.0.discard();
+            anyhow!("vmm server is no longer running")
+        })
     }
 
     pub fn send_cmd<Req: RawVmmOp>(&self, request: Req) -> Result<()> {

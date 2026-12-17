@@ -45,7 +45,7 @@ mod tests {
     use std::os::fd::AsRawFd;
 
     use super::*;
-    use crate::ApiError;
+    use crate::{ApiError, ApiErrorKind};
 
     #[derive(Default)]
     struct DeviceState {
@@ -63,10 +63,12 @@ mod tests {
     impl MergeFd for DeviceState {
         fn merge_fd(&mut self, slots: &mut [Option<OwnedFd>]) -> ApiResult<()> {
             for &index in &self.indices {
-                let fd = slots
-                    .get_mut(index)
-                    .and_then(Option::take)
-                    .ok_or_else(|| ApiError::msg("invalid or consumed FD index"))?;
+                let fd = slots.get_mut(index).and_then(Option::take).ok_or_else(|| {
+                    ApiError::new(
+                        ApiErrorKind::InvalidArgument,
+                        "invalid or consumed FD index",
+                    )
+                })?;
                 self.fds.push(fd);
             }
             Ok(())
@@ -79,15 +81,24 @@ mod tests {
 
         impl SplitFd for Failing {
             fn split_fd(&mut self) -> ApiResult<Fds> {
-                Err(ApiError::msg("split failed"))
+                Err(ApiError::new(ApiErrorKind::InvalidArgument, "split failed"))
             }
         }
 
         let mut value: ApiResult<Failing> = Ok(Failing);
-        assert_eq!(value.split_fd().unwrap_err(), ApiError::msg("split failed"));
-        let mut error: ApiResult<Failing> = Err(ApiError::msg("operation failed"));
+        assert_eq!(
+            value.split_fd().unwrap_err(),
+            ApiError::new(ApiErrorKind::InvalidArgument, "split failed")
+        );
+        let mut error: ApiResult<Failing> = Err(ApiError::new(
+            ApiErrorKind::InvalidArgument,
+            "operation failed",
+        ));
         assert!(error.split_fd().unwrap().is_empty());
-        assert_eq!(error.err().unwrap(), ApiError::msg("operation failed"));
+        assert_eq!(
+            error.err().unwrap(),
+            ApiError::new(ApiErrorKind::InvalidArgument, "operation failed")
+        );
         assert!(().split_fd().unwrap().is_empty());
     }
 

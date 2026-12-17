@@ -1,103 +1,74 @@
 use std::error::Error as StdError;
-use std::{fmt, ops};
+use std::fmt;
 
 use api_macros::api_type;
 
 pub type ApiResult<T, E = ApiError> = std::result::Result<T, E>;
 
-/// An API error containing the original error's display message, not its source chain.
+/// Category of an [`ApiError`]; the API server derives the HTTP status code from it.
 #[api_type]
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct ApiError(Message);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiErrorKind {
+    /// The request is malformed or carries an invalid value.
+    InvalidArgument,
+    /// The request is well-formed but not implemented yet.
+    Unsupported,
+    /// The request is not accepted in the current VMM state.
+    InvalidState,
+    /// The VMM request queue is full; the request was not queued.
+    Overloaded,
+    /// The VMM is shutting down and no longer runs the request.
+    ShuttingDown,
+    /// The VMM released the request without replying to it.
+    ReplyDropped,
+    /// The request failed inside the VMM or the API server.
+    Internal,
+}
 
+/// An API error carrying its category and the original error's display message, not its source
+/// chain.
 #[api_type]
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Message {
+pub struct ApiError {
+    kind: ApiErrorKind,
     error: String,
 }
 
 impl ApiError {
-    pub fn msg(message: impl Into<String>) -> Self {
-        Self(Message {
-            error: message.into(),
-        })
+    pub fn new(kind: ApiErrorKind, message: impl fmt::Display) -> Self {
+        Self {
+            kind,
+            error: message.to_string(),
+        }
     }
-}
 
-impl fmt::Display for Message {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.error)
+    pub fn kind(&self) -> ApiErrorKind {
+        self.kind
     }
-}
 
-// The outer Error must not implement StdError: From<E> would overlap From<T> for T.
-impl StdError for Message {}
-
-impl AsRef<dyn StdError + Sync + Send> for ApiError {
-    fn as_ref(&self) -> &(dyn StdError + Sync + Send + 'static) {
-        &self.0
-    }
-}
-
-impl AsRef<dyn StdError> for ApiError {
-    fn as_ref(&self) -> &(dyn StdError + 'static) {
-        &self.0
-    }
-}
-
-impl ops::Deref for ApiError {
-    type Target = dyn StdError + Sync + Send;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl ops::DerefMut for ApiError {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+    pub fn message(&self) -> &str {
+        &self.error
     }
 }
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        f.write_str(&self.error)
     }
 }
 
-impl<E: StdError> From<E> for ApiError {
-    fn from(error: E) -> Self {
-        Self::msg(error.to_string())
-    }
-}
-
-impl From<ApiError> for Box<dyn StdError + Send + Sync + 'static> {
-    fn from(error: ApiError) -> Self {
-        Box::new(error.0)
-    }
-}
-
-impl From<ApiError> for Box<dyn StdError + Send + 'static> {
-    fn from(error: ApiError) -> Self {
-        Box::new(error.0)
-    }
-}
-
-impl From<ApiError> for Box<dyn StdError + 'static> {
-    fn from(error: ApiError) -> Self {
-        Box::new(error.0)
-    }
-}
+impl StdError for ApiError {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn error_conversion_preserves_the_message() {
-        let error = ApiError::from(std::io::Error::other("failure"));
-        assert_eq!(error, ApiError::msg("failure"));
+    fn error_keeps_its_kind_and_displays_only_the_message() {
+        let error = ApiError::new(ApiErrorKind::InvalidState, std::io::Error::other("failure"));
+        assert_eq!(error.kind(), ApiErrorKind::InvalidState);
+        assert_eq!(error.message(), "failure");
         assert_eq!(error.to_string(), "failure");
         let boxed: Box<dyn StdError + Send + Sync> = error.into();
         assert_eq!(boxed.to_string(), "failure");
@@ -105,25 +76,32 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn error_wire_format_is_transparent() {
-        let error = ApiError::msg("failure");
-        let value = serde_json::json!({ "error": "failure" });
+    fn error_wire_format_carries_kind_and_message() {
+        let error = ApiError::new(ApiErrorKind::ShuttingDown, "failure");
+        let value = serde_json::json!({ "kind": "shutting_down", "error": "failure" });
         assert_eq!(serde_json::to_value(&error).unwrap(), value);
         assert_eq!(serde_json::from_value::<ApiError>(value).unwrap(), error);
-        assert!(serde_json::from_value::<ApiError>(serde_json::json!({})).is_err());
-        assert!(serde_json::from_value::<ApiError>(serde_json::json!({ "error": 1 })).is_err());
+        for invalid in [
+            serde_json::json!({ "error": "failure" }),
+            serde_json::json!({ "kind": "unknown", "error": "failure" }),
+            serde_json::json!({ "kind": "internal", "error": 1 }),
+        ] {
+            assert!(serde_json::from_value::<ApiError>(invalid).is_err());
+        }
     }
 
     #[cfg(feature = "schema")]
     #[test]
-    fn error_schema_preserves_the_message_shape() {
+    fn error_schema_requires_kind_and_message() {
         let schema = schemars::schema_for!(ApiError).to_value();
-        let reference = schema["$ref"].as_str().unwrap();
-        let message = schema
-            .pointer(reference.strip_prefix('#').unwrap())
-            .unwrap();
-        assert_eq!(message["type"], "object");
-        assert_eq!(message["properties"]["error"]["type"], "string");
-        assert_eq!(message["required"], serde_json::json!(["error"]));
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["error"]["type"], "string");
+        let required: std::collections::BTreeSet<_> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(required, ["error", "kind"].into());
     }
 }

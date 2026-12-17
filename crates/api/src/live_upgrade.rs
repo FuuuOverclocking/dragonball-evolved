@@ -1,7 +1,7 @@
 use std::os::fd::OwnedFd;
 
 use crate::helpers::fd::{Fds, MergeFd, SplitFd};
-use crate::{ApiError, ApiResult};
+use crate::{ApiError, ApiErrorKind, ApiResult};
 
 #[api_macros::api_type]
 #[derive(Debug)]
@@ -19,7 +19,7 @@ impl SplitFd for LiveUpgradeState {
         let fd = self
             .test_fd
             .take()
-            .ok_or_else(|| ApiError::msg("test_fd is not bound"))?;
+            .ok_or_else(|| ApiError::new(ApiErrorKind::Internal, "test_fd is not bound"))?;
         Ok(vec![fd])
     }
 }
@@ -27,17 +27,23 @@ impl SplitFd for LiveUpgradeState {
 impl MergeFd for LiveUpgradeState {
     fn merge_fd(&mut self, fds: &mut [Option<OwnedFd>]) -> ApiResult<()> {
         if self.test_fd.is_some() {
-            return Err(ApiError::msg("test_fd is already bound"));
+            return Err(ApiError::new(
+                ApiErrorKind::InvalidArgument,
+                "test_fd is already bound",
+            ));
         }
         if fds.len() != 1 {
-            return Err(ApiError::msg(format!(
-                "expected 1 fd for LiveUpgradeState, got {}",
-                fds.len()
-            )));
+            return Err(ApiError::new(
+                ApiErrorKind::InvalidArgument,
+                format!("expected 1 fd for LiveUpgradeState, got {}", fds.len()),
+            ));
         }
-        let fd = fds[0]
-            .take()
-            .ok_or_else(|| ApiError::msg("fd at index 0 was already consumed"))?;
+        let fd = fds[0].take().ok_or_else(|| {
+            ApiError::new(
+                ApiErrorKind::InvalidArgument,
+                "fd at index 0 was already consumed",
+            )
+        })?;
         self.test_fd = Some(fd);
         Ok(())
     }
@@ -64,7 +70,7 @@ mod tests {
         assert!(state.test_fd.is_none());
         assert_eq!(
             state.split_fd().unwrap_err(),
-            ApiError::msg("test_fd is not bound")
+            ApiError::new(ApiErrorKind::Internal, "test_fd is not bound")
         );
 
         let mut slots: Vec<_> = fds.into_iter().map(Some).collect();
@@ -82,19 +88,28 @@ mod tests {
         let mut state = LiveUpgradeState { test_fd: None };
         assert_eq!(
             state.merge_fd(&mut []).unwrap_err(),
-            ApiError::msg("expected 1 fd for LiveUpgradeState, got 0")
+            ApiError::new(
+                ApiErrorKind::InvalidArgument,
+                "expected 1 fd for LiveUpgradeState, got 0"
+            )
         );
         let (socket, _peer) = UnixStream::pair().unwrap();
         let raw_fd = socket.as_raw_fd();
         let mut slots = [Some(socket.into()), None];
         assert_eq!(
             state.merge_fd(&mut slots).unwrap_err(),
-            ApiError::msg("expected 1 fd for LiveUpgradeState, got 2")
+            ApiError::new(
+                ApiErrorKind::InvalidArgument,
+                "expected 1 fd for LiveUpgradeState, got 2"
+            )
         );
         assert_eq!(slots[0].as_ref().unwrap().as_raw_fd(), raw_fd);
         assert_eq!(
             state.merge_fd(&mut [None]).unwrap_err(),
-            ApiError::msg("fd at index 0 was already consumed")
+            ApiError::new(
+                ApiErrorKind::InvalidArgument,
+                "fd at index 0 was already consumed"
+            )
         );
         assert!(state.test_fd.is_none());
     }
@@ -111,7 +126,7 @@ mod tests {
         let mut slots = [Some(second.into())];
         assert_eq!(
             state.merge_fd(&mut slots).unwrap_err(),
-            ApiError::msg("test_fd is already bound")
+            ApiError::new(ApiErrorKind::InvalidArgument, "test_fd is already bound")
         );
         assert_eq!(state.test_fd.as_ref().unwrap().as_raw_fd(), first_fd);
         assert_eq!(slots[0].as_ref().unwrap().as_raw_fd(), second_fd);

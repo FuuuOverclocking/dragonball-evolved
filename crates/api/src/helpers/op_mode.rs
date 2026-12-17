@@ -1,5 +1,5 @@
 #[cfg(feature = "request")]
-use crate::helpers::reply::Reply;
+use crate::helpers::reply::ReplyToken;
 
 pub trait OpMode {
     type Reply<T>;
@@ -10,7 +10,7 @@ pub struct Request;
 
 #[cfg(feature = "request")]
 impl OpMode for Request {
-    type Reply<T> = Reply<T>;
+    type Reply<T> = ReplyToken<T>;
 }
 
 pub struct Command;

@@ -13,8 +13,8 @@ use api_macros::define_schema;
 
 use crate::helpers::op_mode;
 #[cfg(feature = "request")]
-pub use crate::helpers::reply::Reply;
-pub use crate::helpers::result::{ApiError, ApiResult};
+pub use crate::helpers::reply::ReplyToken;
+pub use crate::helpers::result::{ApiError, ApiErrorKind, ApiResult};
 
 #[cfg(feature = "request")]
 pub type VmmRequest = VmmOp<op_mode::Request>;
@@ -39,7 +39,7 @@ define_schema! {
         lifecycle::ShutdownVmm -> ApiResult<()> {
             route: POST /v1/shutdown-vmm;
         }
-        instance_info::GetInstanceInfo -> instance_info::InstanceInfo {
+        instance_info::GetInstanceInfo -> ApiResult<instance_info::InstanceInfo> {
             route: GET /v1/;
         }
         logger::UpdateLogger -> ApiResult<()> {
