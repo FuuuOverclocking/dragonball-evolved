@@ -171,12 +171,17 @@ fn api_starts_and_powers_off_a_vm() {
     assert_eq!(state(&sock), "configuring");
     let (status, error) = api(&sock, "POST", "/v1/start-vm", None);
     assert_eq!((status, &error["kind"]), (409, &json!("invalid_state")));
-    let (status, error) = api(&sock, "PUT", "/v1/cpus", Some(json!(255)));
-    assert_eq!((status, &error["kind"]), (400, &json!("invalid_argument")));
 
+    // Edits are only recorded; the draft is checked when the VM starts, and a failed start
+    // leaves it editable.
     let boot = json!({ "kernel": kernel, "cmdline": IDLE_CMDLINE });
-    assert_eq!(api(&sock, "PUT", "/v1/cpus", Some(json!(2))).0, 200);
     assert_eq!(api(&sock, "PUT", "/v1/boot", Some(boot)).0, 200);
+    assert_eq!(api(&sock, "PUT", "/v1/cpus", Some(json!(255))).0, 200);
+    let (status, error) = api(&sock, "POST", "/v1/start-vm", None);
+    assert_eq!((status, &error["kind"]), (400, &json!("invalid_argument")));
+    assert_eq!(state(&sock), "configuring");
+
+    assert_eq!(api(&sock, "PUT", "/v1/cpus", Some(json!(2))).0, 200);
     assert_eq!(api(&sock, "POST", "/v1/start-vm", None).0, 200);
     vmm.wait_for_console("smp: Brought up 1 node, 2 CPUs");
     assert_eq!(state(&sock), "running");

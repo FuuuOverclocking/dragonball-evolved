@@ -1,5 +1,6 @@
 mod arch;
 mod devices;
+mod host;
 #[allow(
     dead_code,
     reason = "snapshot and memory hotplug KVM wrappers are not wired in yet"
@@ -25,8 +26,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result};
-use memory::host_page_size;
 
+use crate::host::HostCapabilities;
 use crate::kvm::KickSignal;
 pub use crate::kvm::KvmContext;
 pub use crate::lifecycle::{HostSignal, VmmExit};
@@ -40,7 +41,7 @@ pub fn start(ctx: ProcessContext) -> Result<(VmmClient, SignalForwarder)> {
     let shell = Shell {
         ctx,
         kick,
-        page: host_page_size(),
+        host: HostCapabilities::probe(),
     };
     let (server, tx, signals) = vmm_server::channels();
 

@@ -273,17 +273,19 @@ fn teardown(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::num::NonZeroU8;
     use std::time::{Duration, Instant};
+
+    use api::boot::BootConfig;
 
     use super::{Progress, RunningMachine};
     use crate::arch::x86_64::pvh::tests::guest_kernel;
     use crate::devices::serial::testing::CaptureConsole;
+    use crate::host::HostCapabilities;
     use crate::kvm::{KickSignal, KvmContext};
     use crate::lifecycle::{
         ExitFacts, GuestExitEvent, HostStopTrigger, StopCause, derive_exit_code,
     };
-    use crate::machine::{MachineConfig, build_pvh_machine};
+    use crate::machine::{MachineSpec, MachineSpecDraft, build_pvh_machine};
 
     async fn run_to_exit(mut progress: Progress) -> ExitFacts {
         loop {
@@ -297,11 +299,10 @@ mod tests {
         }
     }
 
-    const MIB: u64 = 1 << 20;
-    const GUEST_RAM_SIZE: u64 = 256 * MIB;
+    const GUEST_MEMORY_MIB: u32 = 256;
 
     fn run_kernel(
-        vcpu_count: NonZeroU8,
+        cpus: u32,
         pre_stop: Option<HostStopTrigger>,
     ) -> Option<(ExitFacts, Vec<u8>, Duration)> {
         let Some(kernel) = guest_kernel() else {
@@ -310,14 +311,20 @@ mod tests {
         };
 
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
-        let config = MachineConfig {
-            vcpu_count,
-            mem_size: GUEST_RAM_SIZE,
-            kernel: &kernel,
-            cmdline: "console=ttyS0 reboot=k panic=-1",
+        let host = HostCapabilities::probe();
+        let draft = MachineSpecDraft {
+            cpus: Some(cpus),
+            memory_mib: Some(GUEST_MEMORY_MIB),
+            boot: Some(BootConfig {
+                kernel,
+                cmdline: Some("console=ttyS0 reboot=k panic=-1".into()),
+                initrd: None,
+            }),
+            ..Default::default()
         };
+        let spec = MachineSpec::from_draft(&draft, &host).unwrap();
         let console = CaptureConsole::default();
-        let machine = build_pvh_machine(&ctx, &config, Box::new(console.clone())).unwrap();
+        let machine = build_pvh_machine(&ctx, &host, &spec, Box::new(console.clone())).unwrap();
         let signal = KickSignal::install().unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -342,7 +349,7 @@ mod tests {
 
     #[test]
     fn guest_reboot_converges_to_all_exited() {
-        let Some((facts, output, elapsed)) = run_kernel(NonZeroU8::MIN, None) else {
+        let Some((facts, output, elapsed)) = run_kernel(1, None) else {
             return;
         };
         let console = String::from_utf8_lossy(&output);
@@ -373,7 +380,7 @@ mod tests {
 
     #[test]
     fn smp_guest_reboot_converges_to_all_exited() {
-        let Some((facts, output, elapsed)) = run_kernel(NonZeroU8::new(4).unwrap(), None) else {
+        let Some((facts, output, elapsed)) = run_kernel(4, None) else {
             return;
         };
         let console = String::from_utf8_lossy(&output);
@@ -410,8 +417,7 @@ mod tests {
 
     #[test]
     fn host_shutdown_converges_to_all_exited() {
-        let Some((facts, _, _)) = run_kernel(NonZeroU8::MIN, Some(HostStopTrigger::ShutdownVmm))
-        else {
+        let Some((facts, _, _)) = run_kernel(1, Some(HostStopTrigger::ShutdownVmm)) else {
             return;
         };
         assert_eq!(

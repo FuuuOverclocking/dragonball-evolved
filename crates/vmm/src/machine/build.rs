@@ -1,13 +1,9 @@
 //! PVH guest machine assembly from pure layout/CPU builders and KVM/memory shells.
 
 use std::io::{self, Write};
-use std::num::NonZeroU8;
-use std::path::Path;
 
 use kvm_bindings::Msrs;
-use memory::{
-    AdapterError, HostMemory, ShellError, boot_guest_memory, host_page_size, project_memslots,
-};
+use memory::{AdapterError, HostMemory, ShellError, boot_guest_memory, project_memslots};
 use primitive::{MemslotId, VcpuId};
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -19,7 +15,9 @@ use crate::arch::x86_64::cpu::{
 use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
 use crate::arch::x86_64::pvh::{BootError, load_pvh_kernel};
 use crate::devices::serial::{COM1_GSI, SerialPort};
+use crate::host::HostCapabilities;
 use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};
+use crate::machine::MachineSpec;
 
 /// Assembled guest machine owning its vCPUs, serial console, KVM VM, and host backing memory.
 ///
@@ -31,14 +29,6 @@ pub(crate) struct Machine {
     pub serial: SerialPort,
     pub vm: KvmVm,
     pub host: HostMemory,
-}
-
-/// Parameters required to assemble a PVH guest machine.
-pub(crate) struct MachineConfig<'a> {
-    pub vcpu_count: NonZeroU8,
-    pub mem_size: u64,
-    pub kernel: &'a Path,
-    pub cmdline: &'a str,
 }
 
 /// Errors returned while assembling a PVH guest machine.
@@ -70,22 +60,23 @@ pub(crate) enum BuildError {
     MsrsIncomplete { expected: usize, written: usize },
 }
 
-/// Assembles a ready-to-run PVH guest machine with `config.vcpu_count` vCPUs.
+/// Assembles a ready-to-run PVH guest machine described by `spec` on a host with `caps`.
 ///
 /// vCPU 0 (the BSP) is created first and initialized for 32-bit protected-mode PVH entry;
 /// secondary vCPUs (APs) receive CPUID, boot MSRs, and LAPIC configuration while staying in KVM's
 /// wait-for-SIPI state until the guest brings them up via INIT-SIPI through the in-kernel LAPIC.
 pub(crate) fn build_pvh_machine(
     ctx: &KvmContext,
-    config: &MachineConfig<'_>,
+    caps: &HostCapabilities,
+    spec: &MachineSpec,
     console: Box<dyn Write + Send>,
 ) -> Result<Machine, BuildError> {
     // Validate RAM layout and ACPI/vCPU count before allocating host memory or opening a KVM VM.
-    let map = plan_guest_ram(config.mem_size, host_page_size())?;
-    let acpi = build_acpi_tables(config.vcpu_count)?;
+    let map = plan_guest_ram(spec.mem_size(), caps.page_size)?;
+    let acpi = build_acpi_tables(spec.vcpu_count())?;
 
     // Declare `host` before `vm` so an early error return still drops `vm` before `host`.
-    let mut host = HostMemory::new(config.mem_size)?;
+    let mut host = HostMemory::new(spec.mem_size())?;
     host.realize(&map)?;
 
     let vm = KvmVm::create(ctx)?;
@@ -111,13 +102,13 @@ pub(crate) fn build_pvh_machine(
     // been created or entered `KVM_RUN` yet.
     let boot_mem = unsafe { boot_guest_memory(&host, &map) }?;
     write_acpi_tables(&boot_mem, &acpi).map_err(BuildError::WriteAcpi)?;
-    let boot = load_pvh_kernel(&boot_mem, &map, config.kernel, config.cmdline, acpi.rsdp)?;
+    let boot = load_pvh_kernel(&boot_mem, &map, spec.kernel(), spec.cmdline(), acpi.rsdp)?;
     write_boot_gdt(&boot_mem)?;
     drop(boot_mem);
 
     let msr_entries = boot_msrs();
     let msrs = Msrs::from_entries(&msr_entries)?;
-    let total_vcpus = config.vcpu_count.get();
+    let total_vcpus = spec.vcpu_count().get();
     let mut vcpus = Vec::with_capacity(usize::from(total_vcpus));
 
     // vCPU 0 must be created first because KVM treats index 0 as the reset BSP.

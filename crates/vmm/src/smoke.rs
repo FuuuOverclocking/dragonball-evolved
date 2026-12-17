@@ -1,18 +1,19 @@
 //! End-to-end single-vCPU PVH boot smoke test against a real Linux kernel image.
 
-use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use api::boot::BootConfig;
+
 use crate::arch::x86_64::pvh::tests::guest_kernel;
 use crate::devices::serial::com1_offset;
 use crate::devices::serial::testing::CaptureConsole;
+use crate::host::HostCapabilities;
 use crate::kvm::{KickSignal, KvmContext, VcpuExit};
-use crate::machine::{Machine, MachineConfig, build_pvh_machine};
+use crate::machine::{Machine, MachineSpec, MachineSpecDraft, build_pvh_machine};
 
-const MIB: u64 = 1 << 20;
-const GUEST_RAM_SIZE: u64 = 256 * MIB;
+const GUEST_MEMORY_MIB: u32 = 256;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 const BANNER_MARKER: &[u8] = b"Linux version";
 const FAILURE_TAIL_BYTES: usize = 2048;
@@ -51,12 +52,17 @@ fn boots_pvh_kernel_to_serial_banner() {
     };
 
     let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
-    let config = MachineConfig {
-        vcpu_count: NonZeroU8::MIN,
-        mem_size: GUEST_RAM_SIZE,
-        kernel: &kernel,
-        cmdline: "console=ttyS0 earlyprintk=ttyS0 panic=-1",
+    let host = HostCapabilities::probe();
+    let draft = MachineSpecDraft {
+        memory_mib: Some(GUEST_MEMORY_MIB),
+        boot: Some(BootConfig {
+            kernel,
+            cmdline: Some("console=ttyS0 earlyprintk=ttyS0 panic=-1".into()),
+            initrd: None,
+        }),
+        ..Default::default()
     };
+    let spec = MachineSpec::from_draft(&draft, &host).unwrap();
 
     // Bind `host` first, then `vm`, then `serial`/`vcpus` so teardown strictly drops
     // `bound` -> `serial` -> `vm` -> `host`, even on panic unwind.
@@ -66,7 +72,7 @@ fn boots_pvh_kernel_to_serial_banner() {
         vm,
         mut serial,
         mut vcpus,
-    } = build_pvh_machine(&ctx, &config, Box::new(console.clone())).unwrap();
+    } = build_pvh_machine(&ctx, &host, &spec, Box::new(console.clone())).unwrap();
     let vcpu = vcpus.pop().unwrap();
 
     let signal = KickSignal::install().unwrap();

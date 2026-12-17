@@ -16,13 +16,14 @@ use api::logger::UpdateLogger;
 use api::machine::{SetConsole, SetCpus, SetMemoryMib};
 use api::{ApiError, ApiErrorKind, ApiResult, ReplyToken, VmmOp, VmmRequest};
 use logger::{info_unlimited, warn_unlimited};
-use primitive::Pow2;
 
 use crate::ProcessContext;
+use crate::host::HostCapabilities;
 use crate::kvm::KickSignal;
 use crate::lifecycle::{ExitFacts, HostSignal, HostStopTrigger, StopCause, VmmExit};
 use crate::machine::{
-    BuildError, MachineEvent, Progress, RunningMachine, VmConfig, build_pvh_machine,
+    BuildError, MachineEvent, MachineSpec, MachineSpecDraft, Progress, RunningMachine,
+    build_pvh_machine,
 };
 use crate::vmm_server::VmmServer;
 
@@ -33,7 +34,7 @@ const STOPPING_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct Shell {
     pub ctx: ProcessContext,
     pub kick: KickSignal,
-    pub page: Pow2,
+    pub host: HostCapabilities,
 }
 
 /// What the VMM process holds.
@@ -43,7 +44,7 @@ pub(crate) struct Shell {
 )]
 enum Vmm {
     /// No VM yet; configuration edits are accepted.
-    Configuring(VmConfig),
+    Configuring(MachineSpecDraft),
     /// Owns a launched machine, running or, once a stop cause arrived, stopping.
     Owned(RunningMachine),
 }
@@ -69,7 +70,7 @@ enum Input {
 
 /// Runs the VMM until it exits, then answers the requests still queued.
 pub(crate) async fn run(mut server: VmmServer, shell: Shell) -> VmmExit {
-    let mut vmm = Vmm::Configuring(VmConfig::default());
+    let mut vmm = Vmm::Configuring(MachineSpecDraft::default());
     let mut requests_open = true;
     let mut signals_open = true;
     let facts = loop {
@@ -171,15 +172,15 @@ fn on_request(vmm: Vmm, request: VmmRequest, shell: &Shell) -> ControlFlow<ExitF
             reply.send(result);
             ControlFlow::Continue(vmm)
         }
-        VmmOp::SetCpus(SetCpus(cpus), reply) => edit(vmm, reply, |c| c.with_cpus(cpus)),
+        VmmOp::SetCpus(SetCpus(cpus), reply) => edit(vmm, reply, |d| d.cpus = Some(cpus)),
         VmmOp::SetMemoryMib(SetMemoryMib(mib), reply) => {
-            edit(vmm, reply, |c| c.with_memory_mib(mib, shell.page))
+            edit(vmm, reply, |d| d.memory_mib = Some(mib))
         }
         VmmOp::SetConsole(SetConsole(console), reply) => {
-            edit(vmm, reply, |c| c.with_console(&console))
+            edit(vmm, reply, |d| d.console = Some(console))
         }
-        VmmOp::SetBoot(boot, reply) => edit(vmm, reply, |c| c.with_boot(boot.0)),
-        VmmOp::AddDisk(disk, reply) => edit(vmm, reply, |c| c.with_disk(&disk.0)),
+        VmmOp::SetBoot(boot, reply) => edit(vmm, reply, |d| d.boot = Some(boot.0)),
+        VmmOp::AddDisk(disk, reply) => edit(vmm, reply, |d| d.disks.push(disk.0)),
         VmmOp::BuildVm(_, reply) => {
             reply.reject(unsupported(
                 "building without starting is not supported yet",
@@ -227,23 +228,20 @@ fn not_now(vmm: &Vmm, message: &str) -> ApiError {
     ApiError::new(kind, message)
 }
 
-/// Applies a configuration edit; a rejected edit keeps the current configuration.
+/// Records a configuration edit in the draft; the draft is checked only when the VM starts.
+///
+/// The draft is owned by `vmm` alone, so editing it in place is the same as replacing it.
 fn edit(
     vmm: Vmm,
     reply: ReplyToken<ApiResult<()>>,
-    apply: impl FnOnce(&VmConfig) -> ApiResult<VmConfig>,
+    apply: impl FnOnce(&mut MachineSpecDraft),
 ) -> ControlFlow<ExitFacts, Vmm> {
     match vmm {
-        Vmm::Configuring(config) => match apply(&config) {
-            Ok(next) => {
-                reply.send(Ok(()));
-                ControlFlow::Continue(Vmm::Configuring(next))
-            }
-            Err(error) => {
-                reply.reject(error);
-                ControlFlow::Continue(Vmm::Configuring(config))
-            }
-        },
+        Vmm::Configuring(mut draft) => {
+            apply(&mut draft);
+            reply.send(Ok(()));
+            ControlFlow::Continue(Vmm::Configuring(draft))
+        }
         vmm => {
             reply.reject(not_now(
                 &vmm,
@@ -255,14 +253,14 @@ fn edit(
 }
 
 fn start(vmm: Vmm, reply: ReplyToken<ApiResult<()>>, shell: &Shell) -> ControlFlow<ExitFacts, Vmm> {
-    let config = match vmm {
-        Vmm::Configuring(config) => config,
+    let draft = match vmm {
+        Vmm::Configuring(draft) => draft,
         vmm => {
             reply.reject(not_now(&vmm, "the VM has already started"));
             return ControlFlow::Continue(vmm);
         }
     };
-    match launch(&config, shell) {
+    match launch(&draft, shell) {
         Ok(Progress::Running(machine)) => {
             reply.send(Ok(()));
             ControlFlow::Continue(Vmm::Owned(machine))
@@ -277,15 +275,16 @@ fn start(vmm: Vmm, reply: ReplyToken<ApiResult<()>>, shell: &Shell) -> ControlFl
         Err(error) => {
             warn_unlimited!("Failed to start the VM: {error}");
             reply.reject(error);
-            ControlFlow::Continue(Vmm::Configuring(config))
+            ControlFlow::Continue(Vmm::Configuring(draft))
         }
     }
 }
 
-fn launch(config: &VmConfig, shell: &Shell) -> ApiResult<Progress> {
-    let machine_config = config.machine()?;
-    let machine = build_pvh_machine(&shell.ctx.kvm_ctx, &machine_config, Box::new(io::stdout()))
-        .map_err(|error| {
+fn launch(draft: &MachineSpecDraft, shell: &Shell) -> ApiResult<Progress> {
+    let spec = MachineSpec::from_draft(draft, &shell.host)?;
+    let console = Box::new(io::stdout());
+    let machine =
+        build_pvh_machine(&shell.ctx.kvm_ctx, &shell.host, &spec, console).map_err(|error| {
             let kind = match error {
                 BuildError::BootKernel(_) => ApiErrorKind::InvalidArgument,
                 _ => ApiErrorKind::Internal,
@@ -294,8 +293,8 @@ fn launch(config: &VmConfig, shell: &Shell) -> ApiResult<Progress> {
         })?;
     info_unlimited!(
         "Starting the VM with {} vCPUs and {} MiB of memory",
-        machine_config.vcpu_count,
-        machine_config.mem_size >> 20
+        spec.vcpu_count(),
+        spec.mem_size() >> 20
     );
     Ok(RunningMachine::start(machine, shell.kick, STOPPING_TIMEOUT))
 }
