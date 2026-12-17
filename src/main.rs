@@ -1,31 +1,40 @@
 use std::mem;
+use std::process::ExitCode;
 
-use anyhow::{Context, Ok, Result};
+use anyhow::{Context, Result};
 use dragonball_evolved::cli::ParsedConfig;
 use dragonball_evolved::init::ShutdownSignals;
 use dragonball_evolved::{VERSION, VERSION_LONG, api_server, cli, cmds, init};
 use logger::{error_unlimited, info_unlimited};
-use vmm::{KvmContext, ProcessContext};
+use vmm::{KvmContext, ProcessContext, VmmExit};
 
 #[tokio::main(flavor = "local")]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let (cfg, subcommand) = cli::parse().context("parse config from cli")?;
 
     // Run subcommands that do not require starting a VMM.
     if let Some(cmd) = subcommand {
-        return cmds::run_subcommand(cmd).await;
+        cmds::run_subcommand(cmd).await?;
+        return Ok(ExitCode::SUCCESS);
     }
     // Setup process environment, including signal handling, logging, etc.
     let (_flush_guard, shutdown_signals) = init::init(&cfg).context("init vmm environment")?;
 
     info_unlimited!("Dragonball starting, version = {VERSION_LONG}, config = {cfg:?}");
-    start(cfg, shutdown_signals)
+    let exit = start(cfg, shutdown_signals)
         .await
-        .inspect(|_| info_unlimited!("Dragonball exited cleanly"))
-        .inspect_err(|e| error_unlimited!("Dragonball exited with error: {e:?}"))
+        .inspect_err(|e| error_unlimited!("Dragonball exited with error: {e:?}"))?;
+    match exit.code() {
+        0 => info_unlimited!("Dragonball exited cleanly"),
+        code => error_unlimited!("Dragonball exited with code {code}: {exit:?}"),
+    }
+    Ok(ExitCode::from(exit.code()))
 }
 
-async fn start(mut cfg: api::config::Config, mut shutdown_signals: ShutdownSignals) -> Result<()> {
+async fn start(
+    mut cfg: api::config::Config,
+    mut shutdown_signals: ShutdownSignals,
+) -> Result<VmmExit> {
     // Spawn a thread to run the VMM.
     let (vmm_client, signal_forwarder) =
         vmm::start(make_process_ctx(&cfg)?).context("start vmm")?;
@@ -45,23 +54,22 @@ async fn start(mut cfg: api::config::Config, mut shutdown_signals: ShutdownSigna
             let srv = api_server::start(sock, vmm_client.clone()).context("start api server")?;
             api_server = Some(srv);
         }
-        Ok(())
+        anyhow::Ok(())
     };
     if let Err(e) = setup.await {
-        error_unlimited!("VMM setup failed, exiting.. Error: {e:?}");
-
         vmm_client.send_cmd(api::lifecycle::ShutdownVmm).ok();
-        return vmm_client
+        vmm_client
             .join_vmm_thread_async()
             .await
-            .expect("Failed to join vmm thread");
+            .context("join vmm thread")?;
+        return Err(e.context("set up the VMM"));
     }
 
     // Wait for the VMM thread to finish.
-    let exit_status = vmm_client
+    let exit = vmm_client
         .join_vmm_thread_async()
         .await
-        .expect("Failed to join VMM thread");
+        .context("join vmm thread")?;
 
     // Gracefully shutdown the API server if it was started.
     if let Some(api_server) = api_server
@@ -70,7 +78,7 @@ async fn start(mut cfg: api::config::Config, mut shutdown_signals: ShutdownSigna
         error_unlimited!("Error during API server graceful shutdown: {e}");
     }
 
-    exit_status
+    Ok(exit)
 }
 
 fn make_process_ctx(cfg: &api::config::Config) -> Result<ProcessContext> {

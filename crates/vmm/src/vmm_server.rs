@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use api::{ApiError, ApiErrorKind, RawVmmOp, VmmRequest};
 use tokio::sync::{mpsc, watch};
 
-use crate::VmmExitStatus;
+use crate::VmmExit;
 use crate::lifecycle::HostSignal;
 
 /// Requests that may wait in the queue to `vmm-main`; a full queue rejects new requests instead of
@@ -62,12 +62,12 @@ impl From<SendError> for ApiError {
 /// Cloneable VMM request sender; clones share a single-use join handle and keep the request channel open.
 #[derive(Clone)]
 pub struct VmmClient {
-    pub(crate) thread_handle: Arc<Mutex<Option<thread::JoinHandle<VmmExitStatus>>>>,
+    pub(crate) thread_handle: Arc<Mutex<Option<thread::JoinHandle<VmmExit>>>>,
     pub(crate) tx: mpsc::Sender<VmmRequest>,
 }
 
 impl VmmClient {
-    pub async fn join_vmm_thread_async(&self) -> Result<VmmExitStatus> {
+    pub async fn join_vmm_thread_async(&self) -> Result<VmmExit> {
         let handle = self
             .thread_handle
             .lock()

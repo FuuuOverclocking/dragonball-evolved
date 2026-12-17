@@ -3,10 +3,8 @@ mod thread;
 
 use primitive::{Gpa, PioPort, VcpuId};
 
-#[allow(unused_imports, reason = "wired into vmm_main in upcoming work")]
-pub(crate) use self::run_target::{RunTarget, RunTargetReader, RunTargetWriter, run_target_slot};
-#[allow(unused_imports, reason = "wired into vmm_main in upcoming work")]
-pub(crate) use self::thread::{spawn_vcpu, stop_cause};
+pub(crate) use self::run_target::{RunTargetWriter, run_target_slot};
+pub(crate) use self::thread::spawn_vcpu;
 use crate::kvm::VcpuKicker;
 use crate::lifecycle::StopCause;
 

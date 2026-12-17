@@ -1,39 +1,52 @@
-#[allow(dead_code, reason = "wired into machine/ and vcpu/ in upcoming work")]
 mod arch;
-#[allow(dead_code, reason = "wired into machine/ and vcpu/ in upcoming work")]
 mod devices;
-#[allow(dead_code, reason = "wired into machine/ and vcpu/ in upcoming work")]
+#[allow(
+    dead_code,
+    reason = "snapshot and memory hotplug KVM wrappers are not wired in yet"
+)]
 mod kvm;
-#[allow(dead_code, reason = "wired into vmm_main in upcoming work")]
+#[allow(
+    dead_code,
+    reason = "some accessors are only exercised by tests so far"
+)]
 mod lifecycle;
-#[allow(dead_code, reason = "wired into vmm_main in upcoming work")]
 mod machine;
 #[cfg(test)]
 mod memlab;
 mod process_ctx;
 #[cfg(test)]
 mod smoke;
-#[allow(dead_code, reason = "wired into vmm_main in upcoming work")]
+#[allow(dead_code, reason = "some report fields are only read by tests so far")]
 mod vcpu;
+mod vmm_main;
 mod vmm_server;
 
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result};
+use memory::host_page_size;
 
+use crate::kvm::KickSignal;
 pub use crate::kvm::KvmContext;
-pub use crate::lifecycle::{HostSignal, VmmExitStatus};
+pub use crate::lifecycle::{HostSignal, VmmExit};
 pub use crate::process_ctx::ProcessContext;
+use crate::vmm_main::Shell;
 use crate::vmm_server::VmmServer;
 pub use crate::vmm_server::{SendError, SignalForwarder, VmmClient};
 
 pub fn start(ctx: ProcessContext) -> Result<(VmmClient, SignalForwarder)> {
+    let kick = KickSignal::install().context("install vCPU kick signal handler")?;
+    let shell = Shell {
+        ctx,
+        kick,
+        page: host_page_size(),
+    };
     let (server, tx, signals) = vmm_server::channels();
 
     let thread_handle = thread::Builder::new()
         .name("vmm-main".into())
-        .spawn(move || vmm_main(server, ctx))
+        .spawn(move || run_vmm_thread(server, shell))
         .context("spawn vmm-main thread")?;
 
     let client = VmmClient {
@@ -44,6 +57,6 @@ pub fn start(ctx: ProcessContext) -> Result<(VmmClient, SignalForwarder)> {
 }
 
 #[tokio::main(flavor = "local")]
-async fn vmm_main(mut server: VmmServer, ctx: ProcessContext) -> VmmExitStatus {
-    todo!()
+async fn run_vmm_thread(server: VmmServer, shell: Shell) -> VmmExit {
+    vmm_main::run(server, shell).await
 }

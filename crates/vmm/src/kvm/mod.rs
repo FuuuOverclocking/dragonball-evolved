@@ -15,25 +15,11 @@ mod vcpu;
 mod vm;
 
 pub use self::context::KvmContext;
-#[allow(
-    unused_imports,
-    reason = "wired into machine/ and vcpu/ in upcoming work"
-)]
-pub(crate) use self::error::{KvmError, KvmOp};
-#[allow(
-    unused_imports,
-    reason = "wired into machine/ and vcpu/ in upcoming work"
-)]
-pub(crate) use self::kick::{BoundVcpu, KickError, KickSignal, VcpuKicker};
+pub(crate) use self::error::KvmError;
+pub(crate) use self::kick::{KickSignal, VcpuKicker};
 #[cfg(test)]
 pub(crate) use self::vcpu::tests::setup_real_mode_vcpu;
-#[allow(
-    unused_imports,
-    reason = "wired into machine/ and vcpu/ in upcoming work"
-)]
 pub(crate) use self::vcpu::{KvmVcpu, VcpuExit};
-#[allow(
-    unused_imports,
-    reason = "wired into machine/ and vcpu/ in upcoming work"
-)]
-pub(crate) use self::vm::{IrqchipReady, KvmVm, MemslotFlags, NoIrqchip};
+#[cfg(test)]
+pub(crate) use self::vm::NoIrqchip;
+pub(crate) use self::vm::{KvmVm, MemslotFlags};
