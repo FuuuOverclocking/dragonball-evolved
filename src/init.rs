@@ -1,6 +1,6 @@
 use std::backtrace::Backtrace;
 use std::os::fd::RawFd;
-use std::{io, panic};
+use std::panic;
 
 use anyhow::{Context, Result};
 use api::config::Config;
@@ -9,7 +9,6 @@ use logger_backend::FlushGuard;
 use rustix::event::{self, EventfdFlags};
 use rustix::io::Errno;
 use rustix::process::{self, Resource};
-use vmm_sys_util::terminal::Terminal;
 
 use crate::signals::ShutdownSignals;
 
@@ -30,14 +29,6 @@ pub fn init(cfg: &Config) -> Result<(FlushGuard, ShutdownSignals)> {
     // has to happen before the first one, the log thread included.
     let shutdown_signals = ShutdownSignals::install()?;
 
-    // Setup logger. This also installs the crash log handlers.
-    let logger_config =
-        logger_backend::Config::from_api(cfg.dragonball.logger.clone(), cfg.dragonball.id.clone());
-    let flush_guard = logger_backend::init(logger_config).context("setup logger")?;
-
-    // Setup panic hook.
-    setup_panic_hook();
-
     // Let a writer that crosses RLIMIT_FSIZE see EFBIG and handle it as its own
     // fault, instead of the default action killing the whole VMM. Children
     // inherit this across `exec`, and `std::process::Command` only resets
@@ -46,16 +37,20 @@ pub fn init(cfg: &Config) -> Result<(FlushGuard, ShutdownSignals)> {
     // catchable signal.
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
 
+    // Setup logger. This also installs the crash log handlers.
+    let logger_config =
+        logger_backend::Config::from_api(cfg.dragonball.logger.clone(), cfg.dragonball.id.clone());
+    let flush_guard = logger_backend::init(logger_config).context("setup logger")?;
+
+    // Setup panic hook.
+    setup_panic_hook();
+
     Ok((flush_guard, shutdown_signals))
 }
 
 fn setup_panic_hook() {
     panic::set_hook(Box::new(move |info| {
         error_unlimited!("Panic occurred: {info}");
-
-        if let Err(e) = io::stdin().lock().set_canon_mode() {
-            error_unlimited!("Failed to reset stdin to canonical mode: {e}");
-        }
 
         let bt = Backtrace::force_capture();
         error_unlimited!("{bt}");

@@ -24,14 +24,15 @@
 use std::fs::File;
 use std::io::Read as _;
 use std::os::fd::{BorrowedFd, IntoRawFd as _};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::{mem, ptr, thread};
+use std::{io, mem, ptr, thread};
 
 use anyhow::{Context, Result};
 use logger::{error_unlimited, info_unlimited};
 use rustix::fs::OFlags;
 use rustix::pipe::PipeFlags;
-use vmm::{HostSignal, SignalForwarder};
+use vmm::{HostSignal, HostSignals, SignalForwarder};
 use vmm_sys_util::signal;
 
 const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
@@ -43,7 +44,8 @@ static PIPE: AtomicI32 = AtomicI32::new(-1);
 const RECORD: usize = 3 * size_of::<u32>();
 
 /// The handlers are installed and the signals blocked in the calling thread;
-/// [`ShutdownSignals::listen`] starts the one thread that takes them.
+/// [`ShutdownSignals::listen`] starts the one thread that takes them and hands
+/// back what the VMM reads them from.
 pub struct ShutdownSignals {
     pipe: File,
     set: libc::sigset_t,
@@ -82,24 +84,51 @@ impl ShutdownSignals {
     }
 
     /// Spawns the `signals` thread, which unblocks the signals for itself and
-    /// forwards each one it receives. Signals that arrived since
-    /// [`ShutdownSignals::install`] are pending and delivered right away.
-    pub fn listen(self, forwarder: SignalForwarder) -> Result<()> {
+    /// forwards each one it receives to the returned [`HostSignals`]. Signals
+    /// that arrived since [`ShutdownSignals::install`] are pending and
+    /// delivered right away.
+    pub fn listen(self) -> Result<HostSignals> {
+        let (forwarder, signals) = vmm::signal_channel();
         thread::Builder::new()
             .name("signals".into())
             .spawn(move || self.run(&forwarder))
             .context("spawn signals thread")?;
-        Ok(())
+        Ok(signals)
     }
 
     fn run(mut self, forwarder: &SignalForwarder) {
         // SAFETY: as in `install`.
         unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &self.set, ptr::null_mut()) };
 
-        let error = loop {
+        // This thread is the only one the signals can reach, so whether reading
+        // them fails or panics, it stays, and the next one takes its default
+        // action: the process never stops answering to them.
+        match panic::catch_unwind(AssertUnwindSafe(|| self.forward(forwarder))) {
+            // The write end is never closed, so this is unreachable in practice.
+            Ok(error) => error_unlimited!(
+                "Reading shutdown signals failed, restoring their default action: {error}"
+            ),
+            // The panic hook has already logged what happened.
+            Err(_) => error_unlimited!(
+                "Forwarding shutdown signals panicked, restoring their default action"
+            ),
+        }
+        for signo in SIGNALS {
+            // SAFETY: `SIG_DFL` installs no handler, and sigaction cannot fail
+            // for a catchable signal.
+            unsafe { libc::signal(signo, libc::SIG_DFL) };
+        }
+        loop {
+            thread::park();
+        }
+    }
+
+    /// Forwards every signal the handler records, until reading one fails.
+    fn forward(&mut self, forwarder: &SignalForwarder) -> io::Error {
+        loop {
             let mut record = [0u8; RECORD];
             if let Err(e) = self.pipe.read_exact(&mut record) {
-                break e;
+                return e;
             }
             let [signo, pid, uid] = decode(&record);
             let (signal, name) = match signo as libc::c_int {
@@ -110,22 +139,6 @@ impl ShutdownSignals {
             };
             info_unlimited!("Received {name} from pid {pid} (uid {uid}), shutting down");
             forwarder.forward(signal);
-        };
-
-        // The write end is never closed, so this is unreachable in practice.
-        // This thread is the only one the signals can reach, so it stays, and
-        // the next one takes its default action: the process never stops
-        // answering to them.
-        error_unlimited!(
-            "Reading shutdown signals failed, restoring their default action: {error}"
-        );
-        for signo in SIGNALS {
-            // SAFETY: `SIG_DFL` installs no handler, and sigaction cannot fail
-            // for a catchable signal.
-            unsafe { libc::signal(signo, libc::SIG_DFL) };
-        }
-        loop {
-            thread::park();
         }
     }
 }
@@ -146,7 +159,7 @@ fn install_handler(signo: libc::c_int, set: &libc::sigset_t) -> Result<()> {
     // SAFETY: `action` is fully initialised and `handler` has the signature
     // SA_SIGINFO asks for.
     if unsafe { libc::sigaction(signo, &action, ptr::null_mut()) } < 0 {
-        return Err(std::io::Error::last_os_error()).context("install shutdown signal handler");
+        return Err(io::Error::last_os_error()).context("install shutdown signal handler");
     }
     Ok(())
 }

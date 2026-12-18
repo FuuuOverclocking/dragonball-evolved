@@ -67,7 +67,7 @@ enum Input {
 }
 
 /// Runs the VMM until it exits, then answers the requests still queued.
-pub(crate) async fn run(mut server: VmmServer, shell: Shell) -> VmmExit {
+pub(crate) async fn run(mut server: VmmServer, mut shell: Shell) -> VmmExit {
     let mut vmm = Vmm::Configuring(MachineSpecDraft::default());
     let mut requests_open = true;
     let mut signals_open = true;
@@ -80,8 +80,8 @@ pub(crate) async fn run(mut server: VmmServer, shell: Shell) -> VmmExit {
                     Input::RequestsClosed
                 }
             },
-            changed = server.signals.changed(), if signals_open => match changed {
-                Ok(()) => Input::Signals(server.signals.borrow_and_update().clone()),
+            changed = shell.ctx.signals.0.changed(), if signals_open => match changed {
+                Ok(()) => Input::Signals(shell.ctx.signals.0.borrow_and_update().clone()),
                 Err(_) => {
                     signals_open = false;
                     continue;

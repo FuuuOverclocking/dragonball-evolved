@@ -14,25 +14,31 @@ use crate::lifecycle::HostSignal;
 /// blocking their senders.
 pub(crate) const REQUEST_QUEUE_CAPACITY: usize = 64;
 
-/// The vmm thread's ends of the request queue and of the shutdown signal channel.
+/// The vmm thread's end of the request queue.
 pub(crate) struct VmmServer {
     pub(crate) requests: mpsc::Receiver<VmmRequest>,
-    pub(crate) signals: watch::Receiver<BTreeSet<HostSignal>>,
 }
 
-/// Creates the channels between `vmm-main` and its clients.
-pub(crate) fn channels() -> (VmmServer, mpsc::Sender<VmmRequest>, SignalForwarder) {
+/// Creates the request queue between `vmm-main` and its clients.
+pub(crate) fn channels() -> (VmmServer, mpsc::Sender<VmmRequest>) {
     let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
-    let (signals_tx, signals) = watch::channel(BTreeSet::new());
-    let server = VmmServer { requests, signals };
-    (server, requests_tx, SignalForwarder(signals_tx))
+    (VmmServer { requests }, requests_tx)
 }
 
-/// Forwards host termination signals to `vmm-main`.
+/// Creates the channel that carries host termination signals to `vmm-main`.
 ///
 /// The channel carries the set of signals received so far. The set only grows, so keeping just
 /// its latest value loses no signal, and API requests can never fill the channel.
+pub fn signal_channel() -> (SignalForwarder, HostSignals) {
+    let (tx, rx) = watch::channel(BTreeSet::new());
+    (SignalForwarder(tx), HostSignals(rx))
+}
+
+/// Forwards host termination signals to `vmm-main`.
 pub struct SignalForwarder(watch::Sender<BTreeSet<HostSignal>>);
+
+/// `vmm-main`'s end of [`signal_channel`].
+pub struct HostSignals(pub(crate) watch::Receiver<BTreeSet<HostSignal>>);
 
 impl SignalForwarder {
     pub fn forward(&self, signal: HostSignal) {
@@ -150,7 +156,7 @@ mod tests {
 
     #[test]
     fn full_and_closed_queues_reject_the_request() {
-        let (server, tx, _signals) = channels();
+        let (server, tx) = channels();
         let client = client(tx);
         let mut queued = Vec::new();
         for _ in 0..REQUEST_QUEUE_CAPACITY {
@@ -181,16 +187,16 @@ mod tests {
 
     #[test]
     fn forwarded_signals_accumulate_into_a_set() {
-        let (mut server, _tx, forwarder) = channels();
+        let (forwarder, mut signals) = signal_channel();
         forwarder.forward(HostSignal::Term);
         forwarder.forward(HostSignal::Int);
         forwarder.forward(HostSignal::Term);
-        assert!(server.signals.has_changed().unwrap());
+        assert!(signals.0.has_changed().unwrap());
         assert_eq!(
-            *server.signals.borrow_and_update(),
+            *signals.0.borrow_and_update(),
             BTreeSet::from([HostSignal::Int, HostSignal::Term])
         );
         forwarder.forward(HostSignal::Int);
-        assert!(!server.signals.has_changed().unwrap());
+        assert!(!signals.0.has_changed().unwrap());
     }
 }

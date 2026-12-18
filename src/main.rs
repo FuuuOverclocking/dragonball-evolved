@@ -21,25 +21,26 @@ async fn main() -> Result<ExitCode> {
     let (_flush_guard, shutdown_signals) = init::init(&cfg).context("init vmm environment")?;
 
     info_unlimited!("Dragonball starting, version = {VERSION_LONG}, config = {cfg:?}");
-    let exit = start(cfg, shutdown_signals)
-        .await
-        .inspect_err(|e| error_unlimited!("Dragonball exited with error: {e:?}"))?;
-    match exit.code() {
-        0 => info_unlimited!("Dragonball exited cleanly"),
-        code => error_unlimited!("Dragonball exited with code {code}: {exit:?}"),
+
+    match start(cfg, shutdown_signals).await {
+        Ok(exit) if exit.code() == 0 => {
+            info_unlimited!("Dragonball exited cleanly");
+            Ok(0.into())
+        }
+        Ok(exit) => {
+            error_unlimited!("Dragonball exited with code {}: {:?}", exit.code(), exit);
+            Ok(exit.code().into())
+        }
+        Err(e) => {
+            error_unlimited!("Dragonball exited with error: {e:?}");
+            Err(e)
+        }
     }
-    Ok(ExitCode::from(exit.code()))
 }
 
 async fn start(mut cfg: api::config::Config, shutdown_signals: ShutdownSignals) -> Result<VmmExit> {
     // Spawn a thread to run the VMM.
-    let (vmm_client, signal_forwarder) =
-        vmm::start(make_process_ctx(&cfg)?).context("start vmm")?;
-
-    // Forward every shutdown signal to the VMM, from the one thread that takes them.
-    shutdown_signals
-        .listen(signal_forwarder)
-        .context("listen for shutdown signals")?;
+    let vmm_client = vmm::start(make_process_ctx(&cfg, shutdown_signals)?).context("start vmm")?;
 
     // Configure VMM and start API server if `api_sock` provided.
     let mut api_server = None;
@@ -76,7 +77,10 @@ async fn start(mut cfg: api::config::Config, shutdown_signals: ShutdownSignals) 
     Ok(exit)
 }
 
-fn make_process_ctx(cfg: &api::config::Config) -> Result<ProcessContext> {
+fn make_process_ctx(
+    cfg: &api::config::Config,
+    shutdown_signals: ShutdownSignals,
+) -> Result<ProcessContext> {
     Ok(ProcessContext {
         id: cfg.id().to_owned(),
         version: VERSION.to_owned(),
@@ -84,6 +88,10 @@ fn make_process_ctx(cfg: &api::config::Config) -> Result<ProcessContext> {
         update_logger: |cfg| {
             logger_backend::update(logger_backend::Config::from_api(cfg, None)).map_err(Into::into)
         },
+        // Last, so that a failure above leaves no signals thread behind.
+        signals: shutdown_signals
+            .listen()
+            .context("listen for shutdown signals")?,
     })
 }
 

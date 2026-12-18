@@ -34,16 +34,16 @@ pub use crate::lifecycle::{HostSignal, VmmExit};
 pub use crate::process_ctx::ProcessContext;
 use crate::vmm_main::Shell;
 use crate::vmm_server::VmmServer;
-pub use crate::vmm_server::{SendError, SignalForwarder, VmmClient};
+pub use crate::vmm_server::{HostSignals, SendError, SignalForwarder, VmmClient, signal_channel};
 
-pub fn start(ctx: ProcessContext) -> Result<(VmmClient, SignalForwarder)> {
+pub fn start(ctx: ProcessContext) -> Result<VmmClient> {
     let kick = KickSignal::install().context("install vCPU kick signal handler")?;
     let shell = Shell {
         ctx,
         kick,
         host: HostCapabilities::probe(),
     };
-    let (server, tx, signals) = vmm_server::channels();
+    let (server, tx) = vmm_server::channels();
 
     let thread_handle = thread::Builder::new()
         .name("vmm-main".into())
@@ -54,7 +54,7 @@ pub fn start(ctx: ProcessContext) -> Result<(VmmClient, SignalForwarder)> {
         thread_handle: Arc::new(Mutex::new(Some(thread_handle))),
         tx,
     };
-    Ok((client, signals))
+    Ok(client)
 }
 
 #[tokio::main(flavor = "local")]
