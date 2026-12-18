@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use kvm_bindings::Msrs;
-use memory::{AdapterError, HostMemory, ShellError};
+use memory::{AdapterError, HostMemory, MemoryMap, ShellError};
 use primitive::{MemslotId, VcpuId};
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -58,6 +58,16 @@ pub(crate) enum BuildError {
     MsrsIncomplete { expected: usize, written: usize },
 }
 
+/// Returns the GPA just past the highest region of `map`, which the host reservation must reach.
+///
+/// RAM above the 32-bit MMIO hole is relocated past 4 GiB, so this can exceed the RAM size.
+fn gpa_limit(map: &MemoryMap) -> u64 {
+    map.regions()
+        .map(|(range, _)| range.last().raw() + 1)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Assembles a ready-to-run PVH guest machine described by `spec` on a host with `caps`.
 ///
 /// vCPU 0 (the BSP) is created first and initialized for 32-bit protected-mode PVH entry;
@@ -74,7 +84,7 @@ pub(crate) fn build_pvh_machine(
     let tables = acpi::build_acpi_tables(spec.vcpu_count())?;
 
     // Declare `host` before `vm` so an early error return still drops `vm` before `host`.
-    let mut host = HostMemory::new(spec.mem_size())?;
+    let mut host = HostMemory::new(gpa_limit(&map))?;
     host.realize(&map)?;
 
     let vm = KvmVm::create(ctx)?;
@@ -152,4 +162,27 @@ pub(crate) fn build_pvh_machine(
         vm,
         host,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use memory::HostMemory;
+
+    use super::gpa_limit;
+    use crate::arch::x86_64::memory::plan_guest_ram;
+    use crate::host::HostCapabilities;
+
+    #[test]
+    fn host_memory_reaches_ram_relocated_above_4_gib() {
+        let size = 4 << 30;
+        let map = plan_guest_ram(size, HostCapabilities::probe().page_size).unwrap();
+        let limit = gpa_limit(&map);
+        assert!(
+            limit > size,
+            "limit {limit:#x} should cover RAM relocated past 4 GiB"
+        );
+
+        let mut host = HostMemory::new(limit).unwrap();
+        host.realize(&map).unwrap();
+    }
 }
