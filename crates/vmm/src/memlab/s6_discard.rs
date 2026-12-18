@@ -12,11 +12,13 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 
 use primitive::{Gpa, GpaRange, MemslotId, VcpuId};
-use rustix::mm::{Advice, madvise};
+use rustix::mm;
+use rustix::mm::Advice;
 
 use crate::memlab::backing::PAGE_SIZE;
-use crate::memlab::guest::{InitialSlot, Lab, read_u32, write_bytes};
-use crate::memlab::interp::{Interp, program};
+use crate::memlab::guest::{InitialSlot, Lab};
+use crate::memlab::interp::Interp;
+use crate::memlab::{guest, interp};
 
 const MIB: usize = 0x10_0000;
 const ENTRY: Gpa = Gpa::new(0x1000);
@@ -51,9 +53,9 @@ fn setup_s6(name: &str) -> (Lab, NonNull<u8>, Interp, u64) {
         |_| {},
     );
 
-    let code = program(ENTRY);
+    let code = interp::program(ENTRY);
     // SAFETY: `ptrs[0]` maps `[0, 1 MiB)` and no vCPU is running yet.
-    unsafe { write_bytes(ptrs[0], usize::try_from(ENTRY.raw()).unwrap(), &code) };
+    unsafe { guest::write_bytes(ptrs[0], usize::try_from(ENTRY.raw()).unwrap(), &code) };
 
     let mut interp = Interp::new(lab.create_vcpu(VcpuId::new(0), ENTRY));
     interp.write(PAGE_X, VAL_X);
@@ -80,7 +82,7 @@ fn s6_punch_hole_on_mapped_memfd_reads_zero() {
     assert_eq!(interp.read(PAGE_X), 0);
     assert_eq!(interp.read(PAGE_Y), VAL_Y);
     // SAFETY: `data_ptr` maps `[0, 2 MiB)` and the vCPU is paused in userspace.
-    assert_eq!(unsafe { read_u32(data_ptr, 0) }, 0);
+    assert_eq!(unsafe { guest::read_u32(data_ptr, 0) }, 0);
 
     // Refilling the punched page must work normally afterwards.
     interp.write(PAGE_X, VAL_REFILL);
@@ -94,7 +96,7 @@ fn s6_madv_remove_matches_punch_hole() {
 
     // SAFETY: `data_ptr` points to a page-aligned `MAP_SHARED` `memfd` mapping of at least
     // `PAGE_SIZE` bytes; the vCPU is paused in userspace.
-    unsafe { madvise(data_ptr.as_ptr().cast(), PAGE_SIZE, Advice::LinuxRemove) }.unwrap();
+    unsafe { mm::madvise(data_ptr.as_ptr().cast(), PAGE_SIZE, Advice::LinuxRemove) }.unwrap();
     let after = lab.memfd().allocated_bytes();
     eprintln!("[S6 madv_remove] allocated_bytes before={before} after={after}");
 
@@ -108,7 +110,7 @@ fn s6_madv_remove_matches_punch_hole() {
     assert_eq!(interp.read(PAGE_X), 0);
     assert_eq!(interp.read(PAGE_Y), VAL_Y);
     // SAFETY: `data_ptr` maps `[0, 2 MiB)` and the vCPU is paused in userspace.
-    assert_eq!(unsafe { read_u32(data_ptr, 0) }, 0);
+    assert_eq!(unsafe { guest::read_u32(data_ptr, 0) }, 0);
     assert_eq!(interp.mmio_exits(), 0);
 }
 
@@ -118,7 +120,7 @@ fn s6_madv_dontneed_on_shared_memfd_keeps_contents() {
 
     // SAFETY: `data_ptr` points to a page-aligned `MAP_SHARED` `memfd` mapping of at least
     // `PAGE_SIZE` bytes; the vCPU is paused in userspace.
-    unsafe { madvise(data_ptr.as_ptr().cast(), PAGE_SIZE, Advice::LinuxDontNeed) }.unwrap();
+    unsafe { mm::madvise(data_ptr.as_ptr().cast(), PAGE_SIZE, Advice::LinuxDontNeed) }.unwrap();
     let after = lab.memfd().allocated_bytes();
     eprintln!("[S6 madv_dontneed] allocated_bytes before={before} after={after}");
 

@@ -6,10 +6,9 @@
 //! reply once the stop has been issued, not once teardown converges.
 
 use std::collections::BTreeSet;
-use std::future::pending;
-use std::io;
 use std::ops::ControlFlow;
 use std::time::Duration;
+use std::{future, io};
 
 use api::instance_info::{InstanceInfo, VmState};
 use api::logger::UpdateLogger;
@@ -17,15 +16,14 @@ use api::machine::{SetConsole, SetCpus, SetMemoryMib};
 use api::{ApiError, ApiErrorKind, ApiResult, ReplyToken, VmmOp, VmmRequest};
 use logger::{info_unlimited, warn_unlimited};
 
-use crate::ProcessContext;
 use crate::host::HostCapabilities;
 use crate::kvm::KickSignal;
 use crate::lifecycle::{ExitFacts, HostSignal, HostStopTrigger, StopCause, VmmExit};
 use crate::machine::{
     BuildError, MachineEvent, MachineSpec, MachineSpecDraft, Progress, RunningMachine,
-    build_pvh_machine,
 };
 use crate::vmm_server::VmmServer;
+use crate::{ProcessContext, machine};
 
 /// Bound on how long stopping waits for every executor to exit.
 const STOPPING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -112,7 +110,7 @@ pub(crate) async fn run(mut server: VmmServer, shell: Shell) -> VmmExit {
 async fn machine_event(vmm: &mut Vmm) -> MachineEvent {
     match vmm {
         Vmm::Owned(machine) => machine.next_event().await,
-        Vmm::Configuring(_) => pending().await,
+        Vmm::Configuring(_) => future::pending().await,
     }
 }
 
@@ -283,8 +281,8 @@ fn start(vmm: Vmm, reply: ReplyToken<ApiResult<()>>, shell: &Shell) -> ControlFl
 fn launch(draft: &MachineSpecDraft, shell: &Shell) -> ApiResult<Progress> {
     let spec = MachineSpec::from_draft(draft, &shell.host)?;
     let console = Box::new(io::stdout());
-    let machine =
-        build_pvh_machine(&shell.ctx.kvm_ctx, &shell.host, &spec, console).map_err(|error| {
+    let machine = machine::build_pvh_machine(&shell.ctx.kvm_ctx, &shell.host, &spec, console)
+        .map_err(|error| {
             let kind = match error {
                 BuildError::BootKernel(_) => ApiErrorKind::InvalidArgument,
                 _ => ApiErrorKind::Internal,

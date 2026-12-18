@@ -302,7 +302,8 @@ impl Drop for GuestWriteLease {
 
 #[cfg(test)]
 mod tests {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::panic;
+    use std::panic::AssertUnwindSafe;
     use std::ptr::NonNull;
     use std::sync::Arc;
 
@@ -403,7 +404,7 @@ mod tests {
             }],
             vec![LeaseToken::acquire(Arc::clone(&c0))],
         );
-        let res = catch_unwind(AssertUnwindSafe(move || {
+        let res = panic::catch_unwind(AssertUnwindSafe(move || {
             let _held = lease;
             panic!("simulated worker panic");
         }));

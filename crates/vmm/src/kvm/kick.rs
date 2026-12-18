@@ -14,11 +14,12 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, Ordering, compiler_fence};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, atomic};
 
 use libc::{c_int, c_void, siginfo_t};
-use vmm_sys_util::signal::{SIGRTMIN, register_signal_handler, unblock_signal};
+use vmm_sys_util::signal;
+use vmm_sys_util::signal::SIGRTMIN;
 
 use crate::kvm::error::KvmError;
 use crate::kvm::vcpu::{KvmVcpu, VcpuExit};
@@ -49,7 +50,7 @@ impl KickSignal {
     /// harmless).
     pub(crate) fn install() -> Result<Self, KickError> {
         let signum = SIGRTMIN();
-        register_signal_handler(signum, handle_kick).map_err(KickError::InstallHandler)?;
+        signal::register_signal_handler(signum, handle_kick).map_err(KickError::InstallHandler)?;
         Ok(Self { signum })
     }
 }
@@ -81,11 +82,11 @@ impl KvmVcpu {
         if !IMMEDIATE_EXIT.get().is_null() {
             return Err(KickError::ThreadAlreadyBound);
         }
-        unblock_signal(signal.signum).map_err(KickError::UnblockSignal)?;
+        signal::unblock_signal(signal.signum).map_err(KickError::UnblockSignal)?;
 
         let flag = self.immediate_exit_ptr();
         IMMEDIATE_EXIT.set(flag);
-        compiler_fence(Ordering::SeqCst);
+        atomic::compiler_fence(Ordering::SeqCst);
 
         // SAFETY: `pthread_self` has no preconditions and returns the calling thread's ID.
         let tid = unsafe { libc::pthread_self() };
@@ -123,7 +124,7 @@ impl Drop for BoundVcpu {
             *target = None;
         }
         IMMEDIATE_EXIT.set(ptr::null());
-        compiler_fence(Ordering::SeqCst);
+        atomic::compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -160,8 +161,8 @@ mod tests {
 
     use super::{KickError, KickSignal, VcpuKicker};
     use crate::kvm::context::KvmContext;
+    use crate::kvm::vcpu;
     use crate::kvm::vcpu::VcpuExit;
-    use crate::kvm::vcpu::tests::setup_real_mode_vcpu;
     use crate::kvm::vm::KvmVm;
 
     // `jmp $`: tight infinite loop in real mode.
@@ -177,7 +178,7 @@ mod tests {
     #[test]
     fn kick_interrupts_running_guest() {
         let signal = KickSignal::install().unwrap();
-        let (_vm, _page, vcpu) = setup_real_mode_vcpu(&JMP_SELF);
+        let (_vm, _page, vcpu) = vcpu::tests::setup_real_mode_vcpu(&JMP_SELF);
         let (tx, rx) = mpsc::channel();
         let finished = AtomicBool::new(false);
 
@@ -209,7 +210,7 @@ mod tests {
     #[test]
     fn kick_before_run_is_not_lost() {
         let signal = KickSignal::install().unwrap();
-        let (_vm, _page, vcpu) = setup_real_mode_vcpu(&JMP_SELF);
+        let (_vm, _page, vcpu) = vcpu::tests::setup_real_mode_vcpu(&JMP_SELF);
         let (tx, rx) = mpsc::channel();
         let barrier = Barrier::new(2);
 
@@ -234,7 +235,7 @@ mod tests {
     #[test]
     fn kick_after_unbind_returns_false() {
         let signal = KickSignal::install().unwrap();
-        let (_vm, _page, vcpu) = setup_real_mode_vcpu(&JMP_SELF);
+        let (_vm, _page, vcpu) = vcpu::tests::setup_real_mode_vcpu(&JMP_SELF);
         let (tx, rx) = mpsc::channel();
 
         thread::scope(|s| {

@@ -8,7 +8,7 @@ use primitive::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::slot_count;
+use crate::geometry;
 
 /// Host memory backing kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,7 +337,7 @@ impl MemoryMap {
         let RegionKind::VirtioMem { slot_size } = record.kind else {
             return Err(MapError::SlotKindMismatch { region: id, owner });
         };
-        let count = slot_count(range, slot_size).ok_or(MapError::SlotCountOverflow {
+        let count = geometry::slot_count(range, slot_size).ok_or(MapError::SlotCountOverflow {
             region: id,
             range,
             slot_size: slot_size.get(),
@@ -446,12 +446,13 @@ impl MemoryMap {
                     let RegionKind::VirtioMem { slot_size } = record.kind else {
                         return Err(MapError::SlotKindMismatch { region, owner });
                     };
-                    let count =
-                        slot_count(range, slot_size).ok_or(MapError::SlotCountOverflow {
+                    let count = geometry::slot_count(range, slot_size).ok_or(
+                        MapError::SlotCountOverflow {
                             region,
                             range,
                             slot_size: slot_size.get(),
-                        })?;
+                        },
+                    )?;
                     if slot_idx >= count {
                         return Err(MapError::SlotIndexOutOfRange {
                             region,
@@ -519,7 +520,7 @@ impl MemoryMap {
                     page_size: backing.page_size.get(),
                 });
             }
-            if slot_count(range, slot_size).is_none() {
+            if geometry::slot_count(range, slot_size).is_none() {
                 return Err(MapError::SlotCountOverflow {
                     region: record.id,
                     range,
@@ -539,9 +540,8 @@ mod tests {
     use primitive::{
         BackingId, Gpa, GpaRange, IdLedgerError, MemslotId, Pow2, RangeLedgerError, RegionId,
     };
-    use proptest::collection::vec;
     use proptest::strategy::Strategy;
-    use proptest::{prop_assert, prop_assert_eq, prop_oneof, proptest};
+    use proptest::{collection, prop_assert, prop_assert_eq, prop_oneof, proptest};
 
     use super::{
         ArchReserveKind, BackingKind, BackingSpec, GpaEntry, MapError, MemoryAccess, MemoryMap,
@@ -942,7 +942,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn memory_map_invariants(ops in vec(map_op_strategy(), 0..64)) {
+        fn memory_map_invariants(ops in collection::vec(map_op_strategy(), 0..64)) {
             let candidates = MemslotId::new(0)..=MemslotId::new(31);
             let mut map = MemoryMap::new();
 

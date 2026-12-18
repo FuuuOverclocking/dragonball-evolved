@@ -1,6 +1,5 @@
 //! Facts observed from the host that a machine must fit.
 
-use memory::host_page_size;
 use primitive::Pow2;
 
 /// Facts observed from this host that every [`MachineSpec`](crate::machine::MachineSpec) is
@@ -18,7 +17,7 @@ impl HostCapabilities {
     /// Collects the facts once; afterwards they are plain data.
     pub(crate) fn probe() -> Self {
         Self {
-            page_size: host_page_size(),
+            page_size: memory::host_page_size(),
         }
     }
 }

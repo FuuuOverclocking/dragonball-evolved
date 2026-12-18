@@ -16,7 +16,8 @@ use iced_x86::code_asm::{dword_ptr, eax, ebx};
 use primitive::{Gpa, GpaRange, MemslotId, PioPort, VcpuId};
 
 use crate::kvm::{KickSignal, MemslotFlags, VcpuExit};
-use crate::memlab::guest::{InitialSlot, Lab, PORT_REPORT, assemble32, emit_out_eax, write_bytes};
+use crate::memlab::guest;
+use crate::memlab::guest::{InitialSlot, Lab, PORT_REPORT};
 
 const MIB: usize = 0x10_0000;
 const SLOT0: MemslotId = MemslotId::new(0);
@@ -66,8 +67,8 @@ fn setup_s4_fixture(name: &str) -> S4Fixture {
 
     // SAFETY: `backing_a` and `backing_b` are distinct 2 MiB writable mappings and no vCPU runs.
     unsafe {
-        write_bytes(backing_a, 0, &OLD.to_le_bytes());
-        write_bytes(backing_b, 0, &NEW.to_le_bytes());
+        guest::write_bytes(backing_a, 0, &OLD.to_le_bytes());
+        guest::write_bytes(backing_b, 0, &NEW.to_le_bytes());
     }
 
     S4Fixture {
@@ -144,7 +145,7 @@ fn replace_slot_while_guest_reads() {
     let fixture = setup_s4_fixture("memlab-s4-probe");
     let entry: Gpa = 0x1000.into();
 
-    let code = assemble32(entry.raw(), |a| {
+    let code = guest::assemble32(entry.raw(), |a| {
         let mut poll = a.create_label();
         a.mov(ebx, 0_u32)?;
         a.set_label(&mut poll)?;
@@ -152,11 +153,11 @@ fn replace_slot_while_guest_reads() {
         a.cmp(eax, ebx)?;
         a.je(poll)?;
         a.mov(ebx, eax)?;
-        emit_out_eax(a, PORT_REPORT)?;
+        guest::emit_out_eax(a, PORT_REPORT)?;
         a.jmp(poll)
     });
     // SAFETY: `code_ptr` maps `[0, 0x10_0000)` and no vCPU is running yet.
-    unsafe { write_bytes(fixture.code_ptr, 0x1000, &code) };
+    unsafe { guest::write_bytes(fixture.code_ptr, 0x1000, &code) };
 
     let vcpu = fixture.lab.create_vcpu(VcpuId::new(0), entry);
     let stop = AtomicBool::new(false);

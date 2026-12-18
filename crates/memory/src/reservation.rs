@@ -1,12 +1,15 @@
 //! Contiguous VM-lifetime `PROT_NONE` virtual address reservation (`HVA = base + GPA`).
 
-use std::ptr::{NonNull, null_mut};
+use std::ptr;
+use std::ptr::NonNull;
 
 use primitive::{Gpa, GpaRange};
 use rustix::fd::BorrowedFd;
-use rustix::mm::{MapFlags, ProtFlags, mmap, mmap_anonymous, munmap};
+use rustix::mm;
+use rustix::mm::{MapFlags, ProtFlags};
 
-use crate::backing::{ShellError, host_page_size};
+use crate::backing;
+use crate::backing::ShellError;
 
 /// Virtual base alignment (1 GiB) so the low 30 bits of every HVA equal the low 30 bits of its
 /// GPA, preserving both 2 MiB and 1 GiB hugepage alignment eligibility.
@@ -45,7 +48,7 @@ impl Reservation {
         if gpa_limit == 0 {
             return Err(ShellError::ZeroSized);
         }
-        let page = host_page_size();
+        let page = backing::host_page_size();
         if !page.is_aligned(gpa_limit) {
             return Err(ShellError::Unaligned {
                 what: "gpa_limit",
@@ -76,8 +79,8 @@ impl Reservation {
 
         // SAFETY: Anonymous `PROT_NONE` reservation with null hint and non-zero `alloc_len`.
         let raw = unsafe {
-            mmap_anonymous(
-                null_mut(),
+            mm::mmap_anonymous(
+                ptr::null_mut(),
                 alloc_len,
                 ProtFlags::empty(),
                 MapFlags::PRIVATE | MapFlags::NORESERVE,
@@ -101,9 +104,9 @@ impl Reservation {
         if head_len > 0 {
             // SAFETY: `[raw, raw + head_len)` is a page-aligned prefix of the anonymous mapping we
             // just created and has never been exposed to any caller.
-            if let Err(source) = unsafe { munmap(raw, head_len) } {
+            if let Err(source) = unsafe { mm::munmap(raw, head_len) } {
                 // SAFETY: Best-effort rollback of the entire initial allocation.
-                let _ = unsafe { munmap(raw, alloc_len) };
+                let _ = unsafe { mm::munmap(raw, alloc_len) };
                 return Err(ShellError::Io {
                     op: "munmap(reservation head)",
                     source,
@@ -116,9 +119,9 @@ impl Reservation {
             // has exact length `tail_len` and has never been exposed.
             let tail_ptr = unsafe { aligned_ptr.add(len) };
             // SAFETY: Unmaps only the unused trailing pages of this newly created mapping.
-            if let Err(source) = unsafe { munmap(tail_ptr.cast(), tail_len) } {
+            if let Err(source) = unsafe { mm::munmap(tail_ptr.cast(), tail_len) } {
                 // SAFETY: Best-effort rollback of the remaining `[aligned_ptr, raw + alloc_len)`.
-                let _ = unsafe { munmap(aligned_ptr.cast(), len + tail_len) };
+                let _ = unsafe { mm::munmap(aligned_ptr.cast(), len + tail_len) };
                 return Err(ShellError::Io {
                     op: "munmap(reservation tail)",
                     source,
@@ -179,7 +182,7 @@ impl Reservation {
         prot: ProtFlags,
     ) -> Result<NonNull<u8>, ShellError> {
         let (target, len) = self.validate_subrange(gpa_range)?;
-        let page = host_page_size();
+        let page = backing::host_page_size();
         if !page.is_aligned(file_offset) {
             return Err(ShellError::Unaligned {
                 what: "file_offset",
@@ -191,7 +194,7 @@ impl Reservation {
         // SAFETY: `target..target + len` lies strictly inside this owned reservation, is
         // page-aligned, and the caller upholds the `fd` length and concurrency preconditions.
         let mapped = unsafe {
-            mmap(
+            mm::mmap(
                 target.as_ptr().cast(),
                 len,
                 prot,
@@ -223,7 +226,7 @@ impl Reservation {
         // SAFETY: `target..target + len` lies strictly inside this owned reservation, is
         // page-aligned, and the caller guarantees no active readers remain.
         let mapped = unsafe {
-            mmap_anonymous(
+            mm::mmap_anonymous(
                 target.as_ptr().cast(),
                 len,
                 ProtFlags::empty(),
@@ -240,7 +243,7 @@ impl Reservation {
     }
 
     fn validate_subrange(&self, gpa_range: GpaRange) -> Result<(NonNull<u8>, usize), ShellError> {
-        let page = host_page_size();
+        let page = backing::host_page_size();
         let start = gpa_range.start().raw();
         let len_u64 = gpa_range.len();
         if !page.is_aligned(start) {
@@ -275,7 +278,7 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         // SAFETY: `[self.base, self.base + self.len)` was mapped by `Self::new`, kept hole-free
         // throughout its lifetime, and is unmapped exactly once on VM teardown.
-        let res = unsafe { munmap(self.base.as_ptr().cast(), self.len) };
+        let res = unsafe { mm::munmap(self.base.as_ptr().cast(), self.len) };
         debug_assert!(res.is_ok(), "munmap(reservation) failed: {res:?}");
     }
 }
@@ -285,11 +288,12 @@ mod tests {
     use primitive::{Gpa, GpaRange};
 
     use super::{RESERVATION_ALIGN, Reservation};
-    use crate::backing::{ShellError, host_page_size};
+    use crate::backing;
+    use crate::backing::ShellError;
 
     #[test]
     fn base_is_1gib_aligned_and_hva_equals_base_plus_gpa() {
-        let page = host_page_size().get();
+        let page = backing::host_page_size().get();
         let limit = 4 * page;
         let res = Reservation::new(limit).unwrap();
 

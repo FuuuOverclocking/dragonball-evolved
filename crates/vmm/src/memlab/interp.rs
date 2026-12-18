@@ -8,7 +8,8 @@ use iced_x86::code_asm::{dword_ptr, dx, eax, ebx, ecx, edi, edx, esi};
 use primitive::{Gpa, PioPort};
 
 use crate::kvm::{KvmVcpu, VcpuExit};
-use crate::memlab::guest::{PORT_ARG, PORT_DONE, PORT_GATE, PORT_REPORT, assemble32};
+use crate::memlab::guest;
+use crate::memlab::guest::{PORT_ARG, PORT_DONE, PORT_GATE, PORT_REPORT};
 
 const OP_READ: u32 = 1;
 const OP_WRITE: u32 = 2;
@@ -17,7 +18,7 @@ const MMIO_SENTINEL: u32 = 0x5e5e_5e5e;
 
 /// Assembles the 32-bit guest interpreter loop starting at `entry`.
 pub(super) fn program(entry: Gpa) -> Vec<u8> {
-    assemble32(entry.raw(), |a| {
+    guest::assemble32(entry.raw(), |a| {
         let mut top = a.create_label();
         let mut op_read = a.create_label();
         let mut op_write = a.create_label();
@@ -182,7 +183,8 @@ mod tests {
     use primitive::{GpaRange, MemslotId, VcpuId};
 
     use super::{Interp, program};
-    use crate::memlab::guest::{InitialSlot, Lab, read_u32, write_bytes};
+    use crate::memlab::guest;
+    use crate::memlab::guest::{InitialSlot, Lab};
 
     #[test]
     fn interp_read_write_roundtrip() {
@@ -211,7 +213,7 @@ mod tests {
 
         let code = program(entry);
         // SAFETY: `ptrs[0]` maps `[0, 0x10_0000)` and no vCPU is running yet.
-        unsafe { write_bytes(ptrs[0], 0x1000, &code) };
+        unsafe { guest::write_bytes(ptrs[0], 0x1000, &code) };
 
         let mut interp = Interp::new(lab.create_vcpu(VcpuId::new(0), entry));
         let target = 0x20_0040.into();
@@ -219,7 +221,7 @@ mod tests {
         assert_eq!(interp.read(target), 0x1357_9bdf);
 
         // SAFETY: `ptrs[1]` maps `[0, 2 MiB)` and the vCPU is stopped in userspace.
-        let host_val = unsafe { read_u32(ptrs[1], 0x40) };
+        let host_val = unsafe { guest::read_u32(ptrs[1], 0x40) };
         assert_eq!(host_val, 0x1357_9bdf);
         assert_eq!(interp.mmio_exits(), 0);
     }

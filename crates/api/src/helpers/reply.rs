@@ -158,7 +158,8 @@ impl<T: serde::Serialize + SplitFd> SerializeReply<crate::ApiResult<T>>
 
 #[cfg(test)]
 mod tests {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::panic;
+    use std::panic::AssertUnwindSafe;
 
     use super::*;
     use crate::RawVmmOp;
@@ -179,7 +180,7 @@ mod tests {
     #[test]
     fn dropping_an_unanswered_token_still_replies() {
         let (request, receiver) = BuildVm.into_vmm_request();
-        let dropped = catch_unwind(AssertUnwindSafe(|| drop(request)));
+        let dropped = panic::catch_unwind(AssertUnwindSafe(|| drop(request)));
         assert_eq!(dropped.is_err(), cfg!(debug_assertions));
         let error = receiver.recv().unwrap().unwrap_err();
         assert_eq!(error.kind(), ApiErrorKind::ReplyDropped);

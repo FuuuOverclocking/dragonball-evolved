@@ -1,9 +1,8 @@
 //! Kernel ABI probes locking x86 clock, TSC offset, LAPIC timer, PIT2, and wall-clock MSR facts
 //! against real `/dev/kvm`.
 
-use std::ptr::copy_nonoverlapping;
 use std::time::{Duration, Instant};
-use std::{slice, thread};
+use std::{ptr, slice, thread};
 
 use kvm_bindings::{
     KVM_CLOCK_HOST_TSC, KVM_CLOCK_REALTIME, KVM_CLOCK_TSC_STABLE, KVM_IRQCHIP_PIC_MASTER,
@@ -12,9 +11,9 @@ use kvm_bindings::{
     kvm_pit_config, kvm_pit_state2, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
-use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
-use vmm_sys_util::ioctl::ioctl_with_ref;
-use vmm_sys_util::ioctl_iow_nr;
+use rustix::mm;
+use rustix::mm::{MapFlags, ProtFlags};
+use vmm_sys_util::{ioctl, ioctl_iow_nr};
 
 use crate::arch::x86_64::layout::{KVM_IDENTITY_MAP_START, KVM_TSS_START};
 
@@ -51,7 +50,7 @@ impl GuestMem {
     fn alloc(len: usize) -> Self {
         // SAFETY: Anonymous private mapping with null hint and non-zero page-aligned length.
         let raw = unsafe {
-            mmap_anonymous(
+            mm::mmap_anonymous(
                 std::ptr::null_mut(),
                 len,
                 ProtFlags::READ | ProtFlags::WRITE,
@@ -69,7 +68,7 @@ impl GuestMem {
         assert!(offset + bytes.len() <= self.len);
         // SAFETY: Range `[offset, offset + bytes.len())` lies inside the valid mapping.
         unsafe {
-            copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
+            ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
         }
     }
 
@@ -85,7 +84,7 @@ impl Drop for GuestMem {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` and `self.len` come from `mmap_anonymous` and are unmapped once.
         unsafe {
-            munmap(self.ptr.cast(), self.len).unwrap();
+            mm::munmap(self.ptr.cast(), self.len).unwrap();
         }
     }
 }
@@ -146,7 +145,7 @@ fn has_tsc_offset_attr(vcpu: &VcpuFd) -> bool {
         ..Default::default()
     };
     // SAFETY: Valid vCPU fd and `KVM_HAS_DEVICE_ATTR` ignores `addr`.
-    unsafe { ioctl_with_ref(vcpu, KVM_HAS_DEVICE_ATTR(), &attr) == 0 }
+    unsafe { ioctl::ioctl_with_ref(vcpu, KVM_HAS_DEVICE_ATTR(), &attr) == 0 }
 }
 
 fn get_tsc_offset(vcpu: &VcpuFd) -> u64 {
@@ -158,7 +157,7 @@ fn get_tsc_offset(vcpu: &VcpuFd) -> u64 {
         ..Default::default()
     };
     // SAFETY: `offset` is a live writable `u64` for the duration of the ioctl.
-    let ret = unsafe { ioctl_with_ref(vcpu, KVM_GET_DEVICE_ATTR(), &attr) };
+    let ret = unsafe { ioctl::ioctl_with_ref(vcpu, KVM_GET_DEVICE_ATTR(), &attr) };
     assert_eq!(ret, 0, "KVM_GET_DEVICE_ATTR(KVM_VCPU_TSC_OFFSET) failed");
     offset
 }
@@ -171,7 +170,7 @@ fn set_tsc_offset(vcpu: &VcpuFd, offset: u64) {
         ..Default::default()
     };
     // SAFETY: `offset` is a live readable `u64` for the duration of the ioctl.
-    let ret = unsafe { ioctl_with_ref(vcpu, KVM_SET_DEVICE_ATTR(), &attr) };
+    let ret = unsafe { ioctl::ioctl_with_ref(vcpu, KVM_SET_DEVICE_ATTR(), &attr) };
     assert_eq!(ret, 0, "KVM_SET_DEVICE_ATTR(KVM_VCPU_TSC_OFFSET) failed");
 }
 

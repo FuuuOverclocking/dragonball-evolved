@@ -20,7 +20,7 @@ use rustix::thread::Timespec;
 
 use crate::buf::Buf;
 use crate::time::{self, Timestamp};
-use crate::{instance_id, writer};
+use crate::writer;
 
 /// Signals that mean the process is already past saving.
 const FATAL: [libc::c_int; 6] = [
@@ -153,7 +153,7 @@ extern "C" fn handler(signo: libc::c_int, info: *mut libc::siginfo_t, _context: 
 
         // `OnceLock::get` past initialisation is an acquire load and a read, so it
         // is safe to reach for here.
-        if let Some(id) = instance_id() {
+        if let Some(id) = crate::instance_id() {
             line.push_bytes(b", id=");
             line.push_bytes(id.as_bytes());
         }

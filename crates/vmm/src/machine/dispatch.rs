@@ -3,7 +3,8 @@
 use primitive::PioPort;
 
 use crate::devices::i8042::{self, I8042_COMMAND_PORT, I8042_DATA_PORT};
-use crate::devices::serial::{SerialPort, com1_offset};
+use crate::devices::serial;
+use crate::devices::serial::SerialPort;
 use crate::lifecycle::{GuestExitEvent, StopCause};
 use crate::vcpu::SlowAccess;
 
@@ -17,7 +18,7 @@ pub(crate) enum PioRoute {
 
 /// Pure decoder mapping an x86 PIO port to a concrete slow-path device route.
 pub(crate) const fn route_pio(port: PioPort) -> PioRoute {
-    if let Some(offset) = com1_offset(port) {
+    if let Some(offset) = serial::com1_offset(port) {
         PioRoute::Com1(offset)
     } else if port.raw() == I8042_DATA_PORT.raw() || port.raw() == I8042_COMMAND_PORT.raw() {
         PioRoute::I8042

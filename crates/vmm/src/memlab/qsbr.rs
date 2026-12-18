@@ -5,7 +5,8 @@
 //! relaxed/acquire-release memory-ordering proofs.
 
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Cache-line padded reader slot.
 ///
@@ -107,7 +108,7 @@ impl QsbrReader<'_> {
     pub(super) fn online(&self) {
         let g = self.qsbr.global.load(Ordering::SeqCst);
         self.qsbr.slots[self.idx].epoch.store(g, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        atomic::fence(Ordering::SeqCst);
     }
 
     /// Marks the reader offline. Caller must not hold any view reference across this call.

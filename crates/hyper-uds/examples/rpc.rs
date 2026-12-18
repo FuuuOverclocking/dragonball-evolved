@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 
-use hyper_uds::{Body, Client, Request, Response, UnixStream, serve_connection};
+use hyper_uds::{Body, Client, Request, Response, UnixStream};
 
 fn run_server(server: UnixStream) -> tokio::task::JoinHandle<Result<(), io::Error>> {
     let service = async |mut request: Request<Body>| {
@@ -21,7 +21,7 @@ fn run_server(server: UnixStream) -> tokio::task::JoinHandle<Result<(), io::Erro
 
         Ok(Response::new(body))
     };
-    tokio::spawn(serve_connection(server, service))
+    tokio::spawn(hyper_uds::serve_connection(server, service))
 }
 
 async fn async_main() -> Result<(), Box<dyn std::error::Error>> {

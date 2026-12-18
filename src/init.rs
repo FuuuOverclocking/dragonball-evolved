@@ -6,11 +6,13 @@ use anyhow::{Context, Result};
 use api::config::Config;
 use logger::{error_unlimited, info_unlimited};
 use logger_backend::FlushGuard;
-use rustix::event::{EventfdFlags, eventfd};
-use rustix::io::{Errno, fcntl_dupfd_cloexec};
-use rustix::process::{Resource, getrlimit, umask};
+use rustix::event::EventfdFlags;
+use rustix::io::Errno;
+use rustix::process::Resource;
+use rustix::{event, process};
 use tokio::select;
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::signal::unix;
+use tokio::signal::unix::{Signal, SignalKind};
 use vmm::HostSignal;
 use vmm_sys_util::terminal::Terminal;
 
@@ -19,7 +21,7 @@ const FDTABLE_SIZE: u64 = 4096;
 
 pub fn init(cfg: &Config) -> Result<(FlushGuard, ShutdownSignals)> {
     // Ensure all created files (e.g. sockets) are only accessible by this user.
-    umask(0o077.into());
+    process::umask(0o077.into());
 
     // Pre-expand fd table. This has to happen before the process spawns its first
     // thread, the log thread included, or the kernel stops taking the shortcut
@@ -83,7 +85,7 @@ fn setup_panic_hook() {
 // 4096, this way we avoid any expansion that might take place later.
 pub fn expand_fdtable() -> Result<()> {
     // A `None` soft limit means unlimited.
-    let table_size = getrlimit(Resource::Nofile)
+    let table_size = process::getrlimit(Resource::Nofile)
         .current
         .map_or(FDTABLE_SIZE, |soft_limit| soft_limit.min(FDTABLE_SIZE));
 
@@ -93,13 +95,13 @@ pub fn expand_fdtable() -> Result<()> {
         return Ok(());
     }
 
-    let dummy_evt = eventfd(0, EventfdFlags::CLOEXEC).context("create dummy eventfd")?;
+    let dummy_evt = event::eventfd(0, EventfdFlags::CLOEXEC).context("create dummy eventfd")?;
 
     // Duplicating onto the last slot of the desired table is what makes the
     // kernel grow the table; the duplicate is closed right away, the enlarged
     // table stays. `EMFILE` means no slot that high is free, i.e. the table
     // already has the size we want.
-    match fcntl_dupfd_cloexec(&dummy_evt, table_size as RawFd - 1) {
+    match rustix::io::fcntl_dupfd_cloexec(&dummy_evt, table_size as RawFd - 1) {
         Ok(_) | Err(Errno::MFILE) => Ok(()),
         Err(e) => Err(e).context("duplicate dummy eventfd"),
     }
@@ -123,9 +125,9 @@ impl ShutdownSignals {
     /// on the runtime.
     pub fn install() -> Result<Self> {
         Ok(Self {
-            interrupt: signal(SignalKind::interrupt()).context("register SIGINT handler")?,
-            terminate: signal(SignalKind::terminate()).context("register SIGTERM handler")?,
-            hangup: signal(SignalKind::hangup()).context("register SIGHUP handler")?,
+            interrupt: unix::signal(SignalKind::interrupt()).context("register SIGINT handler")?,
+            terminate: unix::signal(SignalKind::terminate()).context("register SIGTERM handler")?,
+            hangup: unix::signal(SignalKind::hangup()).context("register SIGHUP handler")?,
         })
     }
 

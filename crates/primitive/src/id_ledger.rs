@@ -233,9 +233,8 @@ impl<I: Id, K: Clone + Eq> IdLedger<I, K> {
 
 #[cfg(test)]
 mod tests {
-    use proptest::collection::vec;
     use proptest::strategy::{Just, Strategy};
-    use proptest::{prop_assert_eq, prop_oneof, proptest};
+    use proptest::{collection, prop_assert_eq, prop_oneof, proptest};
 
     use super::{IdLedger, IdLedgerError};
     use crate::id::MemslotId;
@@ -276,7 +275,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn id_ledger_invariants(ops in vec(op_strategy(), 0..64)) {
+        fn id_ledger_invariants(ops in collection::vec(op_strategy(), 0..64)) {
             let candidates = MemslotId::new(0)..=MemslotId::new(31);
             let mut ledger = IdLedger::<MemslotId, u8>::new();
 
@@ -326,7 +325,7 @@ mod tests {
 
         #[test]
         fn id_ledger_replay_is_order_independent(
-            records_and_perm in vec((0u16..=31, 0u8..=7), 0..32)
+            records_and_perm in collection::vec((0u16..=31, 0u8..=7), 0..32)
                 .prop_flat_map(|specs| {
                     let mut ledger = IdLedger::<MemslotId, u8>::new();
                     for (id, owner) in specs {

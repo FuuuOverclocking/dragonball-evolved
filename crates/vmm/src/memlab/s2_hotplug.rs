@@ -7,15 +7,15 @@ use std::ptr::NonNull;
 use memory::{
     Action, BackingKind, BackingSpec, Fact, HostGeometry, MemoryAccess, MemoryMap, MemslotDiff,
     OnViolation, Projection, RegionKind, RegionRecord, RetireRequest, RetireState, RetireTarget,
-    SlotOwner, VirtioMemConfig, begin, diff_memslots, project_memslots, step,
-    validate_virtio_mem_config,
+    SlotOwner, VirtioMemConfig,
 };
 use primitive::{BackingId, Gpa, GpaRange, MemslotId, Pow2, RegionId, VcpuId};
 
 use crate::kvm::MemslotFlags;
 use crate::memlab::backing::PAGE_SIZE;
-use crate::memlab::guest::{InitialSlot, Lab, read_u32, write_bytes};
-use crate::memlab::interp::{Interp, program};
+use crate::memlab::guest::{InitialSlot, Lab};
+use crate::memlab::interp::Interp;
+use crate::memlab::{guest, interp};
 
 const MIB: u64 = 1 << 20;
 const MMIO_SENTINEL: u32 = 0x5e5e_5e5e;
@@ -62,7 +62,7 @@ fn boot_map(total_bytes: u64) -> MemoryMap {
 ///
 /// Testbed convention: reservation VA offset equals the backing file offset (`res_offset == backing_offset`).
 fn initial_slots_from_map(map: &MemoryMap) -> Vec<InitialSlot> {
-    project_memslots(map)
+    memory::project_memslots(map)
         .into_iter()
         .map(|(slot, spec)| InitialSlot {
             slot,
@@ -114,9 +114,9 @@ fn s2_hot_add_region_via_pure_diff() {
         |vm| vm.disable_slot_zap_all().unwrap(),
     );
 
-    let code = program(entry);
+    let code = interp::program(entry);
     // SAFETY: `boot_ptrs[0]` is mapped writable for 1 MiB and the vCPU has not started yet.
-    unsafe { write_bytes(boot_ptrs[0], usize::try_from(entry.raw()).unwrap(), &code) };
+    unsafe { guest::write_bytes(boot_ptrs[0], usize::try_from(entry.raw()).unwrap(), &code) };
 
     let mut interp = Interp::new(lab.create_vcpu(VcpuId::new(0), entry));
 
@@ -144,7 +144,10 @@ fn s2_hot_add_region_via_pure_diff() {
         .unwrap();
 
     // 3. Diff old vs new projections: zero deletes, one create.
-    let diff = diff_memslots(&project_memslots(&map0), &project_memslots(&map1));
+    let diff = memory::diff_memslots(
+        &memory::project_memslots(&map0),
+        &memory::project_memslots(&map1),
+    );
     assert!(diff.deletes.is_empty());
     assert_eq!(diff.creates.len(), 1);
     assert_eq!(diff.creates[0].0, dimm_slot);
@@ -153,7 +156,7 @@ fn s2_hot_add_region_via_pure_diff() {
     let created = apply_diff(&mut lab, &diff);
     assert_eq!(created.len(), 1);
     // SAFETY: `created[0].1` is a 2 MiB writable mapping and the guest is paused at PORT_GATE.
-    unsafe { write_bytes(created[0].1, 0, &MAGIC.to_le_bytes()) };
+    unsafe { guest::write_bytes(created[0].1, 0, &MAGIC.to_le_bytes()) };
 
     // 5. Guest now observes the written value directly without an MMIO exit.
     let after = interp.read(TARGET_GPA);
@@ -175,7 +178,7 @@ fn s2_virtio_mem_plug_then_retire() {
     const PATTERN: u32 = 0xDEAD_BEEF;
 
     let entry = 0x1000.into();
-    let geom = validate_virtio_mem_config(
+    let geom = memory::validate_virtio_mem_config(
         &VirtioMemConfig {
             base: VMEM_BASE,
             region_size: VMEM_LEN,
@@ -219,9 +222,9 @@ fn s2_virtio_mem_plug_then_retire() {
         |vm| vm.disable_slot_zap_all().unwrap(),
     );
 
-    let code = program(entry);
+    let code = interp::program(entry);
     // SAFETY: `boot_ptrs[0]` is mapped writable for 1 MiB and the vCPU has not started yet.
-    unsafe { write_bytes(boot_ptrs[0], usize::try_from(entry.raw()).unwrap(), &code) };
+    unsafe { guest::write_bytes(boot_ptrs[0], usize::try_from(entry.raw()).unwrap(), &code) };
 
     let mut interp = Interp::new(lab.create_vcpu(VcpuId::new(0), entry));
 
@@ -229,7 +232,10 @@ fn s2_virtio_mem_plug_then_retire() {
     let (mut map, vmem_slot_id) = map0
         .activate_virtio_mem_slot(RegionId::new(1), 1, slot_candidates())
         .unwrap();
-    let plug_diff = diff_memslots(&project_memslots(&map0), &project_memslots(&map));
+    let plug_diff = memory::diff_memslots(
+        &memory::project_memslots(&map0),
+        &memory::project_memslots(&map),
+    );
     assert!(plug_diff.deletes.is_empty());
     assert_eq!(plug_diff.creates.len(), 1);
     let created = apply_diff(&mut lab, &plug_diff);
@@ -249,7 +255,7 @@ fn s2_virtio_mem_plug_then_retire() {
         first_block: 1,
         count: 1,
     };
-    let (mut state, initial_actions) = begin(RetireRequest {
+    let (mut state, initial_actions) = memory::begin(RetireRequest {
         target,
         projections: [Projection::Kvm].into_iter().collect(),
         on_violation: OnViolation::Trap,
@@ -305,7 +311,7 @@ fn s2_virtio_mem_plug_then_retire() {
         };
 
         if let Some(fact) = next_fact {
-            let (next_state, more_actions) = step(state, fact).unwrap();
+            let (next_state, more_actions) = memory::step(state, fact).unwrap();
             state = next_state;
             queue.extend(more_actions);
         }
@@ -330,11 +336,11 @@ fn s2_virtio_mem_plug_then_retire() {
 
     // Host VA reservation remains mapped (never munmapped; reads zero without SIGSEGV).
     // SAFETY: `slot_host_ptr` belongs to `lab`'s VM-lifetime reservation.
-    let host_after = unsafe { read_u32(slot_host_ptr, 0) };
+    let host_after = unsafe { guest::read_u32(slot_host_ptr, 0) };
     assert_eq!(host_after, 0);
 
     // Pure projection no longer contains the retired dynamic slot.
-    let final_proj = project_memslots(&map);
+    let final_proj = memory::project_memslots(&map);
     assert!(!final_proj.contains_key(&vmem_slot_id));
     assert_eq!(final_proj.len(), 1);
 

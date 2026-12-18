@@ -1,8 +1,7 @@
-use std::future::poll_fn;
-use std::io;
-use std::mem::{MaybeUninit, size_of, zeroed};
+use std::mem::{MaybeUninit, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::task::{Poll, ready};
+use std::{future, io, mem};
 
 use tokio::io::Interest;
 use tokio::net::UnixStream;
@@ -18,7 +17,7 @@ pub(crate) async fn receive(
     fds: &mut Fds,
 ) -> io::Result<usize> {
     // Each connection has one reader, so the single-waker path needs no async waiter list.
-    poll_fn(|cx| {
+    future::poll_fn(|cx| {
         loop {
             ready!(stream.poll_read_ready(cx))?;
             match stream.try_io(Interest::READABLE, || {
@@ -45,7 +44,7 @@ fn recv_once(
             iov_len: bytes.len(),
         };
         // All pointers reference live, aligned buffers for the duration of recvmsg.
-        let mut msg: libc::msghdr = unsafe { zeroed() };
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = control.as_mut_ptr().cast();
@@ -116,7 +115,7 @@ pub(crate) async fn send(stream: &UnixStream, head: &[u8], body: &Body) -> io::R
         } else {
             &[]
         };
-        let n = poll_fn(|cx| {
+        let n = future::poll_fn(|cx| {
             loop {
                 ready!(stream.poll_write_ready(cx))?;
                 match stream.try_io(Interest::WRITABLE, || {
@@ -150,7 +149,7 @@ fn send_once(fd: RawFd, header: &[u8], payload: &[u8], rights: &[RawFd]) -> io::
         ];
         let mut control = [0usize; CONTROL_WORDS];
         // sendmsg reads these buffers synchronously and never retains their pointers.
-        let mut msg: libc::msghdr = unsafe { zeroed() };
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_iov = iovs.as_mut_ptr();
         msg.msg_iovlen = iovs.len();
         if !rights.is_empty() {

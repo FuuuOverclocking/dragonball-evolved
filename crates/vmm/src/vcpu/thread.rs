@@ -206,9 +206,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{spawn_vcpu, stop_cause};
-    use crate::kvm::{KickSignal, VcpuExit, VcpuKicker, setup_real_mode_vcpu};
+    use crate::kvm::{KickSignal, VcpuExit, VcpuKicker};
     use crate::lifecycle::{FaultFact, GuestExitEvent, StopCause};
-    use crate::vcpu::{REPORTS_PER_VCPU, SlowAccess, SlowExit, VcpuReport, run_target_slot};
+    use crate::vcpu::{REPORTS_PER_VCPU, SlowAccess, SlowExit, VcpuReport};
+    use crate::{kvm, vcpu};
 
     fn recv_started(rx: &mut mpsc::Receiver<VcpuReport>) -> VcpuKicker {
         match rx.blocking_recv().unwrap() {
@@ -241,8 +242,8 @@ mod tests {
     fn slow_path_pio_out_and_clean_exit() {
         // mov dx, 0x3f8; mov al, 'A'; out dx, al; hlt
         let code = [0xba, 0xf8, 0x03, 0xb0, 0x41, 0xee, 0xf4];
-        let (_vm, _page, vcpu) = setup_real_mode_vcpu(&code);
-        let (writer, reader) = run_target_slot();
+        let (_vm, _page, vcpu) = kvm::setup_real_mode_vcpu(&code);
+        let (writer, reader) = vcpu::run_target_slot();
         let (tx, mut rx) = mpsc::channel(REPORTS_PER_VCPU);
         let handle = spawn_vcpu(vcpu, KickSignal::install().unwrap(), reader, tx).unwrap();
 
@@ -267,8 +268,8 @@ mod tests {
     fn slow_path_pio_in_then_out_roundtrip() {
         // mov dx, 0x3f8; in al, dx; mov dx, 0x3f9; out dx, al; hlt
         let code = [0xba, 0xf8, 0x03, 0xec, 0xba, 0xf9, 0x03, 0xee, 0xf4];
-        let (_vm, _page, vcpu) = setup_real_mode_vcpu(&code);
-        let (writer, reader) = run_target_slot();
+        let (_vm, _page, vcpu) = kvm::setup_real_mode_vcpu(&code);
+        let (writer, reader) = vcpu::run_target_slot();
         let (tx, mut rx) = mpsc::channel(REPORTS_PER_VCPU);
         let handle = spawn_vcpu(vcpu, KickSignal::install().unwrap(), reader, tx).unwrap();
 

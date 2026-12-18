@@ -13,8 +13,7 @@ use memory::{
     AccessError, Action, BackingKind, BackingSpec, DirtyBitmap, Fact, GracePeriodPassed,
     GraceTicket, HostMemory, LeaseCounterRef, LeaseTable, MemoryAccess, MemoryMap, OnViolation,
     QsbrDomain, RegionKind, RegionRecord, RetireError, RetireRequest, RetireState, RetireTarget,
-    ViewCell, ViewSnapshot, VirtioMemViewInput, begin, host_page_size, observe_leases_drained,
-    step,
+    ViewCell, ViewSnapshot, VirtioMemViewInput,
 };
 use primitive::{BackingId, Gpa, GpaRange, Pow2, RegionId};
 
@@ -43,7 +42,7 @@ fn poll_grace(domain: &QsbrDomain, ticket: &GraceTicket, timeout: Duration) -> G
 
 fn wait_leases_drained(proof: &GracePeriodPassed, counters: &[LeaseCounterRef], timeout: Duration) {
     let deadline = Instant::now() + timeout;
-    while observe_leases_drained(proof, counters).is_none() {
+    while memory::observe_leases_drained(proof, counters).is_none() {
         assert!(
             Instant::now() < deadline,
             "timed out waiting for leases to drain"
@@ -60,7 +59,7 @@ fn setup_vmem() -> (
     Pow2,
     BTreeMap<RegionId, Arc<DirtyBitmap>>,
 ) {
-    let page = host_page_size();
+    let page = memory::host_page_size();
     let backing_id = BackingId::new(0);
     let region_id = RegionId::new(1);
     let block_size = Pow2::new(BLOCK_SIZE).unwrap();
@@ -108,7 +107,7 @@ fn retire_qsbr_lease_zero_reallocation() {
     const TIMEOUT: Duration = Duration::from_secs(2);
 
     let (map, host, backing_id, region_id, block_size, dirty) = setup_vmem();
-    let page = host_page_size().get();
+    let page = memory::host_page_size().get();
     let block_pages = (BLOCK_SIZE / page) as usize;
 
     let domain = Arc::new(QsbrDomain::new(SHORT_WORKERS + 1));
@@ -253,7 +252,7 @@ fn retire_qsbr_lease_zero_reallocation() {
                 first_block: 0,
                 count: 1,
             };
-            let (state, begin_actions) = begin(RetireRequest {
+            let (state, begin_actions) = memory::begin(RetireRequest {
                 target,
                 projections: BTreeSet::new(),
                 on_violation: OnViolation::Trap,
@@ -289,17 +288,17 @@ fn retire_qsbr_lease_zero_reallocation() {
             retired_prev.free(&proof).unwrap();
             retired_plugged.free(&proof).unwrap();
 
-            let (state, actions) = step(state, Fact::GracePeriodPassed).unwrap();
+            let (state, actions) = memory::step(state, Fact::GracePeriodPassed).unwrap();
             assert_eq!(actions, vec![Action::PollLeases]);
 
             // Action::PollLeases -> Fact::LeasesDrained (ordered strictly after GracePeriodPassed)
             wait_leases_drained(&proof, std::slice::from_ref(&block0_counter), TIMEOUT);
-            let (state, actions) = step(state, Fact::LeasesDrained).unwrap();
+            let (state, actions) = memory::step(state, Fact::LeasesDrained).unwrap();
             assert_eq!(actions, vec![Action::CommitDiscard(target)]);
 
             // Action::CommitDiscard -> Fact::Discarded
             host.punch_hole(backing_id, 0, BLOCK_SIZE).unwrap();
-            let (state, actions) = step(state, Fact::Discarded).unwrap();
+            let (state, actions) = memory::step(state, Fact::Discarded).unwrap();
             assert_eq!(state, RetireState::Completed { target });
             assert_eq!(actions, vec![Action::ReplyCompleted]);
 
@@ -377,13 +376,13 @@ fn split_early_counterexample_demo() {
         first_block: 0,
         count: 1,
     };
-    let (state, _) = begin(RetireRequest {
+    let (state, _) = memory::begin(RetireRequest {
         target,
         projections: BTreeSet::new(),
         on_violation: OnViolation::Trap,
     });
     assert_eq!(
-        step(state, Fact::LeasesDrained),
+        memory::step(state, Fact::LeasesDrained),
         Err(RetireError::LeasesBeforeGrace)
     );
 

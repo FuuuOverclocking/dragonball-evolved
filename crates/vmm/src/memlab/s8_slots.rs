@@ -12,8 +12,9 @@ use primitive::{Gpa, GpaRange, MemslotId, VcpuId};
 
 use crate::kvm::{KvmContext, KvmVm, MemslotFlags};
 use crate::memlab::backing::{Reservation, SealedMemfd};
-use crate::memlab::guest::{InitialSlot, Lab, write_bytes};
-use crate::memlab::interp::{Interp, program};
+use crate::memlab::guest::{InitialSlot, Lab};
+use crate::memlab::interp::Interp;
+use crate::memlab::{guest, interp};
 
 const MIB: usize = 0x10_0000;
 const ENTRY: Gpa = Gpa::new(0x1000);
@@ -99,9 +100,9 @@ fn run_s8a(config: QuirkConfig) {
         },
     );
 
-    let code = program(ENTRY);
+    let code = interp::program(ENTRY);
     // SAFETY: `ptrs[0]` maps `[0, 1 MiB)` and no vCPU is running yet.
-    unsafe { write_bytes(ptrs[0], usize::try_from(ENTRY.raw()).unwrap(), &code) };
+    unsafe { guest::write_bytes(ptrs[0], usize::try_from(ENTRY.raw()).unwrap(), &code) };
     let probe_ptr = ptrs[2];
 
     let mut interp = Interp::new(lab.create_vcpu(VcpuId::new(0), ENTRY));

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use primitive::{BackingId, GpaRange, MemslotId};
 
-use crate::geometry::slot_range;
+use crate::geometry;
 use crate::map::{MemoryAccess, MemoryMap, RegionKind, SlotOwner};
 
 /// Pure projection of one active KVM memslot.
@@ -73,7 +73,7 @@ pub fn project_memslots(map: &MemoryMap) -> MemslotTable {
                         "MemoryMap integrity guarantees VirtioMemSlot binds a VirtioMem region"
                     );
                 };
-                let gpa_range = slot_range(region_range, slot_size, slot_idx).expect(
+                let gpa_range = geometry::slot_range(region_range, slot_size, slot_idx).expect(
                     "MemoryMap integrity guarantees virtio-mem slot index lies within slot_count",
                 );
                 let delta = gpa_range.start().raw() - region_range.start().raw();

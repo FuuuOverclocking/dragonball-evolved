@@ -18,7 +18,7 @@ use kvm_bindings::KVM_MP_STATE_HALTED;
 use primitive::{Gpa, PioPort};
 
 use crate::kvm::kick::KickSignal;
-use crate::kvm::vcpu::tests::setup_real_mode_vcpu;
+use crate::kvm::vcpu;
 use crate::kvm::vcpu::{KvmVcpu, VcpuExit};
 
 fn set_immediate_exit(vcpu: &mut KvmVcpu) {
@@ -37,7 +37,7 @@ fn cross_page_mmio_write_needs_second_run_before_eintr() {
         0x41, // inc cx
         0xeb, 0xfe, // jmp $
     ];
-    let (_vm, _page, mut vcpu) = setup_real_mode_vcpu(&code);
+    let (_vm, _page, mut vcpu) = vcpu::tests::setup_real_mode_vcpu(&code);
 
     let mut fragments: Vec<(Gpa, Vec<u8>)> = Vec::new();
 
@@ -97,7 +97,7 @@ fn cross_page_mmio_read_completes_before_eintr() {
         0x41, // inc cx
         0xeb, 0xfe, // jmp $
     ];
-    let (_vm, _page, mut vcpu) = setup_real_mode_vcpu(&code);
+    let (_vm, _page, mut vcpu) = vcpu::tests::setup_real_mode_vcpu(&code);
     let pattern: [u8; 4] = [0x78, 0x56, 0x34, 0x12];
 
     let mut fragments: Vec<(Gpa, usize)> = Vec::new();
@@ -164,7 +164,7 @@ fn single_mmio_write_then_eintr() {
         0x41, // inc cx
         0xeb, 0xfe, // jmp $
     ];
-    let (_vm, _page, mut vcpu) = setup_real_mode_vcpu(&code);
+    let (_vm, _page, mut vcpu) = vcpu::tests::setup_real_mode_vcpu(&code);
 
     match vcpu.run().unwrap() {
         VcpuExit::MmioWrite { addr, data } => {
@@ -195,7 +195,7 @@ fn single_mmio_write_then_eintr() {
 fn pio_in_completes_before_eintr() {
     // mov dx, 0x3f8; in al, dx; jmp $
     let code = [0xba, 0xf8, 0x03, 0xec, 0xeb, 0xfe];
-    let (_vm, _page, mut vcpu) = setup_real_mode_vcpu(&code);
+    let (_vm, _page, mut vcpu) = vcpu::tests::setup_real_mode_vcpu(&code);
 
     match vcpu.run().unwrap() {
         VcpuExit::IoIn { port, data } => {
@@ -224,7 +224,7 @@ fn pio_in_completes_before_eintr() {
 fn rep_insb_into_ram_stops_at_iteration_boundary() {
     // rep insb; mov dx, 0x3f9; out dx, al; jmp $
     let code = [0xf3, 0x6c, 0xba, 0xf9, 0x03, 0xee, 0xeb, 0xfe];
-    let (_vm, page, mut vcpu) = setup_real_mode_vcpu(&code);
+    let (_vm, page, mut vcpu) = vcpu::tests::setup_real_mode_vcpu(&code);
 
     let mut sregs = vcpu.sregs().unwrap();
     sregs.es.base = 0;
@@ -319,7 +319,7 @@ fn kick_during_in_kernel_hlt_returns_eintr() {
     // hlt; jmp $
     let code = [0xf4, 0xeb, 0xfe];
     let signal = KickSignal::install().unwrap();
-    let (_vm, _page, vcpu) = setup_real_mode_vcpu(&code);
+    let (_vm, _page, vcpu) = vcpu::tests::setup_real_mode_vcpu(&code);
 
     let (tx, rx) = mpsc::channel();
     let barrier = Barrier::new(2);

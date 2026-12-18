@@ -1,12 +1,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
-use std::hint::black_box;
-use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
+use std::{hint, io};
 
-use hyper_uds::{Body, Client, HeaderMap, Request, Response, UnixStream, Uri, serve_connection};
+use hyper_uds::{Body, Client, HeaderMap, Request, Response, UnixStream, Uri};
 
 struct CountingAllocator;
 static COUNTING: AtomicBool = AtomicBool::new(false);
@@ -68,13 +67,13 @@ async fn roundtrip(client: &mut Client, bytes: &[u8], fd: &mut Option<OwnedFd>) 
     if !response.body().fds().is_empty() {
         *fd = response.body_mut().fds_mut().take_named("file");
     }
-    black_box(response);
+    hint::black_box(response);
     Ok(())
 }
 
 async fn rpc_bench(size: usize, with_fd: bool, iterations: usize, profile: bool) -> io::Result<()> {
     let (client, server) = UnixStream::pair()?;
-    let server = tokio::spawn(serve_connection(server, |request| async {
+    let server = tokio::spawn(hyper_uds::serve_connection(server, |request| async {
         Ok(Response::new(request.into_body()))
     }));
     let mut client = Client::new(client);
@@ -134,12 +133,12 @@ fn parser_bench(iterations: usize) {
     let parse = || {
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut request = httparse::Request::new(&mut headers);
-        black_box(request.parse(black_box(raw)).unwrap());
+        hint::black_box(request.parse(hint::black_box(raw)).unwrap());
     };
     let materialize = || {
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut parsed = httparse::Request::new(&mut headers);
-        parsed.parse(black_box(raw)).unwrap();
+        parsed.parse(hint::black_box(raw)).unwrap();
         let mut request = Request::new(Body::from(b"{}"));
         *request.method_mut() = parsed.method.unwrap().parse().unwrap();
         *request.uri_mut() = parsed.path.unwrap().parse().unwrap();
@@ -150,7 +149,7 @@ fn parser_bench(iterations: usize) {
                 hyper_uds::header::HeaderValue::from_bytes(header.value).unwrap(),
             );
         }
-        black_box(request);
+        hint::black_box(request);
     };
     for (name, operation) in [
         ("httparse", &parse as &dyn Fn()),

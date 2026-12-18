@@ -7,7 +7,8 @@ use std::ptr::NonNull;
 use primitive::{BackingId, Gpa, GpaRange, RegionId};
 use rustix::mm::ProtFlags;
 
-use crate::backing::{SealedMemfd, ShellError, host_page_size};
+use crate::backing;
+use crate::backing::{SealedMemfd, ShellError};
 use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
 use crate::project::MemslotSpec;
 use crate::reservation::Reservation;
@@ -80,7 +81,7 @@ impl HostMemory {
                 "only SealedMemfd backing is currently supported",
             ));
         }
-        if spec.page_size != host_page_size() {
+        if spec.page_size != backing::host_page_size() {
             return Err(ShellError::Unsupported(
                 "backing page size must match host page size (hugetlbfs not yet supported)",
             ));
@@ -259,16 +260,16 @@ mod tests {
     use core::num::NonZeroU64;
 
     use primitive::{BackingId, Gpa, GpaRange, MemslotId, Pow2, RegionId};
-    use rustix::io::pread;
+    use rustix::io;
 
     use super::HostMemory;
-    use crate::backing::{ShellError, host_page_size};
+    use crate::backing::ShellError;
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
-    use crate::project::project_memslots;
+    use crate::{backing, project};
 
     #[test]
     fn realize_write_hva_matches_pread_and_punch_hole_zeroes() {
-        let page = host_page_size();
+        let page = backing::host_page_size();
         let p = page.get();
         let backing_id = BackingId::new(0);
         let ram_id = RegionId::new(1);
@@ -319,7 +320,7 @@ mod tests {
         assert!(host.is_mapped(pmem_id));
 
         // Check memslot_host_addr matches HVA.
-        let table = project_memslots(&map);
+        let table = project::project_memslots(&map);
         let spec = table.get(&slot0).unwrap();
         let slot_hva = host.memslot_host_addr(spec).unwrap();
         assert_eq!(slot_hva, host.hva(ram_range.start()).unwrap());
@@ -334,7 +335,7 @@ mod tests {
 
         let memfd = host.backing(backing_id).unwrap();
         let mut buf = [0_u8; 4];
-        assert_eq!(pread(memfd.fd(), &mut buf[..], 0x40).unwrap(), 4);
+        assert_eq!(io::pread(memfd.fd(), &mut buf[..], 0x40).unwrap(), 4);
         assert_eq!(u32::from_le_bytes(buf), magic);
         assert!(memfd.allocated_bytes().unwrap() >= p);
 
@@ -361,7 +362,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_backing_and_ram_like_unmaps() {
-        let page = host_page_size();
+        let page = backing::host_page_size();
         let p = page.get();
         let mut host = HostMemory::new(16 * p).unwrap();
 

@@ -1,6 +1,7 @@
 //! 32-bit flat protected-mode guest helpers and minimal test VM harness.
 
-use std::ptr::{NonNull, copy_nonoverlapping};
+use std::ptr;
+use std::ptr::NonNull;
 
 use iced_x86::IcedError;
 use iced_x86::code_asm::{CodeAssembler, dx, eax, edx};
@@ -177,7 +178,7 @@ impl Lab {
 pub(super) unsafe fn write_bytes(base: NonNull<u8>, offset: usize, bytes: &[u8]) {
     // SAFETY: Caller guarantees the destination range is mapped, writable, and unaliased.
     unsafe {
-        copy_nonoverlapping(bytes.as_ptr(), base.as_ptr().add(offset), bytes.len());
+        ptr::copy_nonoverlapping(bytes.as_ptr(), base.as_ptr().add(offset), bytes.len());
     }
 }
 

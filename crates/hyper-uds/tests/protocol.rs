@@ -1,13 +1,12 @@
 use std::fs::File;
-use std::future::ready;
 use std::io::{self, Read, Write};
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::thread;
 use std::time::Duration;
+use std::{future, mem, thread};
 
-use hyper_uds::{Body, Request, Response, StatusCode, UnixStream, serve_connection};
+use hyper_uds::{Body, Request, Response, StatusCode, UnixStream};
 
 const VALID_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n";
 
@@ -26,7 +25,8 @@ where
             .build()?
             .block_on(async move {
                 let stream = UnixStream::from_std(server)?;
-                serve_connection(stream, move |request| ready(service(request))).await
+                hyper_uds::serve_connection(stream, move |request| future::ready(service(request)))
+                    .await
             })
     });
     (client, handle)
@@ -90,7 +90,7 @@ fn send_with_fds(stream: &StdUnixStream, bytes: &[u8], fds: &[RawFd]) -> io::Res
     };
     let control_len = unsafe { libc::CMSG_SPACE(size_of_val(fds) as u32) as usize };
     let mut control = vec![0usize; control_len.div_ceil(size_of::<usize>())];
-    let mut message: libc::msghdr = unsafe { zeroed() };
+    let mut message: libc::msghdr = unsafe { mem::zeroed() };
     message.msg_iov = &mut iov;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();

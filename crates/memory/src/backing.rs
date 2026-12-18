@@ -4,10 +4,8 @@ use std::ffi::CStr;
 
 use primitive::{BackingId, GpaRange, Pow2, RegionId};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{
-    FallocateFlags, MemfdFlags, SealFlags, fallocate, fcntl_add_seals, fstat, ftruncate,
-    memfd_create,
-};
+use rustix::fs;
+use rustix::fs::{FallocateFlags, MemfdFlags, SealFlags};
 
 /// Queries the host OS base page size at runtime (`sysconf(_SC_PAGESIZE)`).
 ///
@@ -90,17 +88,17 @@ impl SealedMemfd {
             });
         }
 
-        let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).map_err(
+        let fd = fs::memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).map_err(
             |source| ShellError::Io {
                 op: "memfd_create",
                 source,
             },
         )?;
-        ftruncate(&fd, size).map_err(|source| ShellError::Io {
+        fs::ftruncate(&fd, size).map_err(|source| ShellError::Io {
             op: "ftruncate",
             source,
         })?;
-        fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL).map_err(
+        fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL).map_err(
             |source| ShellError::Io {
                 op: "fcntl_add_seals",
                 source,
@@ -152,7 +150,7 @@ impl SealedMemfd {
             });
         }
 
-        fallocate(
+        fs::fallocate(
             &self.fd,
             FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
             offset,
@@ -166,7 +164,7 @@ impl SealedMemfd {
 
     /// Returns the bytes currently allocated in the page cache for this backing (`st_blocks * 512`).
     pub fn allocated_bytes(&self) -> Result<u64, ShellError> {
-        let stat = fstat(&self.fd).map_err(|source| ShellError::Io {
+        let stat = fs::fstat(&self.fd).map_err(|source| ShellError::Io {
             op: "fstat",
             source,
         })?;
@@ -181,7 +179,7 @@ impl SealedMemfd {
 
 #[cfg(test)]
 mod tests {
-    use rustix::fs::ftruncate;
+    use rustix::fs;
 
     use super::{SealedMemfd, ShellError, host_page_size};
 
@@ -202,8 +200,8 @@ mod tests {
         assert_eq!(memfd.allocated_bytes().unwrap(), 0);
 
         // F_SEAL_SHRINK and F_SEAL_GROW prevent resizing in either direction.
-        assert!(ftruncate(memfd.fd(), page).is_err());
-        assert!(ftruncate(memfd.fd(), 4 * page).is_err());
+        assert!(fs::ftruncate(memfd.fd(), page).is_err());
+        assert!(fs::ftruncate(memfd.fd(), 4 * page).is_err());
 
         // Out-of-bounds and unaligned punch_hole calls are rejected cleanly.
         assert!(matches!(memfd.punch_hole(0, 0), Err(ShellError::ZeroSized)));

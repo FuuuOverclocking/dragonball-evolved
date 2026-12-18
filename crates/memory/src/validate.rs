@@ -2,9 +2,8 @@ use std::collections::BTreeSet;
 
 use primitive::{Pow2, RegionId};
 
-use crate::geometry::{
-    HostGeometry, VirtioMemConfig, VirtioMemConfigError, validate_virtio_mem_config,
-};
+use crate::geometry;
+use crate::geometry::{HostGeometry, VirtioMemConfig, VirtioMemConfigError};
 use crate::map::{MemoryMap, RegionKind, SlotOwner};
 
 /// Device-side `virtio-mem` state exposed for cross-layer restore validation.
@@ -166,7 +165,7 @@ pub fn validate_restore(
             arch_min_block_size: input.arch_min_block_size,
             slot_budget: input.max_memslots,
         };
-        let geom = validate_virtio_mem_config(&cfg, &host).map_err(|source| {
+        let geom = geometry::validate_virtio_mem_config(&cfg, &host).map_err(|source| {
             RestoreValidationError::InvalidVirtioMemConfig {
                 region: view.region,
                 source,

@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 
 use api::boot::BootConfig;
 
-use crate::arch::x86_64::pvh::tests::guest_kernel;
-use crate::devices::serial::com1_offset;
+use crate::arch::x86_64::pvh;
+use crate::devices::serial;
 use crate::devices::serial::testing::CaptureConsole;
 use crate::host::HostCapabilities;
 use crate::kvm::{KickSignal, KvmContext, VcpuExit};
-use crate::machine::{Machine, MachineSpec, MachineSpecDraft, build_pvh_machine};
+use crate::machine;
+use crate::machine::{Machine, MachineSpec, MachineSpecDraft};
 
 const GUEST_MEMORY_MIB: u32 = 256;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -46,7 +47,7 @@ fn complete_banner_line(output: &[u8]) -> Option<String> {
 
 #[test]
 fn boots_pvh_kernel_to_serial_banner() {
-    let Some(kernel) = guest_kernel() else {
+    let Some(kernel) = pvh::tests::guest_kernel() else {
         eprintln!("skipping PVH boot smoke test: no guest kernel image found");
         return;
     };
@@ -72,7 +73,7 @@ fn boots_pvh_kernel_to_serial_banner() {
         vm,
         mut serial,
         mut vcpus,
-    } = build_pvh_machine(&ctx, &host, &spec, Box::new(console.clone())).unwrap();
+    } = machine::build_pvh_machine(&ctx, &host, &spec, Box::new(console.clone())).unwrap();
     let vcpu = vcpus.pop().unwrap();
 
     let signal = KickSignal::install().unwrap();
@@ -101,7 +102,7 @@ fn boots_pvh_kernel_to_serial_banner() {
         loop {
             match bound.run().unwrap() {
                 VcpuExit::IoOut { port, data } => {
-                    if let Some(offset) = com1_offset(port) {
+                    if let Some(offset) = serial::com1_offset(port) {
                         for &byte in data {
                             serial.pio_write(offset, byte).unwrap();
                         }
@@ -112,7 +113,7 @@ fn boots_pvh_kernel_to_serial_banner() {
                     }
                 }
                 VcpuExit::IoIn { port, data } => {
-                    if let Some(offset) = com1_offset(port) {
+                    if let Some(offset) = serial::com1_offset(port) {
                         for byte in data.iter_mut() {
                             *byte = serial.pio_read(offset);
                         }

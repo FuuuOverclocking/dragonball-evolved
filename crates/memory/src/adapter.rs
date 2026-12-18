@@ -93,13 +93,13 @@ mod tests {
     use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
 
     use super::boot_guest_memory;
-    use crate::backing::host_page_size;
+    use crate::backing;
     use crate::host::HostMemory;
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
 
     #[test]
     fn boot_guest_memory_writes_alias_host_hva_and_drop_does_not_unmap() {
-        let page = host_page_size();
+        let page = backing::host_page_size();
         let p = page.get();
 
         let b0 = BackingId::new(0);

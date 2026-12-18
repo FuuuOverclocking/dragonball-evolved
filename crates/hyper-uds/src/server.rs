@@ -1,5 +1,5 @@
-use std::future::{Future, pending};
-use std::io;
+use std::future::Future;
+use std::{future, io};
 
 use http::{Request, Response};
 use tokio::net::{UnixListener, UnixStream};
@@ -76,7 +76,7 @@ where
     F: FnMut(Request<Body>) -> Fut,
     Fut: Future<Output = io::Result<Response<Body>>>,
 {
-    serve_connection_with_shutdown(stream, limits, service, pending()).await
+    serve_connection_with_shutdown(stream, limits, service, future::pending()).await
 }
 
 pub async fn serve_connection_with_shutdown<F, Fut, S>(

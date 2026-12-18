@@ -152,7 +152,7 @@ fn reserve_32bit_hole(map: MemoryMap, tss_end: u64) -> Result<MemoryMap, LayoutE
 
 #[cfg(test)]
 mod tests {
-    use memory::project_memslots;
+
     use primitive::{GpaRange, Pow2, RegionId};
 
     use super::{
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(regions[0].1.backing, GUEST_RAM_BACKING);
         assert_eq!(regions[0].1.backing_offset, 0);
 
-        let slots = project_memslots(&map);
+        let slots = memory::project_memslots(&map);
         assert_eq!(slots.len(), 1);
     }
 
@@ -212,7 +212,7 @@ mod tests {
         );
         assert_eq!(regions[0].1.id, LOW_RAM);
         assert!(map.region(HIGH_RAM).is_none());
-        assert_eq!(project_memslots(&map).len(), 1);
+        assert_eq!(memory::project_memslots(&map).len(), 1);
     }
 
     #[test]
@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(regions[1].1.id, HIGH_RAM);
         assert_eq!(regions[1].1.backing_offset, 3 * GIB);
 
-        let slots = project_memslots(&map);
+        let slots = memory::project_memslots(&map);
         assert_eq!(slots.len(), 2);
     }
 

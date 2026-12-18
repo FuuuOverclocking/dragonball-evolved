@@ -71,8 +71,8 @@
 //! on the reader side, preserving the identical Dekker invariant.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, atomic};
 
 /// Cache-line padded per-reader slot (128-byte aligned to avoid false sharing even with adjacent
 /// line prefetchers).
@@ -196,7 +196,7 @@ impl QsbrDomain {
         let target = prev
             .checked_add(1)
             .expect("QSBR global epoch overflowed u64");
-        fence(Ordering::SeqCst);
+        atomic::fence(Ordering::SeqCst);
         GraceTicket { target }
     }
 
@@ -245,7 +245,7 @@ impl QsbrReader {
         self.domain.slots[self.idx]
             .epoch
             .store(g, Ordering::Release);
-        fence(Ordering::SeqCst);
+        atomic::fence(Ordering::SeqCst);
         OnlineReader { reader: Some(self) }
     }
 }

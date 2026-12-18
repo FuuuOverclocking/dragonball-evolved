@@ -10,9 +10,8 @@ use iced_x86::code_asm::{dword_ptr, eax};
 use primitive::{Gpa, GpaRange, MemslotId, PioPort, VcpuId};
 
 use crate::kvm::VcpuExit;
-use crate::memlab::guest::{
-    InitialSlot, Lab, PORT_DONE, PORT_REPORT, assemble32, emit_out_eax, write_bytes,
-};
+use crate::memlab::guest;
+use crate::memlab::guest::{InitialSlot, Lab, PORT_DONE, PORT_REPORT};
 
 #[test]
 fn s1_straddling_slot_load_and_hole_mmio() {
@@ -53,30 +52,30 @@ fn s1_straddling_slot_load_and_hole_mmio() {
     // (0x30_0000..0x30_0004).
     // SAFETY: `ptrs[1]` and `ptrs[2]` are valid 1 MiB writable mappings and no vCPU runs yet.
     unsafe {
-        write_bytes(ptrs[1], 0x0f_fffc, &[0x11, 0x22, 0x33, 0x44]);
-        write_bytes(ptrs[2], 0x0, &[0x55, 0x66, 0x77, 0x88]);
+        guest::write_bytes(ptrs[1], 0x0f_fffc, &[0x11, 0x22, 0x33, 0x44]);
+        guest::write_bytes(ptrs[2], 0x0, &[0x55, 0x66, 0x77, 0x88]);
     }
 
-    let code = assemble32(entry.raw(), |a| {
+    let code = guest::assemble32(entry.raw(), |a| {
         // Unaligned 32-bit load straddling slot 1 / slot 2 boundary -> 0x6655_4433.
         a.mov(eax, dword_ptr(0x2f_fffe_u32))?;
-        emit_out_eax(a, PORT_REPORT)?;
+        guest::emit_out_eax(a, PORT_REPORT)?;
 
         // Store into slot 2 -> memfd offset 0x20_0004.
         a.mov(dword_ptr(0x30_0004_u32), 0xcafe_f00d_u32)?;
 
         // Load from unmapped hole at 0x18_0000 -> MmioRead (host fills 0x5a5a_5a5a).
         a.mov(eax, dword_ptr(0x18_0000_u32))?;
-        emit_out_eax(a, PORT_REPORT)?;
+        guest::emit_out_eax(a, PORT_REPORT)?;
 
         // Store into unmapped hole at 0x18_0010 -> MmioWrite.
         a.mov(dword_ptr(0x18_0010_u32), 0x1234_5678_u32)?;
 
-        emit_out_eax(a, PORT_DONE)?;
+        guest::emit_out_eax(a, PORT_DONE)?;
         a.hlt()
     });
     // SAFETY: `ptrs[0]` maps `[0, 0x10_0000)` and no vCPU is running yet.
-    unsafe { write_bytes(ptrs[0], 0x1000, &code) };
+    unsafe { guest::write_bytes(ptrs[0], 0x1000, &code) };
 
     let mut vcpu = lab.create_vcpu(VcpuId::new(0), entry);
 

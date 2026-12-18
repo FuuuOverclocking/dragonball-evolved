@@ -8,16 +8,17 @@ use std::time::Duration;
 use memory::HostMemory;
 use primitive::VcpuId;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{self, Instant};
 
 use crate::devices::serial::SerialPort;
 use crate::kvm::{KickSignal, KvmVm, VcpuKicker};
 use crate::lifecycle::{
     Action, AllExited, Event, Executor, ExitFacts, FaultFact, Finished, Phase, Running, Step,
-    StopCause, step,
+    StopCause,
 };
-use crate::machine::{Machine, handle_slow_access};
-use crate::vcpu::{REPORTS_PER_VCPU, RunTargetWriter, VcpuReport, run_target_slot, spawn_vcpu};
+use crate::machine::{Machine, dispatch};
+use crate::vcpu::{REPORTS_PER_VCPU, RunTargetWriter, VcpuReport};
+use crate::{lifecycle, vcpu};
 
 struct VcpuHandle {
     writer: RunTargetWriter,
@@ -90,8 +91,8 @@ impl RunningMachine {
         let mut spawn_faults = Vec::new();
         for vcpu in vcpus {
             let id = vcpu.id();
-            let (writer, reader) = run_target_slot();
-            match spawn_vcpu(vcpu, signal, reader, report_tx.clone()) {
+            let (writer, reader) = vcpu::run_target_slot();
+            match vcpu::spawn_vcpu(vcpu, signal, reader, report_tx.clone()) {
                 Ok(join) => {
                     let handle = VcpuHandle {
                         writer,
@@ -143,7 +144,7 @@ impl RunningMachine {
             },
             _ = async {
                 if let Some(at) = deadline {
-                    sleep_until(at).await;
+                    time::sleep_until(at).await;
                 }
             }, if deadline.is_some() => MachineEvent::StoppingDeadline,
             else => std::future::pending().await,
@@ -188,7 +189,7 @@ impl RunningMachine {
                 Progress::Running(self)
             }
             VcpuReport::SlowExit(slow) => {
-                let outcome = handle_slow_access(&mut self.serial, &slow.access);
+                let outcome = dispatch::handle_slow_access(&mut self.serial, &slow.access);
                 // Publish `Exit` and kick every vCPU before replying, so the replying vCPU observes
                 // its exit target on its next `Interrupted` exit.
                 let progress = match outcome.stop {
@@ -216,7 +217,7 @@ impl RunningMachine {
     }
 
     fn advance(mut self, event: Event) -> Progress {
-        match step(self.phase, event) {
+        match lifecycle::step(self.phase, event) {
             Step::Continue(next, actions) => {
                 self.phase = next;
                 for action in actions {
@@ -278,14 +279,13 @@ mod tests {
     use api::boot::BootConfig;
 
     use super::{Progress, RunningMachine};
-    use crate::arch::x86_64::pvh::tests::guest_kernel;
+    use crate::arch::x86_64::pvh;
     use crate::devices::serial::testing::CaptureConsole;
     use crate::host::HostCapabilities;
     use crate::kvm::{KickSignal, KvmContext};
-    use crate::lifecycle::{
-        ExitFacts, GuestExitEvent, HostStopTrigger, StopCause, derive_exit_code,
-    };
-    use crate::machine::{MachineSpec, MachineSpecDraft, build_pvh_machine};
+    use crate::lifecycle::{ExitFacts, GuestExitEvent, HostStopTrigger, StopCause};
+    use crate::machine::{MachineSpec, MachineSpecDraft};
+    use crate::{lifecycle, machine};
 
     async fn run_to_exit(mut progress: Progress) -> ExitFacts {
         loop {
@@ -305,7 +305,7 @@ mod tests {
         cpus: u32,
         pre_stop: Option<HostStopTrigger>,
     ) -> Option<(ExitFacts, Vec<u8>, Duration)> {
-        let Some(kernel) = guest_kernel() else {
+        let Some(kernel) = pvh::tests::guest_kernel() else {
             eprintln!("skipping machine::run test: no guest kernel image found");
             return None;
         };
@@ -324,7 +324,8 @@ mod tests {
         };
         let spec = MachineSpec::from_draft(&draft, &host).unwrap();
         let console = CaptureConsole::default();
-        let machine = build_pvh_machine(&ctx, &host, &spec, Box::new(console.clone())).unwrap();
+        let machine =
+            machine::build_pvh_machine(&ctx, &host, &spec, Box::new(console.clone())).unwrap();
         let signal = KickSignal::install().unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -373,7 +374,7 @@ mod tests {
             facts.guest_events
         );
         assert!(facts.host_triggers.is_empty());
-        assert_eq!(derive_exit_code(&facts), 0);
+        assert_eq!(lifecycle::derive_exit_code(&facts), 0);
         assert!(console.contains("Linux version"), "console:\n{console}");
         assert!(console.contains("Kernel panic"), "console:\n{console}");
     }
@@ -412,7 +413,7 @@ mod tests {
             facts.guest_events
         );
         assert!(facts.host_triggers.is_empty());
-        assert_eq!(derive_exit_code(&facts), 0);
+        assert_eq!(lifecycle::derive_exit_code(&facts), 0);
     }
 
     #[test]
@@ -425,6 +426,6 @@ mod tests {
             BTreeSet::from([HostStopTrigger::ShutdownVmm])
         );
         assert!(facts.faults.is_empty());
-        assert_eq!(derive_exit_code(&facts), 0);
+        assert_eq!(lifecycle::derive_exit_code(&facts), 0);
     }
 }

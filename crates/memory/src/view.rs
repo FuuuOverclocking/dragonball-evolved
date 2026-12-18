@@ -548,16 +548,16 @@ mod tests {
     use primitive::{BackingId, Gpa, GpaRange, Pow2, RegionId};
 
     use super::{AccessError, ViewCell, ViewError, ViewSnapshot, VirtioMemViewInput};
-    use crate::backing::host_page_size;
     use crate::dirty::DirtyBitmap;
     use crate::host::HostMemory;
-    use crate::lease::{LeaseTable, observe_leases_drained};
+    use crate::lease::LeaseTable;
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
     use crate::qsbr::QsbrDomain;
+    use crate::{backing, lease};
 
     #[test]
     fn cross_region_rw_permissions_dirty_unplugged_and_cross_block_leases() {
-        let page = host_page_size();
+        let page = backing::host_page_size();
         let p = page.get();
         let block_size = Pow2::new(2 * p).unwrap();
 
@@ -758,16 +758,16 @@ mod tests {
             let guard = reader.view(&cell);
             guard.lease_read(&[(Gpa::new(6 * p), 16)]).unwrap()
         };
-        assert!(observe_leases_drained(&fresh_proof, std::slice::from_ref(&c0)).is_none());
+        assert!(lease::observe_leases_drained(&fresh_proof, std::slice::from_ref(&c0)).is_none());
         drop(live_lease);
-        assert!(observe_leases_drained(&fresh_proof, std::slice::from_ref(&c0)).is_some());
+        assert!(lease::observe_leases_drained(&fresh_proof, std::slice::from_ref(&c0)).is_some());
 
         retired.free(&fresh_proof).unwrap();
     }
 
     #[test]
     fn counted_region_leases_and_hidden_exclusion() {
-        let page = host_page_size();
+        let page = backing::host_page_size();
         let p = page.get();
 
         let b0 = BackingId::new(0);

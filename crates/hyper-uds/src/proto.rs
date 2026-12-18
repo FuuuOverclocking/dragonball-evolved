@@ -1,5 +1,5 @@
-use std::future::{Future, pending};
-use std::io;
+use std::future::Future;
+use std::{future, io};
 
 use http::header::{
     CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
@@ -179,7 +179,7 @@ impl Connection {
     }
 
     pub(crate) async fn receive(&mut self, head: Incoming<'_>) -> io::Result<Option<bool>> {
-        self.receive_with_shutdown(head, pending()).await
+        self.receive_with_shutdown(head, future::pending()).await
     }
 
     pub(crate) async fn receive_with_shutdown(

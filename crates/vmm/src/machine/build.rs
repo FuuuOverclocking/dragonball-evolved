@@ -3,17 +3,15 @@
 use std::io::{self, Write};
 
 use kvm_bindings::Msrs;
-use memory::{AdapterError, HostMemory, ShellError, boot_guest_memory, project_memslots};
+use memory::{AdapterError, HostMemory, ShellError};
 use primitive::{MemslotId, VcpuId};
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-use crate::arch::x86_64::acpi::{AcpiError, build_acpi_tables, write_acpi_tables};
-use crate::arch::x86_64::cpu::{
-    boot_fpu, boot_msrs, patch_cpuid, pvh_regs, pvh_sregs, set_lint_delivery_modes, write_boot_gdt,
-};
+use crate::arch::x86_64::acpi::AcpiError;
 use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
-use crate::arch::x86_64::pvh::{BootError, load_pvh_kernel};
+use crate::arch::x86_64::pvh::BootError;
+use crate::arch::x86_64::{acpi, cpu, pvh};
 use crate::devices::serial::{COM1_GSI, SerialPort};
 use crate::host::HostCapabilities;
 use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};
@@ -73,7 +71,7 @@ pub(crate) fn build_pvh_machine(
 ) -> Result<Machine, BuildError> {
     // Validate RAM layout and ACPI/vCPU count before allocating host memory or opening a KVM VM.
     let map = plan_guest_ram(spec.mem_size(), caps.page_size)?;
-    let acpi = build_acpi_tables(spec.vcpu_count())?;
+    let tables = acpi::build_acpi_tables(spec.vcpu_count())?;
 
     // Declare `host` before `vm` so an early error return still drops `vm` before `host`.
     let mut host = HostMemory::new(spec.mem_size())?;
@@ -82,7 +80,7 @@ pub(crate) fn build_pvh_machine(
     let vm = KvmVm::create(ctx)?;
     vm.disable_slot_zap_all()?;
 
-    for (slot, spec) in project_memslots(&map) {
+    for (slot, spec) in memory::project_memslots(&map) {
         let host_addr = host
             .memslot_host_addr(&spec)
             .ok_or(BuildError::MemslotNotMapped(slot))?;
@@ -100,13 +98,13 @@ pub(crate) fn build_pvh_machine(
 
     // SAFETY: `host` outlives `boot_mem`, no region is unmapped while active, and no vCPU has
     // been created or entered `KVM_RUN` yet.
-    let boot_mem = unsafe { boot_guest_memory(&host, &map) }?;
-    write_acpi_tables(&boot_mem, &acpi).map_err(BuildError::WriteAcpi)?;
-    let boot = load_pvh_kernel(&boot_mem, &map, spec.kernel(), spec.cmdline(), acpi.rsdp)?;
-    write_boot_gdt(&boot_mem)?;
+    let boot_mem = unsafe { memory::boot_guest_memory(&host, &map) }?;
+    acpi::write_acpi_tables(&boot_mem, &tables).map_err(BuildError::WriteAcpi)?;
+    let boot = pvh::load_pvh_kernel(&boot_mem, &map, spec.kernel(), spec.cmdline(), tables.rsdp)?;
+    cpu::write_boot_gdt(&boot_mem)?;
     drop(boot_mem);
 
-    let msr_entries = boot_msrs();
+    let msr_entries = cpu::boot_msrs();
     let msrs = Msrs::from_entries(&msr_entries)?;
     let total_vcpus = spec.vcpu_count().get();
     let mut vcpus = Vec::with_capacity(usize::from(total_vcpus));
@@ -117,7 +115,7 @@ pub(crate) fn build_pvh_machine(
         let vcpu = vm.create_vcpu(id)?;
 
         let mut cpuid = ctx.supported_cpuid().clone();
-        patch_cpuid(cpuid.as_mut_slice(), id, u32::from(total_vcpus));
+        cpu::patch_cpuid(cpuid.as_mut_slice(), id, u32::from(total_vcpus));
         vcpu.set_cpuid2(&cpuid)?;
 
         let written = vcpu.set_msrs(&msrs)?;
@@ -129,16 +127,16 @@ pub(crate) fn build_pvh_machine(
         }
 
         if i == 0 {
-            let sregs = pvh_sregs(vcpu.sregs()?);
+            let sregs = cpu::pvh_sregs(vcpu.sregs()?);
             vcpu.set_sregs(&sregs)?;
-            vcpu.set_regs(&pvh_regs(boot))?;
-            vcpu.set_fpu(&boot_fpu())?;
+            vcpu.set_regs(&cpu::pvh_regs(boot))?;
+            vcpu.set_fpu(&cpu::boot_fpu())?;
         }
         // APs stay in KVM's wait-for-SIPI state and the guest starts them with INIT-SIPI through
         // the in-kernel LAPIC.
 
         let mut lapic = vcpu.lapic()?;
-        set_lint_delivery_modes(&mut lapic);
+        cpu::set_lint_delivery_modes(&mut lapic);
         vcpu.set_lapic(&lapic)?;
 
         vcpus.push(vcpu);

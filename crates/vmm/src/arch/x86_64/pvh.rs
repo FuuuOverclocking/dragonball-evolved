@@ -8,8 +8,9 @@ use std::io;
 use std::path::Path;
 
 use linux_loader::cmdline::{self, Cmdline};
+use linux_loader::loader;
+use linux_loader::loader::KernelLoader;
 use linux_loader::loader::elf::{Elf, PvhBootCapability};
-use linux_loader::loader::{self, KernelLoader, load_cmdline};
 use linux_loader::start_info::{
     XEN_HVM_MEMMAP_TYPE_RAM, XEN_HVM_MEMMAP_TYPE_RESERVED, XEN_HVM_START_MAGIC_VALUE,
 };
@@ -199,7 +200,7 @@ pub(crate) fn load_pvh_kernel<M: GuestMemoryBackend>(
             other => BootError::Cmdline(other),
         })?;
     }
-    load_cmdline(mem, GuestAddress(CMDLINE_START.raw()), &cmd)?;
+    loader::load_cmdline(mem, GuestAddress(CMDLINE_START.raw()), &cmd)?;
 
     let memmap = build_memmap(map);
     let memmap_bytes = encode_memmap(&memmap);
@@ -224,7 +225,7 @@ pub(crate) mod tests {
         XEN_HVM_MEMMAP_TYPE_RAM, XEN_HVM_MEMMAP_TYPE_RESERVED, XEN_HVM_START_MAGIC_VALUE,
         hvm_memmap_table_entry, hvm_start_info,
     };
-    use memory::{HostMemory, boot_guest_memory, host_page_size};
+    use memory::HostMemory;
     use primitive::Pow2;
     use vm_memory::{Bytes, GuestAddress};
 
@@ -403,13 +404,13 @@ pub(crate) mod tests {
         };
 
         let size = 256 * MIB;
-        let map = plan_guest_ram(size, host_page_size()).unwrap();
+        let map = plan_guest_ram(size, memory::host_page_size()).unwrap();
         let mut host = HostMemory::new(size).unwrap();
         host.realize(&map).unwrap();
 
         // SAFETY: `host` outlives `boot_mem`, no region is unmapped while active, and no vCPUs
         // are running during boot loading.
-        let boot_mem = unsafe { boot_guest_memory(&host, &map) }.unwrap();
+        let boot_mem = unsafe { memory::boot_guest_memory(&host, &map) }.unwrap();
 
         let cmdline = "console=ttyS0 panic=-1";
         let boot = load_pvh_kernel(&boot_mem, &map, &kernel, cmdline, RSDP_START).unwrap();
@@ -457,13 +458,13 @@ pub(crate) mod tests {
 
     #[test]
     fn load_pvh_kernel_rejects_missing_file() {
-        let map = plan_guest_ram(MIN_GUEST_RAM, host_page_size()).unwrap();
+        let map = plan_guest_ram(MIN_GUEST_RAM, memory::host_page_size()).unwrap();
         let mut host = HostMemory::new(MIN_GUEST_RAM).unwrap();
         host.realize(&map).unwrap();
 
         // SAFETY: `host` outlives `boot_mem`, no region is unmapped while active, and no vCPUs
         // are running.
-        let boot_mem = unsafe { boot_guest_memory(&host, &map) }.unwrap();
+        let boot_mem = unsafe { memory::boot_guest_memory(&host, &map) }.unwrap();
         let err = load_pvh_kernel(
             &boot_mem,
             &map,

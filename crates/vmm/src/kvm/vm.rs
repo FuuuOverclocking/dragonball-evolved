@@ -171,10 +171,12 @@ fn to_kvm_memory_region(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::ptr::{NonNull, copy_nonoverlapping, null_mut};
+    use std::ptr;
+    use std::ptr::NonNull;
 
     use primitive::{GpaRange, Gsi, MemslotId, VcpuId};
-    use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
+    use rustix::mm;
+    use rustix::mm::{MapFlags, ProtFlags};
     use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
     use super::{KvmVm, MemslotFlags};
@@ -190,8 +192,8 @@ pub(super) mod tests {
             let len = 0x1000;
             // SAFETY: Anonymous private mapping with null address hint and non-zero length.
             let raw = unsafe {
-                mmap_anonymous(
-                    null_mut(),
+                mm::mmap_anonymous(
+                    ptr::null_mut(),
                     len,
                     ProtFlags::READ | ProtFlags::WRITE,
                     MapFlags::PRIVATE,
@@ -212,7 +214,7 @@ pub(super) mod tests {
             assert!(bytes.len() <= self.len);
             // SAFETY: `self.ptr` points to a valid writable `self.len`-byte mapping.
             unsafe {
-                copy_nonoverlapping(bytes.as_ptr(), self.ptr.as_ptr(), bytes.len());
+                ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.as_ptr(), bytes.len());
             }
         }
     }
@@ -221,7 +223,7 @@ pub(super) mod tests {
         fn drop(&mut self) {
             // SAFETY: `self.ptr` and `self.len` come from `mmap_anonymous` and are unmapped once.
             unsafe {
-                munmap(self.ptr.as_ptr().cast(), self.len).unwrap();
+                mm::munmap(self.ptr.as_ptr().cast(), self.len).unwrap();
             }
         }
     }
