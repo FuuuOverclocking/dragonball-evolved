@@ -88,7 +88,7 @@ impl Entry {
 
 #[cfg(test)]
 mod tests {
-    use log::{Level, MetadataBuilder};
+    use log::MetadataBuilder;
 
     use super::*;
 

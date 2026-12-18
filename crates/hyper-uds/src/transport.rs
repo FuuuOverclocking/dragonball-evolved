@@ -1,4 +1,4 @@
-use std::mem::{self, MaybeUninit, size_of};
+use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::task::{Poll, ready};
 use std::{future, io};

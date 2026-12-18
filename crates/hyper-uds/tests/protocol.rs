@@ -1,10 +1,9 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::mem::{self, size_of};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::time::Duration;
-use std::{future, thread};
+use std::{future, mem, thread};
 
 use hyper_uds::{Body, Request, Response, StatusCode, UnixStream};
 

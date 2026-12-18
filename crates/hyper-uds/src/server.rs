@@ -1,5 +1,4 @@
-use std::future::{self, Future};
-use std::io;
+use std::{future, io};
 
 use http::{Request, Response};
 use tokio::net::{UnixListener, UnixStream};

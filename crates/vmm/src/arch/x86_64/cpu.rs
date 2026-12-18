@@ -3,8 +3,6 @@
 //! Register, GDT, and segment encodings follow the Xen PVH 32-bit protected-mode entry ABI
 //! (`PE | ET`, flat 4 GiB code/data segments, paging and long mode disabled).
 
-use std::mem::size_of_val;
-
 use kvm_bindings::{
     kvm_cpuid_entry2, kvm_fpu, kvm_lapic_state, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs,
 };

@@ -137,10 +137,7 @@ impl VmmClient {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use api::lifecycle::BuildVm;
-    use api::{ApiErrorKind, RawVmmOp};
 
     use super::*;
 

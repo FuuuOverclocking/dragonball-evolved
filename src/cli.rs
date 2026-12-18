@@ -176,7 +176,6 @@ impl ParsedConfig for Config {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
 
     use api::config::ProcessConfig;
     use api::logger::LoggerConfig;
