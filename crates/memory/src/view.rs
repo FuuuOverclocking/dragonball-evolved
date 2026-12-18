@@ -548,12 +548,12 @@ mod tests {
     use primitive::{BackingId, Gpa, GpaRange, Pow2, RegionId};
 
     use super::{AccessError, ViewCell, ViewError, ViewSnapshot, VirtioMemViewInput};
+    use crate::backing;
     use crate::dirty::DirtyBitmap;
     use crate::host::HostMemory;
-    use crate::lease::LeaseTable;
+    use crate::lease::{self, LeaseTable};
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
     use crate::qsbr::QsbrDomain;
-    use crate::{backing, lease};
 
     #[test]
     fn cross_region_rw_permissions_dirty_unplugged_and_cross_block_leases() {

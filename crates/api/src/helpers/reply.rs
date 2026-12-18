@@ -158,8 +158,7 @@ impl<T: serde::Serialize + SplitFd> SerializeReply<crate::ApiResult<T>>
 
 #[cfg(test)]
 mod tests {
-    use std::panic;
-    use std::panic::AssertUnwindSafe;
+    use std::panic::{self, AssertUnwindSafe};
 
     use super::*;
     use crate::RawVmmOp;

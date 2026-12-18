@@ -13,9 +13,8 @@ use primitive::{BackingId, Gpa, GpaRange, MemslotId, Pow2, RegionId, VcpuId};
 
 use crate::kvm::MemslotFlags;
 use crate::memlab::backing::PAGE_SIZE;
-use crate::memlab::guest::{InitialSlot, Lab};
-use crate::memlab::interp::Interp;
-use crate::memlab::{guest, interp};
+use crate::memlab::guest::{self, InitialSlot, Lab};
+use crate::memlab::interp::{self, Interp};
 
 const MIB: u64 = 1 << 20;
 const MMIO_SENTINEL: u32 = 0x5e5e_5e5e;

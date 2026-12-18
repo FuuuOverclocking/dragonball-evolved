@@ -12,9 +12,8 @@ use primitive::{Gpa, GpaRange, MemslotId, VcpuId};
 
 use crate::kvm::{KvmContext, KvmVm, MemslotFlags};
 use crate::memlab::backing::{Reservation, SealedMemfd};
-use crate::memlab::guest::{InitialSlot, Lab};
-use crate::memlab::interp::Interp;
-use crate::memlab::{guest, interp};
+use crate::memlab::guest::{self, InitialSlot, Lab};
+use crate::memlab::interp::{self, Interp};
 
 const MIB: usize = 0x10_0000;
 const ENTRY: Gpa = Gpa::new(0x1000);

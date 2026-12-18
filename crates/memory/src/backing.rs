@@ -4,8 +4,7 @@ use std::ffi::CStr;
 
 use primitive::{BackingId, GpaRange, Pow2, RegionId};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs;
-use rustix::fs::{FallocateFlags, MemfdFlags, SealFlags};
+use rustix::fs::{self, FallocateFlags, MemfdFlags, SealFlags};
 
 /// Queries the host OS base page size at runtime (`sysconf(_SC_PAGESIZE)`).
 ///

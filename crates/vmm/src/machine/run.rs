@@ -13,12 +13,11 @@ use tokio::time::{self, Instant};
 use crate::devices::serial::SerialPort;
 use crate::kvm::{KickSignal, KvmVm, VcpuKicker};
 use crate::lifecycle::{
-    Action, AllExited, Event, Executor, ExitFacts, FaultFact, Finished, Phase, Running, Step,
+    self, Action, AllExited, Event, Executor, ExitFacts, FaultFact, Finished, Phase, Running, Step,
     StopCause,
 };
 use crate::machine::{Machine, dispatch};
-use crate::vcpu::{REPORTS_PER_VCPU, RunTargetWriter, VcpuReport};
-use crate::{lifecycle, vcpu};
+use crate::vcpu::{self, REPORTS_PER_VCPU, RunTargetWriter, VcpuReport};
 
 struct VcpuHandle {
     writer: RunTargetWriter,
@@ -283,9 +282,8 @@ mod tests {
     use crate::devices::serial::testing::CaptureConsole;
     use crate::host::HostCapabilities;
     use crate::kvm::{KickSignal, KvmContext};
-    use crate::lifecycle::{ExitFacts, GuestExitEvent, HostStopTrigger, StopCause};
-    use crate::machine::{MachineSpec, MachineSpecDraft};
-    use crate::{lifecycle, machine};
+    use crate::lifecycle::{self, ExitFacts, GuestExitEvent, HostStopTrigger, StopCause};
+    use crate::machine::{self, MachineSpec, MachineSpecDraft};
 
     async fn run_to_exit(mut progress: Progress) -> ExitFacts {
         loop {

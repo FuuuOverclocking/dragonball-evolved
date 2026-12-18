@@ -16,14 +16,14 @@ use api::machine::{SetConsole, SetCpus, SetMemoryMib};
 use api::{ApiError, ApiErrorKind, ApiResult, ReplyToken, VmmOp, VmmRequest};
 use logger::{info_unlimited, warn_unlimited};
 
+use crate::ProcessContext;
 use crate::host::HostCapabilities;
 use crate::kvm::KickSignal;
 use crate::lifecycle::{ExitFacts, HostSignal, HostStopTrigger, StopCause, VmmExit};
 use crate::machine::{
-    BuildError, MachineEvent, MachineSpec, MachineSpecDraft, Progress, RunningMachine,
+    self, BuildError, MachineEvent, MachineSpec, MachineSpecDraft, Progress, RunningMachine,
 };
 use crate::vmm_server::VmmServer;
-use crate::{ProcessContext, machine};
 
 /// Bound on how long stopping waits for every executor to exit.
 const STOPPING_TIMEOUT: Duration = Duration::from_secs(10);

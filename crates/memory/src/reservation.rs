@@ -1,15 +1,12 @@
 //! Contiguous VM-lifetime `PROT_NONE` virtual address reservation (`HVA = base + GPA`).
 
-use std::ptr;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
 use primitive::{Gpa, GpaRange};
 use rustix::fd::BorrowedFd;
-use rustix::mm;
-use rustix::mm::{MapFlags, ProtFlags};
+use rustix::mm::{self, MapFlags, ProtFlags};
 
-use crate::backing;
-use crate::backing::ShellError;
+use crate::backing::{self, ShellError};
 
 /// Virtual base alignment (1 GiB) so the low 30 bits of every HVA equal the low 30 bits of its
 /// GPA, preserving both 2 MiB and 1 GiB hugepage alignment eligibility.
@@ -288,8 +285,7 @@ mod tests {
     use primitive::{Gpa, GpaRange};
 
     use super::{RESERVATION_ALIGN, Reservation};
-    use crate::backing;
-    use crate::backing::ShellError;
+    use crate::backing::{self, ShellError};
 
     #[test]
     fn base_is_1gib_aligned_and_hva_equals_base_plus_gpa() {

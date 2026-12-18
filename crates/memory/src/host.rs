@@ -7,8 +7,7 @@ use std::ptr::NonNull;
 use primitive::{BackingId, Gpa, GpaRange, RegionId};
 use rustix::mm::ProtFlags;
 
-use crate::backing;
-use crate::backing::{SealedMemfd, ShellError};
+use crate::backing::{self, SealedMemfd, ShellError};
 use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
 use crate::project::MemslotSpec;
 use crate::reservation::Reservation;
@@ -263,9 +262,9 @@ mod tests {
     use rustix::io;
 
     use super::HostMemory;
-    use crate::backing::ShellError;
+    use crate::backing::{self, ShellError};
     use crate::map::{BackingKind, BackingSpec, MemoryAccess, MemoryMap, RegionKind, RegionRecord};
-    use crate::{backing, project};
+    use crate::project;
 
     #[test]
     fn realize_write_hva_matches_pread_and_punch_hole_zeroes() {

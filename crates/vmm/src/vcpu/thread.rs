@@ -206,10 +206,9 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{spawn_vcpu, stop_cause};
-    use crate::kvm::{KickSignal, VcpuExit, VcpuKicker};
+    use crate::kvm::{self, KickSignal, VcpuExit, VcpuKicker};
     use crate::lifecycle::{FaultFact, GuestExitEvent, StopCause};
-    use crate::vcpu::{REPORTS_PER_VCPU, SlowAccess, SlowExit, VcpuReport};
-    use crate::{kvm, vcpu};
+    use crate::vcpu::{self, REPORTS_PER_VCPU, SlowAccess, SlowExit, VcpuReport};
 
     fn recv_started(rx: &mut mpsc::Receiver<VcpuReport>) -> VcpuKicker {
         match rx.blocking_recv().unwrap() {

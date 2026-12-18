@@ -2,9 +2,9 @@ use std::mem;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use dragonball_evolved::cli::ParsedConfig;
-use dragonball_evolved::init::ShutdownSignals;
-use dragonball_evolved::{VERSION, VERSION_LONG, api_server, cli, cmds, init};
+use dragonball_evolved::cli::{self, ParsedConfig};
+use dragonball_evolved::init::{self, ShutdownSignals};
+use dragonball_evolved::{VERSION, VERSION_LONG, api_server, cmds};
 use logger::{error_unlimited, info_unlimited};
 use vmm::{KvmContext, ProcessContext, VmmExit};
 

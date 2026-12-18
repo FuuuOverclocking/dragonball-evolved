@@ -2,8 +2,7 @@ use std::collections::BTreeSet;
 
 use primitive::{Pow2, RegionId};
 
-use crate::geometry;
-use crate::geometry::{HostGeometry, VirtioMemConfig, VirtioMemConfigError};
+use crate::geometry::{self, HostGeometry, VirtioMemConfig, VirtioMemConfigError};
 use crate::map::{MemoryMap, RegionKind, SlotOwner};
 
 /// Device-side `virtio-mem` state exposed for cross-layer restore validation.

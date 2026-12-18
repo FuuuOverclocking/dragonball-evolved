@@ -3,8 +3,7 @@
 use primitive::PioPort;
 
 use crate::devices::i8042::{self, I8042_COMMAND_PORT, I8042_DATA_PORT};
-use crate::devices::serial;
-use crate::devices::serial::SerialPort;
+use crate::devices::serial::{self, SerialPort};
 use crate::lifecycle::{GuestExitEvent, StopCause};
 use crate::vcpu::SlowAccess;
 

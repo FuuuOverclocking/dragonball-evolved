@@ -10,8 +10,7 @@ use iced_x86::code_asm::{dword_ptr, eax};
 use primitive::{Gpa, GpaRange, MemslotId, PioPort, VcpuId};
 
 use crate::kvm::VcpuExit;
-use crate::memlab::guest;
-use crate::memlab::guest::{InitialSlot, Lab, PORT_DONE, PORT_REPORT};
+use crate::memlab::guest::{self, InitialSlot, Lab, PORT_DONE, PORT_REPORT};
 
 #[test]
 fn s1_straddling_slot_load_and_hole_mmio() {

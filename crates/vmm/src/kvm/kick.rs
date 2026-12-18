@@ -14,12 +14,11 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, atomic};
+use std::sync::atomic::{self, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use libc::{c_int, c_void, siginfo_t};
-use vmm_sys_util::signal;
-use vmm_sys_util::signal::SIGRTMIN;
+use vmm_sys_util::signal::{self, SIGRTMIN};
 
 use crate::kvm::error::KvmError;
 use crate::kvm::vcpu::{KvmVcpu, VcpuExit};
@@ -161,8 +160,7 @@ mod tests {
 
     use super::{KickError, KickSignal, VcpuKicker};
     use crate::kvm::context::KvmContext;
-    use crate::kvm::vcpu;
-    use crate::kvm::vcpu::VcpuExit;
+    use crate::kvm::vcpu::{self, VcpuExit};
     use crate::kvm::vm::KvmVm;
 
     // `jmp $`: tight infinite loop in real mode.

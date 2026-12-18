@@ -1,7 +1,6 @@
 //! 32-bit flat protected-mode guest helpers and minimal test VM harness.
 
-use std::ptr;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
 use iced_x86::IcedError;
 use iced_x86::code_asm::{CodeAssembler, dx, eax, edx};

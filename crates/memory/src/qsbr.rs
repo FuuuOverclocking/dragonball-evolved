@@ -71,8 +71,8 @@
 //! on the reader side, preserving the identical Dekker invariant.
 
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, atomic};
+use std::sync::Arc;
+use std::sync::atomic::{self, AtomicBool, AtomicU64, Ordering};
 
 /// Cache-line padded per-reader slot (128-byte aligned to avoid false sharing even with adjacent
 /// line prefetchers).

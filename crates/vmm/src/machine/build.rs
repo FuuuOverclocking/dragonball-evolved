@@ -8,10 +8,10 @@ use primitive::{MemslotId, VcpuId};
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-use crate::arch::x86_64::acpi::AcpiError;
+use crate::arch::x86_64::acpi::{self, AcpiError};
+use crate::arch::x86_64::cpu;
 use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
-use crate::arch::x86_64::pvh::BootError;
-use crate::arch::x86_64::{acpi, cpu, pvh};
+use crate::arch::x86_64::pvh::{self, BootError};
 use crate::devices::serial::{COM1_GSI, SerialPort};
 use crate::host::HostCapabilities;
 use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};

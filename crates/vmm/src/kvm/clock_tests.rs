@@ -11,8 +11,7 @@ use kvm_bindings::{
     kvm_pit_config, kvm_pit_state2, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
-use rustix::mm;
-use rustix::mm::{MapFlags, ProtFlags};
+use rustix::mm::{self, MapFlags, ProtFlags};
 use vmm_sys_util::{ioctl, ioctl_iow_nr};
 
 use crate::arch::x86_64::layout::{KVM_IDENTITY_MAP_START, KVM_TSS_START};

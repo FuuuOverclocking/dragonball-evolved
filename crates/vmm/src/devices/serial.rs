@@ -3,8 +3,8 @@
 use std::io::{self, Write};
 
 use primitive::{Gsi, PioPort};
-use vm_superio::serial::{NoEvents, Serial};
-use vm_superio::{Trigger, serial};
+use vm_superio::Trigger;
+use vm_superio::serial::{self, NoEvents, Serial};
 use vmm_sys_util::eventfd::EventFd;
 
 /// Base x86 I/O port for COM1.

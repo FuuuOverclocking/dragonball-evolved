@@ -1,12 +1,11 @@
 //! Sealed `memfd` backing and VM-lifetime virtual address reservation for `memlab` scenarios.
 
-use std::ptr;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{FallocateFlags, MemfdFlags, SealFlags};
-use rustix::mm::{MapFlags, ProtFlags};
-use rustix::{fs, io, mm};
+use rustix::fs::{self, FallocateFlags, MemfdFlags, SealFlags};
+use rustix::io;
+use rustix::mm::{self, MapFlags, ProtFlags};
 
 /// Test-only shortcut for x86-64 base page size.
 ///

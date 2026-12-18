@@ -6,13 +6,11 @@ use anyhow::{Context, Result};
 use api::config::Config;
 use logger::{error_unlimited, info_unlimited};
 use logger_backend::FlushGuard;
-use rustix::event::EventfdFlags;
+use rustix::event::{self, EventfdFlags};
 use rustix::io::Errno;
-use rustix::process::Resource;
-use rustix::{event, process};
+use rustix::process::{self, Resource};
 use tokio::select;
-use tokio::signal::unix;
-use tokio::signal::unix::{Signal, SignalKind};
+use tokio::signal::unix::{self, Signal, SignalKind};
 use vmm::HostSignal;
 use vmm_sys_util::terminal::Terminal;
 

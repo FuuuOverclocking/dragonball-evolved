@@ -11,8 +11,7 @@ use crate::devices::serial;
 use crate::devices::serial::testing::CaptureConsole;
 use crate::host::HostCapabilities;
 use crate::kvm::{KickSignal, KvmContext, VcpuExit};
-use crate::machine;
-use crate::machine::{Machine, MachineSpec, MachineSpecDraft};
+use crate::machine::{self, Machine, MachineSpec, MachineSpecDraft};
 
 const GUEST_MEMORY_MIB: u32 = 256;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);

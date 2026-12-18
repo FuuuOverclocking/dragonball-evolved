@@ -5,8 +5,8 @@
 
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::{env, fs, process};
+use std::process::{self, Command};
+use std::{env, fs};
 
 use logger::info_unlimited;
 use logger_backend::{Config, CrashTarget, Target};

@@ -5,8 +5,7 @@
 //! relaxed/acquire-release memory-ordering proofs.
 
 use std::marker::PhantomData;
-use std::sync::atomic;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{self, AtomicBool, AtomicU64, Ordering};
 
 /// Cache-line padded reader slot.
 ///

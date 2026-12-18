@@ -18,8 +18,7 @@ use kvm_bindings::KVM_MP_STATE_HALTED;
 use primitive::{Gpa, PioPort};
 
 use crate::kvm::kick::KickSignal;
-use crate::kvm::vcpu;
-use crate::kvm::vcpu::{KvmVcpu, VcpuExit};
+use crate::kvm::vcpu::{self, KvmVcpu, VcpuExit};
 
 fn set_immediate_exit(vcpu: &mut KvmVcpu) {
     let flag = vcpu.immediate_exit_ptr();

@@ -302,8 +302,7 @@ impl Drop for GuestWriteLease {
 
 #[cfg(test)]
 mod tests {
-    use std::panic;
-    use std::panic::AssertUnwindSafe;
+    use std::panic::{self, AssertUnwindSafe};
     use std::ptr::NonNull;
     use std::sync::Arc;
 

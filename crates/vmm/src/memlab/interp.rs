@@ -8,8 +8,7 @@ use iced_x86::code_asm::{dword_ptr, dx, eax, ebx, ecx, edi, edx, esi};
 use primitive::{Gpa, PioPort};
 
 use crate::kvm::{KvmVcpu, VcpuExit};
-use crate::memlab::guest;
-use crate::memlab::guest::{PORT_ARG, PORT_DONE, PORT_GATE, PORT_REPORT};
+use crate::memlab::guest::{self, PORT_ARG, PORT_DONE, PORT_GATE, PORT_REPORT};
 
 const OP_READ: u32 = 1;
 const OP_WRITE: u32 = 2;
@@ -183,8 +182,7 @@ mod tests {
     use primitive::{GpaRange, MemslotId, VcpuId};
 
     use super::{Interp, program};
-    use crate::memlab::guest;
-    use crate::memlab::guest::{InitialSlot, Lab};
+    use crate::memlab::guest::{self, InitialSlot, Lab};
 
     #[test]
     fn interp_read_write_roundtrip() {

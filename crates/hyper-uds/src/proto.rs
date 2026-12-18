@@ -1,5 +1,5 @@
-use std::future::Future;
-use std::{future, io};
+use std::future::{self, Future};
+use std::io;
 
 use http::header::{
     CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,

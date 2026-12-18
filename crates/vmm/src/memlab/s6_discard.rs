@@ -12,13 +12,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 
 use primitive::{Gpa, GpaRange, MemslotId, VcpuId};
-use rustix::mm;
-use rustix::mm::Advice;
+use rustix::mm::{self, Advice};
 
 use crate::memlab::backing::PAGE_SIZE;
-use crate::memlab::guest::{InitialSlot, Lab};
-use crate::memlab::interp::Interp;
-use crate::memlab::{guest, interp};
+use crate::memlab::guest::{self, InitialSlot, Lab};
+use crate::memlab::interp::{self, Interp};
 
 const MIB: usize = 0x10_0000;
 const ENTRY: Gpa = Gpa::new(0x1000);

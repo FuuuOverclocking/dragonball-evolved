@@ -171,12 +171,10 @@ fn to_kvm_memory_region(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::ptr;
-    use std::ptr::NonNull;
+    use std::ptr::{self, NonNull};
 
     use primitive::{GpaRange, Gsi, MemslotId, VcpuId};
-    use rustix::mm;
-    use rustix::mm::{MapFlags, ProtFlags};
+    use rustix::mm::{self, MapFlags, ProtFlags};
     use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
     use super::{KvmVm, MemslotFlags};

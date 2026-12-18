@@ -1,7 +1,7 @@
-use std::mem::{MaybeUninit, size_of};
+use std::mem::{self, MaybeUninit, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::task::{Poll, ready};
-use std::{future, io, mem};
+use std::{future, io};
 
 use tokio::io::Interest;
 use tokio::net::UnixStream;

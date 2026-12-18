@@ -16,8 +16,7 @@ use iced_x86::code_asm::{dword_ptr, eax, ebx};
 use primitive::{Gpa, GpaRange, MemslotId, PioPort, VcpuId};
 
 use crate::kvm::{KickSignal, MemslotFlags, VcpuExit};
-use crate::memlab::guest;
-use crate::memlab::guest::{InitialSlot, Lab, PORT_REPORT};
+use crate::memlab::guest::{self, InitialSlot, Lab, PORT_REPORT};
 
 const MIB: usize = 0x10_0000;
 const SLOT0: MemslotId = MemslotId::new(0);

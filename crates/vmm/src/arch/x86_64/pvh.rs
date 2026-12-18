@@ -8,9 +8,8 @@ use std::io;
 use std::path::Path;
 
 use linux_loader::cmdline::{self, Cmdline};
-use linux_loader::loader;
-use linux_loader::loader::KernelLoader;
 use linux_loader::loader::elf::{Elf, PvhBootCapability};
+use linux_loader::loader::{self, KernelLoader};
 use linux_loader::start_info::{
     XEN_HVM_MEMMAP_TYPE_RAM, XEN_HVM_MEMMAP_TYPE_RESERVED, XEN_HVM_START_MAGIC_VALUE,
 };
