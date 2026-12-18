@@ -16,3 +16,6 @@ default = []
 request = ["dep:oneshot"]
 schema = ["serde", "dep:schemars"]
 serde = ["dep:serde", "dep:serde_json"]
+
+[lints]
+workspace = true

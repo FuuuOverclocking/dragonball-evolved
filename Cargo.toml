@@ -67,6 +67,9 @@ vm-memory = { version = "0.18.0", features = [
 vm-superio = "0.8.2"
 vmm-sys-util = "0.15.0"
 
+[workspace.lints.rust]
+redundant_imports = "warn"
+
 [package]
 name = "dragonball-evolved"
 version.workspace = true
@@ -96,3 +99,6 @@ strip = "none"
 debug = "full"
 lto = "fat"
 codegen-units = 1
+
+[lints]
+workspace = true

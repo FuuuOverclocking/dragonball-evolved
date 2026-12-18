@@ -16,3 +16,6 @@ thiserror.workspace = true
 [dev-dependencies]
 libc.workspace = true
 logger.workspace = true
+
+[lints]
+workspace = true
