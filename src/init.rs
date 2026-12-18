@@ -4,15 +4,14 @@ use std::{io, panic};
 
 use anyhow::{Context, Result};
 use api::config::Config;
-use logger::{error_unlimited, info_unlimited};
+use logger::error_unlimited;
 use logger_backend::FlushGuard;
 use rustix::event::{self, EventfdFlags};
 use rustix::io::Errno;
 use rustix::process::{self, Resource};
-use tokio::select;
-use tokio::signal::unix::{self, Signal, SignalKind};
-use vmm::HostSignal;
 use vmm_sys_util::terminal::Terminal;
+
+use crate::signals::ShutdownSignals;
 
 // Size the fd table is pre-expanded to, big enough for most use cases.
 const FDTABLE_SIZE: u64 = 4096;
@@ -26,6 +25,11 @@ pub fn init(cfg: &Config) -> Result<(FlushGuard, ShutdownSignals)> {
     // described below.
     expand_fdtable().context("pre-expand fd table")?;
 
+    // Install the handlers of the signals that shut the VMM down and block
+    // them, so that every thread spawned from now on inherits the mask. This
+    // has to happen before the first one, the log thread included.
+    let shutdown_signals = ShutdownSignals::install()?;
+
     // Setup logger. This also installs the crash log handlers.
     let logger_config =
         logger_backend::Config::from_api(cfg.dragonball.logger.clone(), cfg.dragonball.id.clone());
@@ -34,8 +38,13 @@ pub fn init(cfg: &Config) -> Result<(FlushGuard, ShutdownSignals)> {
     // Setup panic hook.
     setup_panic_hook();
 
-    // Install the handlers of the signals that shut the VMM down.
-    let shutdown_signals = ShutdownSignals::install()?;
+    // Let a writer that crosses RLIMIT_FSIZE see EFBIG and handle it as its own
+    // fault, instead of the default action killing the whole VMM. Children
+    // inherit this across `exec`, and `std::process::Command` only resets
+    // SIGPIPE, so a child that should not inherit it has to reset it itself.
+    // SAFETY: `SIG_IGN` installs no handler, and sigaction cannot fail for a
+    // catchable signal.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
 
     Ok((flush_guard, shutdown_signals))
 }
@@ -102,41 +111,5 @@ pub fn expand_fdtable() -> Result<()> {
     match rustix::io::fcntl_dupfd_cloexec(&dummy_evt, table_size as RawFd - 1) {
         Ok(_) | Err(Errno::MFILE) => Ok(()),
         Err(e) => Err(e).context("duplicate dummy eventfd"),
-    }
-}
-
-/// Process-directed termination signals that shut the VMM down.
-///
-/// The fatal signals (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT/SIGSYS) belong to
-/// the crash log, installed by `logger_backend::init`.
-// TODO: Handle SIGXFSZ/SIGXCPU.
-// TODO: Ignore SIGPIPE.
-pub struct ShutdownSignals {
-    interrupt: Signal,
-    terminate: Signal,
-    hangup: Signal,
-}
-
-impl ShutdownSignals {
-    /// Registers the handlers. These signals are recoverable, so they go through
-    /// tokio: its handler only writes to a self-pipe and the shutdown itself runs
-    /// on the runtime.
-    pub fn install() -> Result<Self> {
-        Ok(Self {
-            interrupt: unix::signal(SignalKind::interrupt()).context("register SIGINT handler")?,
-            terminate: unix::signal(SignalKind::terminate()).context("register SIGTERM handler")?,
-            hangup: unix::signal(SignalKind::hangup()).context("register SIGHUP handler")?,
-        })
-    }
-
-    /// Waits for the next shutdown signal.
-    pub async fn recv(&mut self) -> HostSignal {
-        let (signal, name) = select! {
-            _ = self.interrupt.recv() => (HostSignal::Int, "SIGINT"),
-            _ = self.terminate.recv() => (HostSignal::Term, "SIGTERM"),
-            _ = self.hangup.recv() => (HostSignal::Hup, "SIGHUP"),
-        };
-        info_unlimited!("Received {name}, shutting down");
-        signal
     }
 }

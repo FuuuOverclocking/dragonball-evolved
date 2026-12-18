@@ -3,8 +3,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use dragonball_evolved::cli::{self, ParsedConfig};
-use dragonball_evolved::init::{self, ShutdownSignals};
-use dragonball_evolved::{VERSION, VERSION_LONG, api_server, cmds};
+use dragonball_evolved::signals::ShutdownSignals;
+use dragonball_evolved::{VERSION, VERSION_LONG, api_server, cmds, init};
 use logger::{error_unlimited, info_unlimited};
 use vmm::{KvmContext, ProcessContext, VmmExit};
 
@@ -31,20 +31,15 @@ async fn main() -> Result<ExitCode> {
     Ok(ExitCode::from(exit.code()))
 }
 
-async fn start(
-    mut cfg: api::config::Config,
-    mut shutdown_signals: ShutdownSignals,
-) -> Result<VmmExit> {
+async fn start(mut cfg: api::config::Config, shutdown_signals: ShutdownSignals) -> Result<VmmExit> {
     // Spawn a thread to run the VMM.
     let (vmm_client, signal_forwarder) =
         vmm::start(make_process_ctx(&cfg)?).context("start vmm")?;
 
-    // Forward every shutdown signal to the VMM, in a background task.
-    tokio::task::spawn_local(async move {
-        loop {
-            signal_forwarder.forward(shutdown_signals.recv().await);
-        }
-    });
+    // Forward every shutdown signal to the VMM, from the one thread that takes them.
+    shutdown_signals
+        .listen(signal_forwarder)
+        .context("listen for shutdown signals")?;
 
     // Configure VMM and start API server if `api_sock` provided.
     let mut api_server = None;

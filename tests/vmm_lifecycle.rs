@@ -214,6 +214,8 @@ fn sigterm_stops_a_running_vm() {
     let status = vmm.wait();
     assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
     assert!(vmm.log().contains("Signal(Term)"), "log:\n{}", vmm.log());
+    let sender = format!("Received SIGTERM from pid {}", std::process::id());
+    assert!(vmm.log().contains(&sender), "log:\n{}", vmm.log());
 }
 
 #[test]

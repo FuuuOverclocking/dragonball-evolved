@@ -39,6 +39,7 @@ rustix = { version = "1.1.6", features = [
     "event",
     "fs",
     "mm",
+    "pipe",
     "process",
     "stdio",
     "termios",
@@ -54,7 +55,6 @@ tokio = { version = "1.54.1", features = [
     "macros",
     "net",
     "rt",
-    "signal",
     "sync",
     "time",
 ] }
@@ -80,6 +80,7 @@ anyhow.workspace = true
 api = { workspace = true, features = ["request", "serde"] }
 clap = { workspace = true, features = ["derive", "env"] }
 hyper-uds = { workspace = true, features = ["json"] }
+libc.workspace = true
 logger.workspace = true
 logger-backend.workspace = true
 names.workspace = true
