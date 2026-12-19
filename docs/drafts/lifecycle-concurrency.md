@@ -75,14 +75,15 @@ enum RunTarget {
 
 ### 2.2 vCPU 线程状态机与单循环收敛
 
-每个 vCPU 线程抽象为以下 5 个局部状态 (其中 `Converging` 为建模与观察状态, 代码中不设独立分支):
+每个 vCPU 线程抽象为以下 6 个局部状态 (其中 `Converging` 为建模与观察状态, 代码中不设独立分支):
 
 | vCPU 状态 | 含义 |
 | :--- | :--- |
 | `InGuest` | 位于 `KVM_RUN` 内 (含执行 guest 指令与内核态 `HLT` 阻塞) |
 | `SlowExitPending` | `KVM_RUN` 返回 `IoIn`/`IoOut`/`MmioRead`/`MmioWrite`, 已将 `VcpuSlowExit` 发给 `vmm-main` 并等待单槽应答 |
 | `Converging` (建模/观察状态) | `immediate_exit = 1` 且当前指令剩余拆分 I/O 分段 `> 0`; 代码中没有对应的独立分支, 由普通运行循环自动完成收敛直至 `VcpuExit::Interrupted` (`-EINTR`) |
-| `Parked` | 已在 `Interrupted` 后读到 `RunTarget::Park { epoch }`, 向 `vmm-main` 上报 `Parked { epoch }` 并阻塞等待 `RunTarget` 变为 `Run`、`Park { epoch' > epoch }` 或 `Exit` |
+| `Parked` | 已在 `Interrupted` 后读到 `RunTarget::Park { epoch }`, 向 `vmm-main` 上报 `Parked { epoch }` 并阻塞等待 `RunTarget` 变为 `Run`、`Park { epoch' > epoch }` 或 `Exit`. 醒来后直接按新目标处理: 看到更新的 `Park { epoch' }` 时再次上报并停靠, 不进入 `KVM_RUN` |
+| `Held` | 已把 guest 主动退出或致命退出上报给 `vmm-main`, 只等待 `Exit` (`RunTargetReader::wait_for_exit`). 在 `Pausing` 中它不会停靠, 但该上报必然抢占进入 `Stopping`. 将来实现 `error_hold` 时还须响应 `Park` |
 | `Exited` | 在 `Interrupted` 后读到 `RunTarget::Exit` (或遇到不可恢复 `KvmError` 上报故障后), 退出线程循环并析构 `!Send` `BoundVcpu` |
 
 **收敛循环规则**:
@@ -224,7 +225,7 @@ loop {
 ### 4.1 `Guest::Busy(Pausing)` 两阶段静止
 
 **Stage 1 (Quiesce)**:
-1. `vmm-main` 递增 `park_epoch`, 将全部 vCPU 的 `RunTarget` 设为 `Park { epoch }` 并逐个调用 `VcpuKicker::kick()`.
+1. `vmm-main` 递增 `park_epoch`, 将全部 vCPU 的 `RunTarget` 设为 `Park { epoch }` 并逐个调用 `VcpuKicker::kick()`. 若某 vCPU 的 `Started { kicker }` 尚未处理, 此时无法 kick 它; 处理 `Started` 时只要目标不是 `Run` 就必须补 kick, 否则停在内核 (如 `HLT`) 的 vCPU 永远不会停靠.
 2. 同时向全部活跃设备 Worker 发送 `Park` 信号并唤醒其控制 `eventfd`, 停靠宿主 `chardev` 输入任务.
 3. `vmm-main` 留在顶层 `select!` 循环中, 持续:
    - 消费并应答所有在途与收敛期产生的 `VcpuSlowExit` (满足 §1.3 无环要求);
@@ -249,13 +250,13 @@ loop {
    - **`Resume` 显式中止语义**: Stage 1 完全可逆, 中止等价于从部分停靠状态执行恢复路径. 已停靠的 Worker 收到 `Activate { epoch, core }` 并扫描全部已激活队列; 仍在 `Draining` 的 Worker 目标槽改回 `Active`, 排空后继续工作 (不进入 `Idle`); 全部 vCPU 的 `RunTarget` 改为 `Run` 并唤醒; §4.1 第 4 条中被延迟的慢路径副作用照常生效; `Resume` 自身的 `ReplyToken` 在恢复动作下发完成后回复 `Ok(())`, 机器状态直接从 `Busy(Pausing)` 回到 `Running` (见 §6 C14).
 
 **Stage 2 (时间锚点与停表)**:
-- **必做部分 (决定, D3(b)(c) 暂行方案)**: Stage 1 完成后, 各已停靠 vCPU 在本地线程采集 TSC, `vmm-main` 调用 `KVM_GET_CLOCK`, 二者共同构成时间锚点; 对内核 `PIT2` 写入 `mode = 0xff` 停表; 签发不可伪造的 `AllParked` 证明后迁入 `Guest::Paused`. 用户态时钟修正 (恢复时扣除暂停时长、平移 `KVM_VCPU_TSC_OFFSET`、重设 PIT) 的细节留给 x86 时钟专题 (`docs/drafts/clock-survey.md`).
+- **必做部分 (决定, D3(b)(c) 暂行方案)**: 各 vCPU 在停靠时于本地线程采集 TSC 并随 `Parked { epoch }` 上报 (不在 Stage 2 请求 vCPU 采集, 否则 `vmm-main` 会等待 vCPU, 违反 C1); Stage 1 完成后 `vmm-main` 调用 `KVM_GET_CLOCK`, 二者共同构成时间锚点; 对内核 `PIT2` 写入 `mode = 0xff` 停表; 签发不可伪造的 `AllParked` 证明后迁入 `Guest::Paused`. 用户态时钟修正 (恢复时扣除暂停时长、平移 `KVM_VCPU_TSC_OFFSET`、重设 PIT) 的细节留给 x86 时钟专题 (`docs/drafts/clock-survey.md`).
 - **完整状态提取时机 (D3(a) 决定, 2026-12-14)**: 暂停时不立即全量提取所有寄存器与设备状态, 以避免纯 `Pause -> Resume` 场景的冗余开销; 完整 `FrozenKvmState` 延迟到首次快照或移交导出时提取, 通过 typestate `Paused<Live>` -> `Paused<Frozen>` 按值转移并缓存 (`export_snapshot` 与 Handover 仅接受 `&PausedGuest<Frozen>`, 重复导出天然零 ioctl 且字节级幂等; `Resume` 按值消耗 `Paused<*>`, 缓存随之作废, 从类型上杜绝 QEMU `vcpu_dirty` 布尔标志缺陷). **LAPIC 定时器风险**: 停表只覆盖 `PIT2`, 内核 LAPIC 定时器的 `hrtimer` 在暂停期间仍按宿主机物理时间运行, 长时间暂停后可能到期并改写 `IRR`; 延迟提取会拍到到期之后的状态, 在 "冻结虚拟时间" 语义下该到期不应发生, 由时钟专题给出修正方案 (见 `docs/drafts/clock-survey.md`).
 - **PIT2 停表注记**: 已决定暂行停表 (`mode = 0xff`) + 用户态修正方案, 暂不启用 `KVM_CAP_SPLIT_IRQCHIP`; 停表本身 (`mode = 0xff` 销毁内核 PIT 定时器并排空 `kvm-pit` 线程, 避免 `Paused` 期间异步注入 IRQ 0 破坏静止前提) 由时钟专题实测确认.
 
 ### 4.2 `Paused -> Running` (`Resume`)
 
-- `Resume` 严格按 `Pausing` 的逆序执行:
+- `Resume` 的每一步都不等待其它执行体, 因此是一次原子转移, 没有 `Busy(Resuming)` 状态. 严格按 `Pausing` 的逆序执行:
   1. 按时间锚点执行冻结虚拟时间的用户态修正, 并恢复 PIT (细节见时钟专题), 同时恢复宿主 `chardev` 输入; 若处于 `Paused<Frozen>`, 缓存随 `Resume` 按值消耗 `Paused<*>` 而作废;
   2. 先唤醒全部设备 Worker, 通过 `Activate { epoch, core }` 按值交还 `Core`; Worker 拿到 `Core` 后**先完整扫描一遍全部已激活队列**再进入事件等待 (等价于重敲 `queue_evt`, 防止跨暂停或冷恢复丢通知并覆盖 §4.1 延迟副作用, 参见 §3.3);
   3. 最后将全部 vCPU 的 `RunTarget` 设为 `Run` 并唤醒各 vCPU 线程重新进入 `KVM_RUN`.
@@ -264,12 +265,14 @@ loop {
 
 **核心原则**: 准入表只管 VM 级请求; 进程级关闭和 guest 事实无法拒绝, 不经准入, 直接抢占合流.
 
-- **抢占合流 (`ShutdownVmm` / 信号 / guest 退出)**: 当 `Guest::Busy(Pausing | Resuming | Resetting)` 尚未收敛时, 若收到 `ShutdownVmm` (含 `SIGINT`/`SIGTERM`/`SIGHUP`)、guest 致命退出 (triple fault、`InternalError`、`FailEntry`、crash/pvpanic)、guest 正常退出 (ACPI S5) 或 guest 复位 (`RebootPolicy::Exit` 策略下), 立即单调抢占并直接合流进入 `Vmm::Stopping`, 不先回滚也不先恢复:
+**幂等请求与状态不匹配 (2026-12-19 决定)**: `Paused` 中的 `PauseVm` 与 `Running` 中的 `ResumeVm` 立即回复 `Ok`, 便于调用方重试; 二者在 `Stopping` 中回复 `ShuttingDown`, 在 `Configuring` 中回复 `InvalidState`. 均不改变状态.
+
+- **抢占合流 (`ShutdownVmm` / 信号 / guest 退出)**: 当 `Guest::Busy(Pausing | Resetting)` 尚未收敛时, 若收到 `ShutdownVmm` (含 `SIGINT`/`SIGTERM`/`SIGHUP`)、guest 致命退出 (triple fault、`InternalError`、`FailEntry`、crash/pvpanic)、guest 正常退出 (ACPI S5) 或 guest 复位 (`RebootPolicy::Exit` 策略下), 立即单调抢占并直接合流进入 `Vmm::Stopping`, 不先回滚也不先恢复:
   1. **全部挂起等待者确定性应答**: `Busy` 中持有的全部剩余等待者 (`ReplyToken`) 立即回复 `Err(InterruptedByShutdown)`, 绝不静默丢弃.
   2. **合并退出事实**: 将触发本次抢占的 `HostStopTrigger`、`GuestExitEvent` 或 `FaultFact` 并入 `ExitFacts` 并半格 (`docs/lifecycle.md` §4.2).
   3. **执行体直接合流**:
      - 已处于 `Parked` 的 vCPU 直接将 `RunTarget` 改写为 `Exit` 并唤醒退出, 绝不先恢复 `Run` 再停;
-     - 仍在 `InGuest` / `SlowExitPending` / `Converging` 的 vCPU 同样将 `RunTarget` 置为 `Exit` 并再次调用 `VcpuKicker::kick()` (若处于 `SlowExitPending`, `vmm-main` 立即应答一个中断/完成结果让其退出等待并检查 `RunTarget::Exit`, 避免卡在应答槽);
+     - 仍在 `InGuest` / `SlowExitPending` / `Converging` 的 vCPU 同样将 `RunTarget` 置为 `Exit` 并再次调用 `VcpuKicker::kick()` (若处于 `SlowExitPending`, `vmm-main` 照常服务并应答该指令的全部分段, 不给特殊应答, 直到 vCPU 在 `EINTR` 读到 `Exit`);
      - 已归还 `Core` 的 Worker 直接发 `Exit` 通知退出线程; 仍在 `Active` / `Draining` 的 Worker 通知 `Exit`, 排空并落盘后退出.
   4. **在途内存 retire**: 进入 `Stopping` 后不再启动新 retire, 已在途的 retire 随写端关闭直接终止或随进程回收.
 - **准入拒绝 (`PowerOffVm`)**: `PowerOffVm` 属于有调用方的 VM 级请求, 在 `Busy(*)` 期间经准入表直接拒绝, 通过 `ReplyToken` 回复 `Err(Busy)` (HTTP 409), 机器状态与各执行体目标槽保持不变 (见 §6 C13). 调用方仍有完整退路: 暂停卡住时可先发 `Resume` 中止暂停再发 `PowerOffVm`, 或直接发 `ShutdownVmm`.
@@ -361,7 +364,7 @@ loop {
 
 ### 7.1 建模参与方与状态变量
 
-- **`vmm-main`**: 顶层/内层状态 (`Running` / `Busy(Pausing)` / `Paused` / `Busy(Resuming)` / `Stopping` / `Exited` / `ErrorHeld`), 当前 `park_epoch`, `Pausing` 等待者集合 (上限 `MaxWaiters = 2`, 每个等待者含独立超时状态与 `ReplyToken` 应答计数), 延迟副作用标记, `ExitFacts` 集合, `host_memory_unmapped` 布尔标志.
+- **`vmm-main`**: 顶层/内层状态 (`Running` / `Busy(Pausing)` / `Paused` / `Stopping` / `Exited` / `ErrorHeld`), 当前 `park_epoch`, `Pausing` 等待者集合 (上限 `MaxWaiters = 2`, 每个等待者含独立超时状态与 `ReplyToken` 应答计数), 延迟副作用标记, `ExitFacts` 集合, `host_memory_unmapped` 布尔标志.
 - **`N` 个 vCPU** (`1..N`): 局部状态 (`InGuest` / `SlowExitPending` / `Parked` / `Exited`, 其中 `Converging` 表示 `immediate_exit = 1 /\ frags > 0` 的观察条件), 对应 `RunTarget` 槽 (`Run` / `Park(epoch)` / `Exit`), `immediate_exit` 标志 (0/1), 剩余 I/O 分片计数 (`0..MaxFrags`, 如 `0..2`), 已回报的 `parked_epoch`.
 - **`M` 个 Worker** (`1..M`): 局部状态 (`Idle` / `Active` / `Draining` / `Exited`), `core_owner` (`VmmMain` vs `Worker(m)`), `in_flight_io` 布尔/计数, `qsbr_online` 标志.
 - **内存 retire 抽象**: 活跃 `retires` 集合 (容量上限 `MaxRetires`), 每个 retire 的进度 (`Active` -> `GraceDone` -> `LeasesDrained` -> `Done`) 及可选的 `needs_worker_revoke` 标志 (`ProjectionsRevoked` 须等待对应 Worker 回报撤销完成), 与 Worker `qsbr_online` / `in_flight_io` 直接耦合 (无需重复 `Q5Retire.tla` 的逐字节位图细节, 但保留 "所有读者 offline 才可 `GraceDone`, `GraceDone` 后且 `in_flight_io == 0` 才可 `LeasesDrained`" 的关键屏障关系).
@@ -432,6 +435,7 @@ loop {
 | `Pausing` 默认超时 | 默认超时 1 分钟; 不提供单个请求的超时覆盖 (调用侧已有 `VmmClient::call_timeout`) | 2026-12-14 |
 | `Pausing` 超时策略 | 暂不提供可替换的超时策略 | 2026-12-14 |
 | fixed buffer `memlab` 探针 | `io_uring` fixed buffer 的 `memlab` 探针推后到后续性能优化阶段 | 2026-12-14 |
+| S1-S8 | 规约第 1 步发现的 8 处歧义按 `docs/drafts/step2.md` §6.2 的建议确定, 已改入本文 §2.2、§4 与 §7.1 | 2026-12-19 |
 | M-a / M-b / M-c / fixed buffer | 内存侧决定: 基线 vCPU 不注册 QSBR 读者; `online` 态不得等待/轮询 grace; 全 Worker 停靠后 retire 单调递减; fixed buffer 建模为长期 pin 投影纳入统一 retire (`Idle` Worker 仍响应撤销) | 2026-12-14 |
 
 ### 9.2 仍待确认
