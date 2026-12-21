@@ -28,6 +28,7 @@ const FADT_X_DSDT_OFF: usize = 140;
 const FADT_HYPERVISOR_VENDOR_ID_OFF: usize = 268;
 
 const FADT_IAPC_VGA_NOT_PRESENT: u16 = 1 << 2;
+const FADT_IAPC_CMOS_RTC_NOT_PRESENT: u16 = 1 << 5;
 const FADT_F_PWR_BUTTON: u32 = 1 << 4;
 const FADT_F_SLP_BUTTON: u32 = 1 << 5;
 const FADT_F_HW_REDUCED_ACPI: u32 = 1 << 20;
@@ -90,8 +91,11 @@ pub(crate) fn encode_fadt(dsdt: Gpa) -> Vec<u8> {
     let mut body = vec![0u8; FADT_LEN - SDT_HEADER_LEN];
     let rel = |abs: usize| abs - SDT_HEADER_LEN;
 
+    // Unclaimed CMOS ports read as 0xff, which a guest takes for an RTC update that never ends and
+    // polls until it times out.
+    let boot_arch = FADT_IAPC_VGA_NOT_PRESENT | FADT_IAPC_CMOS_RTC_NOT_PRESENT;
     body[rel(FADT_IAPC_BOOT_ARCH_OFF)..rel(FADT_IAPC_BOOT_ARCH_OFF) + 2]
-        .copy_from_slice(&FADT_IAPC_VGA_NOT_PRESENT.to_le_bytes());
+        .copy_from_slice(&boot_arch.to_le_bytes());
     let flags = FADT_F_HW_REDUCED_ACPI | FADT_F_PWR_BUTTON | FADT_F_SLP_BUTTON;
     body[rel(FADT_FLAGS_OFF)..rel(FADT_FLAGS_OFF) + 4].copy_from_slice(&flags.to_le_bytes());
     body[rel(FADT_MINOR_VERSION_OFF)] = FADT_MINOR_VERSION;
@@ -205,10 +209,10 @@ mod tests {
 
     use super::{
         AcpiError, FADT_F_HW_REDUCED_ACPI, FADT_F_PWR_BUTTON, FADT_F_SLP_BUTTON, FADT_FLAGS_OFF,
-        FADT_HYPERVISOR_VENDOR_ID_OFF, FADT_IAPC_BOOT_ARCH_OFF, FADT_IAPC_VGA_NOT_PRESENT,
-        FADT_LEN, FADT_MINOR_VERSION, FADT_MINOR_VERSION_OFF, FADT_X_DSDT_OFF,
-        HYPERVISOR_VENDOR_ID, MAX_XAPIC_VCPUS, RSDP_V1_LEN, build_acpi_tables, encode_dsdt,
-        encode_fadt, encode_madt, encode_rsdp, encode_xsdt,
+        FADT_HYPERVISOR_VENDOR_ID_OFF, FADT_IAPC_BOOT_ARCH_OFF, FADT_IAPC_CMOS_RTC_NOT_PRESENT,
+        FADT_IAPC_VGA_NOT_PRESENT, FADT_LEN, FADT_MINOR_VERSION, FADT_MINOR_VERSION_OFF,
+        FADT_X_DSDT_OFF, HYPERVISOR_VENDOR_ID, MAX_XAPIC_VCPUS, RSDP_V1_LEN, build_acpi_tables,
+        encode_dsdt, encode_fadt, encode_madt, encode_rsdp, encode_xsdt,
     };
     use crate::arch::x86_64::layout::{ACPI_TABLES_START, IOAPIC_START, LAPIC_START, RSDP_START};
 
@@ -252,7 +256,7 @@ mod tests {
         assert_eq!(le_u32(&fadt, 40), 0);
         assert_eq!(
             le_u16(&fadt, FADT_IAPC_BOOT_ARCH_OFF),
-            FADT_IAPC_VGA_NOT_PRESENT
+            FADT_IAPC_VGA_NOT_PRESENT | FADT_IAPC_CMOS_RTC_NOT_PRESENT
         );
         assert_eq!(
             le_u32(&fadt, FADT_FLAGS_OFF),
