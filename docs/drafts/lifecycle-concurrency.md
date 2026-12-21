@@ -41,8 +41,9 @@
    - **指向内核 / 外部 I/O**: `vcpu-N` 阻塞在 `KVM_RUN` (随时可被 `VcpuKicker::kick()` 以 `SIGRTMIN` 打断返回 `-EINTR`); `worker-M` 阻塞在 `io_uring_enter` / `epoll_wait` (随时可被控制 `eventfd` 唤醒, 且不持有 `OnlineReader` 临界区).
 2. **`vmm-main` 的出度为零 (无阻塞等待出边)**:
    - `vmm-main` 只在顶层 `select!` 中同时监听全部事件源 (`VmmRequest`、信号、`VcpuSlowExit`/`VcpuReport`、`WorkerEvent`、定时器).
-   - 任意事件处理函数都是同步非阻塞的纯状态推进加非阻塞写槽/发信号/发 `eventfd`. 函数栈内严禁 `JoinHandle::join()`、严禁 `Barrier::wait()`、严禁同步 `recv()` 等待某个特定 vCPU 或 Worker.
-   - 因此等待图上不存在任何从 `vmm-main` 出发指向 `vcpu-N`、`worker-M` 或 `api-server` 的阻塞边, 也不存在 `vcpu-N` 与 `worker-M` 之间的互相等待边, 环路在拓扑上不可构造.
+   - 任意事件处理函数都同步执行: 纯状态推进, 加非阻塞写槽/发信号/发 `eventfd`, 以及只依赖宿主内核就能完成的操作 (如建机). 后者会推迟其它事件, 但不产生等待边. 会等待外部进程的写 (stdout, stderr) 交给专用线程, `vmm-main` 只向不阻塞的队列投递. 函数栈内严禁 `JoinHandle::join()`、严禁 `Barrier::wait()`、严禁同步 `recv()` 等待某个特定 vCPU 或 Worker.
+   - 主循环结束后的收尾 (等控制台与日志写完) 可以等待, 但必须有时限.
+   - 因此等待图上不存在任何从 `vmm-main` 出发指向其它执行体或外部进程的阻塞边, 也不存在 `vcpu-N` 与 `worker-M` 之间的互相等待边, 环路在拓扑上不可构造.
 3. **对照参考实现反例 (`docs/drafts/lifecycle-survey.md` §3.1)**:
    - **反例 B3 (Cloud Hypervisor)**: vCPU 写 `DRIVER_OK` 在设备内阻塞于 `Barrier::new(2)` 等待 Worker 激活, 而主线程 `CpuManager::pause()` 在函数栈内阻塞等待全部 vCPU 停靠, 形成 `vmm-main -> vcpu -> worker` 环路并触发 1s 超时与状态撕裂 (`pci_device.rs:1333-1344`, `cpu.rs:2784-2788`). 我们的模型中 `DRIVER_OK` 经慢路径交给 `vmm-main` 同步记录并立即应答 vCPU, 零 `Barrier`.
    - **反例 B4 (Cloud Hypervisor)**: vCPU 写 ACPI/i8042 关机或复位端口时在设备锁内死循环 `while !vcpus_kill_signalled`, 遇到 `pause` 永远不放锁 (`devices/src/acpi.rs:89-110`). 我们的模型中关机/复位端口只作为普通慢路径上报事实并立刻应答 vCPU, 由 `vmm-main` 统一推进停机与发 kick.
@@ -341,7 +342,7 @@ loop {
 
 | 编号 | 不变量名称 | 精确表述 | 对应基础编号 | 主要验证手段 |
 | :--- | :--- | :--- | :--- | :--- |
-| C1 | 等待图无环 | 任意可达状态下, 执行体间的阻塞等待关系不含环; `vmm-main` 永不阻塞等待 `vcpu-N`、`worker-M` 或 `api-server` | L3 细化 | TLA+ (`QuiesceAndStop.tla` 无死锁检验) + 代码架构约束 |
+| C1 | 等待图无环 | 任意可达状态下, 执行体间的阻塞等待关系不含环; `vmm-main` 的主循环不等待任何需要其它执行体 (`vcpu-N`、`worker-M`、`api-server`、日志与控制台线程) 或外部进程 (如 stdout 的读者) 推进的操作 | L3 细化 | TLA+ (`QuiesceAndStop.tla` 无死锁检验) + 代码架构约束 |
 | C2 | `RunTarget::Exit` 吸收态 | 任意 vCPU 的 `RunTarget` 一旦进入 `Exit`, 永不再转移回 `Run` 或 `Park { .. }` | 新增 | TLA+ 安全性不变量 + Rust 状态机单调方法 |
 | C3 | vCPU 收敛循环有限步终止 | 置 `immediate_exit = 1` 后, 由只在 `Interrupted` 读取 `RunTarget` 的单循环自动达成有限步收敛: 完成全部拆分 I/O 分片并抵达 `VcpuExit::Interrupted`, 不遗留半条指令, 且不因信号竞态丢失唤醒 | L2 细化 | 内核事实探针 (`crates/vmm/src/kvm/convergence_tests.rs`) + TLA+ 活性 |
 | C4 | `AllParked` 静止完整性 | 进入 `Guest::Paused` 时: (a) 全核处于 `Parked { current_epoch }`, 无在途 `KVM_RUN`、`complete_userspace_io` 或 `VcpuSlowExit`; (b) 全 Worker 处于 `Idle` 且 `Core` 已按值归还 `vmm-main`, 无在途 `io_uring` 与未释租约 (写租约已完成标脏); (c) `pending_retires == 0` | L2 细化 | TLA+ 安全性不变量 + Rust `AllParked` 证明与 `Core` 线性所有权 |
