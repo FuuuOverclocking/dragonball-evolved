@@ -67,9 +67,10 @@ pub(crate) async fn run(server: VmmServer, ctx: ProcessContext) -> VmmExit {
         console: None,
     };
     let facts = drive(Vmm::default(), &mut shell, &mut sources).await;
-    wind_down(sources.requests, shell.console).await;
-    let exit = VmmExit::new(facts);
 
+    wind_down(sources.requests, shell.console).await;
+
+    let exit = VmmExit::new(facts);
     if exit.code() == 0 {
         info_unlimited!("VMM exiting with {exit:?}");
     } else {
