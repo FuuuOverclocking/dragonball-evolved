@@ -24,6 +24,19 @@ crates/vmm/src/chardev/
 └── endpoint.rs   # ChardevEndpoint (Stdio/Unix/Null) + SerialBuffer
 ```
 
+### 2.1 输出不阻塞 `vmm-main` (已实现, 2026-12-20)
+
+stdout 可能一直没人读 (管道写满, 终端被 Ctrl-S 暂停), 因此只有专用的 `console` 线程可以等它 (`crates/vmm/src/console.rs`):
+
+- 串口只把字节放进 1 MiB 的有界队列; 放不下的丢弃并计数, 与真实 UART 对端不接收时一致.
+- 退出时最多等 1 秒写完剩余输出, 之后放弃. 该线程不接触 guest 内存, 不参与 `AllExited`.
+- 不给 stdout 设 `O_NONBLOCK`: 该标志属于共享的打开文件, 会影响同一终端上的 shell 与其他进程.
+
+**丢弃只适用于日志用途的控制台.** 以后的端点都遵守 "`vmm-main` 从不等待宿主端点", 但缓冲满时怎么办由端点用途决定:
+
+- **控制台** (`ttyS0`, 作为内核控制台的 `hvc0`): 丢弃. guest 在关中断的情况下自旋等待宿主归还描述符, 反压会让 vCPU 空转.
+- **数据通道** (`virtio-console` 作为外部设备进程的管道, 如 Cuttlefish): 一个字节都不能丢. 缓冲满时停止从 virtio 队列取描述符, 等宿主端可写再继续, 由设备 worker 等待, 不经过 `vmm-main`. 暂停与快照时, 已取出但未写出的数据必须排空或随快照保存.
+
 ## 3. `Stdio` 独占: 双层保证
 
 1. 决策层 `VmSpec::validate()` 纯函数检查, 拒绝 `serial` 与 `virtio-console` 同时配置 `Stdio`.

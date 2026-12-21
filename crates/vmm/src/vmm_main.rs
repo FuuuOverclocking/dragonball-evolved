@@ -2,13 +2,14 @@
 //!
 //! The loop is the shell around the pure decision layer in [`crate::lifecycle`]. It waits for the
 //! next input (API request, host signal, machine report or deadline), lets the current state
-//! decide, and executes the resulting effects in order. It never waits for another thread to make
-//! progress. Work that depends on the host kernel alone, such as building the machine, runs
-//! synchronously; inputs that arrive meanwhile are delayed, not lost.
+//! decide, and executes the resulting effects in order. It never waits for another thread or
+//! process to make progress, which is why guest console output goes through [`crate::console`].
+//! Work that depends on the host kernel alone, such as building the machine, runs synchronously;
+//! inputs that arrive meanwhile are delayed, not lost.
 
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{future, io};
 
 use api::instance_info::InstanceInfo;
@@ -18,6 +19,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time;
 
 use crate::ProcessContext;
+use crate::console::{self, ConsoleThread};
 use crate::host::HostCapabilities;
 use crate::kvm::{KickSignal, KvmContext};
 use crate::lifecycle::{
@@ -26,6 +28,9 @@ use crate::lifecycle::{
 use crate::machine::{self, BuildError, MachineSpec, MachineSpecDraft, RunningMachine};
 use crate::process_ctx::UpdateLoggerFn;
 use crate::vmm_server::VmmServer;
+
+/// How long an exiting VMM waits for the guest's last console output to be read.
+const CONSOLE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Inputs from outside the machine. A source is `None` once it has closed.
 struct Sources {
@@ -42,9 +47,11 @@ struct Shell {
     /// `Some` from a successful launch until teardown, which is as long as the decision layer is
     /// running or stopping.
     machine: Option<RunningMachine>,
+    /// Writes out the console of the launched machine, and outlives it.
+    console: Option<ConsoleThread>,
 }
 
-/// Runs the VMM until it exits, then answers the requests still queued.
+/// Runs the VMM until it exits, then winds down what outlives the machine.
 #[tokio::main(flavor = "local")]
 pub(crate) async fn run(server: VmmServer, ctx: ProcessContext) -> VmmExit {
     let mut sources = Sources {
@@ -57,15 +64,10 @@ pub(crate) async fn run(server: VmmServer, ctx: ProcessContext) -> VmmExit {
         kvm_ctx: ctx.kvm_ctx,
         update_logger: ctx.update_logger,
         machine: None,
+        console: None,
     };
     let facts = drive(Vmm::default(), &mut shell, &mut sources).await;
-
-    if let Some(mut requests) = sources.requests {
-        requests.close();
-        while let Some(request) = requests.recv().await {
-            request.reject(ApiError::new(ApiErrorKind::ShuttingDown, "VMM is exiting"));
-        }
-    }
+    wind_down(sources.requests, shell.console).await;
     let exit = VmmExit::new(facts);
 
     if exit.code() == 0 {
@@ -74,6 +76,22 @@ pub(crate) async fn run(server: VmmServer, ctx: ProcessContext) -> VmmExit {
         error_unlimited!("VMM exiting with {exit:?}");
     }
     exit
+}
+
+/// Answers the requests still queued, then gives the `console` thread time to write out the guest's
+/// last output.
+async fn wind_down(requests: Option<mpsc::Receiver<VmmRequest>>, console: Option<ConsoleThread>) {
+    if let Some(mut requests) = requests {
+        requests.close();
+        while let Some(request) = requests.recv().await {
+            request.reject(ApiError::new(ApiErrorKind::ShuttingDown, "VMM is exiting"));
+        }
+    }
+    if let Some(console) = console
+        && !console.wait(CONSOLE_DRAIN_TIMEOUT)
+    {
+        warn_unlimited!("Nobody reads the guest console; its last output is lost");
+    }
 }
 
 /// Feeds inputs to `vmm` until it decides to exit.
@@ -188,9 +206,14 @@ impl Shell {
             KickSignal::install().map_err(|error| ApiError::new(ApiErrorKind::Internal, error))?;
         let host = HostCapabilities::probe();
         let spec = MachineSpec::from_draft(draft, &host)?;
-        let console = Box::new(io::stdout());
-        let machine =
-            machine::build_pvh_machine(&self.kvm_ctx, &host, &spec, console).map_err(|error| {
+        let (console, console_thread) = console::spawn(io::stdout()).map_err(|error| {
+            ApiError::new(
+                ApiErrorKind::Internal,
+                format_args!("start the console thread: {error}"),
+            )
+        })?;
+        let machine = machine::build_pvh_machine(&self.kvm_ctx, &host, &spec, Box::new(console))
+            .map_err(|error| {
                 let kind = match error {
                     BuildError::BootKernel(_) => ApiErrorKind::InvalidArgument,
                     _ => ApiErrorKind::Internal,
@@ -204,6 +227,7 @@ impl Shell {
         );
         let (machine, spawned) = RunningMachine::start(machine, kick);
         self.machine = Some(machine);
+        self.console = Some(console_thread);
         Ok(spawned)
     }
 }
@@ -268,6 +292,7 @@ mod tests {
                 kvm_ctx: ctx,
                 update_logger: |_| Ok(()),
                 machine: Some(machine),
+                console: None,
             };
             let (signals_tx, signals) = watch::channel(BTreeSet::new());
             let mut sources = Sources {

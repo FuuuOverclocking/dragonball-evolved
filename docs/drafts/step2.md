@@ -199,3 +199,5 @@ E1 与 E2 可以并行由后台 sub-agent 推进; E2 的两个变体也可以各
 ## 10. 旁支问题
 
 - **guest 内存超过约 3 GiB 时建机失败** (与 Step 2 无关, 测建机耗时时发现): `crates/vmm/src/machine/build.rs:77` 用 `spec.mem_size()` 作为 `HostMemory::new` 的 GPA 上限, 但内存跨过 32 位 MMIO 空洞后最高 GPA 超过内存大小. 实测 3072 MiB 可以启动, 3584 MiB 报 `exceeds reservation limit 0xe0000000`. 已修 (`e413536`): 改为用内存布局中最高区域的结束地址, 加了回归测试 `host_memory_reaches_ram_relocated_above_4_gib` (旧代码下失败); 实测 3.5 / 4 / 16 / 64 GiB 都能启动, guest 报告的可用内存与配置一致. 后续: 内存布局与体系结构和机型都相关, 需要一个专门的模块负责 (你的意见, 2026-12-18), 不在 Step 2.
+- **stdout 无人读时 `vmm-main` 永久阻塞** (用户发现, 2026-12-20): 串口在 `vmm-main` 上同步写 stdout, 管道写满后连 SIGTERM 与停机期限都不起作用, 违反 LC 的 "`vmm-main` 永不阻塞". 已改为由 `console` 线程写出, 见 `console.md` §2.1.
+- **日志同类隐患** (未修, 由读代码得出, 未复现): stderr 无人读且日志队列满时, `UpdateLogger` (`logger_backend::update` 的阻塞发送) 会阻塞 `vmm-main`, 进程退出前的 `FlushGuard` 会阻塞 `main`.

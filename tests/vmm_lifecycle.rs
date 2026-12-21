@@ -46,13 +46,27 @@ struct Vmm {
 impl Vmm {
     /// Writes `config` into a fresh directory named after the test and starts the VMM with it.
     fn spawn(test: &str, config: impl FnOnce(&Path) -> String) -> Self {
+        let mut vmm = Self::spawn_unread(test, config);
+        let mut stdout = vmm.child.stdout.take().unwrap();
+        let sink = vmm.console.clone();
+        thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = stdout.read(&mut buf) {
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        vmm
+    }
+
+    /// Like [`Self::spawn`], but leaves reading `child.stdout` to the caller.
+    fn spawn_unread(test: &str, config: impl FnOnce(&Path) -> String) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("vm.toml");
         fs::write(&config_path, config(&dir)).unwrap();
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dragonball-evolved"))
+        let child = Command::new(env!("CARGO_BIN_EXE_dragonball-evolved"))
             .arg("--config")
             .arg(&config_path)
             .stdin(Stdio::null())
@@ -61,18 +75,9 @@ impl Vmm {
             .spawn()
             .unwrap();
 
-        let console = Arc::new(Mutex::new(Vec::new()));
-        let mut stdout = child.stdout.take().unwrap();
-        let sink = console.clone();
-        thread::spawn(move || {
-            let mut buf = [0; 4096];
-            while let Ok(n @ 1..) = stdout.read(&mut buf) {
-                sink.lock().unwrap().extend_from_slice(&buf[..n]);
-            }
-        });
         Self {
             child,
-            console,
+            console: Arc::default(),
             dir,
         }
     }
@@ -216,6 +221,34 @@ fn sigterm_stops_a_running_vm() {
     assert!(vmm.log().contains("Signal(Term)"), "log:\n{}", vmm.log());
     let sender = format!("Received SIGTERM from pid {}", std::process::id());
     assert!(vmm.log().contains(&sender), "log:\n{}", vmm.log());
+}
+
+/// A guest whose console nobody reads must not take the control plane down with it.
+#[test]
+fn an_unread_console_does_not_block_shutdown() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let mut vmm = Vmm::spawn_unread("an_unread_console_does_not_block_shutdown", |_| {
+        format!(
+            "[dragonball]\nkvm_dev = \"/dev/kvm\"\nlogger.target = \"stderr\"\n\n\
+             [machine.boot]\nkernel = \"{}\"\ncmdline = \"{IDLE_CMDLINE}\"\n",
+            kernel.display()
+        )
+    });
+    let stdout = vmm.child.stdout.take().unwrap();
+    let capacity = rustix::pipe::fcntl_setpipe_size(&stdout, 4096).unwrap();
+    // A write that does not fit blocks, so the pipe need not fill up to the last byte. Early boot
+    // prints far more than its capacity without a pause.
+    vmm.wait_until("the console pipe to fill up", || {
+        rustix::io::ioctl_fionread(&stdout).unwrap() > capacity as u64 / 2
+    });
+    thread::sleep(Duration::from_millis(500));
+    vmm.signal(Signal::TERM);
+
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+    assert!(vmm.log().contains("Signal(Term)"), "log:\n{}", vmm.log());
 }
 
 #[test]

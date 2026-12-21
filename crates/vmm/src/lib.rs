@@ -1,4 +1,5 @@
 mod arch;
+mod console;
 mod devices;
 mod host;
 #[allow(
