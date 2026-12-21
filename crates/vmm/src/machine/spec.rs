@@ -27,7 +27,7 @@ const DEFAULT_CMDLINE: &str = "console=ttyS0 reboot=k panic=1";
 ///
 /// Edits only record values. Nothing is checked against the host or across fields until
 /// [`MachineSpec::from_draft`], so edits to different fields can arrive in any order.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MachineSpecDraft {
     pub cpus: Option<u32>,
     pub memory_mib: Option<u32>,

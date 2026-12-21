@@ -64,11 +64,11 @@ fn boots_pvh_kernel_to_serial_banner() {
     };
     let spec = MachineSpec::from_draft(&draft, &host).unwrap();
 
-    // Bind `host` first, then `vm`, then `serial`/`vcpus` so teardown strictly drops
-    // `bound` -> `serial` -> `vm` -> `host`, even on panic unwind.
+    // Bind `host_mem` first, then `vm`, then `serial`/`vcpus` so teardown strictly drops
+    // `bound` -> `serial` -> `vm` -> `host_mem`, even on panic unwind.
     let console = CaptureConsole::default();
     let Machine {
-        host,
+        host_mem,
         vm,
         mut serial,
         mut vcpus,
@@ -165,5 +165,5 @@ fn boots_pvh_kernel_to_serial_banner() {
 
     drop(bound);
     drop(vm);
-    drop(host);
+    drop(host_mem);
 }

@@ -22,20 +22,11 @@ async fn main() -> Result<ExitCode> {
 
     info_unlimited!("Dragonball starting, version = {VERSION_LONG}, config = {cfg:?}");
 
-    match start(cfg, shutdown_signals).await {
-        Ok(exit) if exit.code() == 0 => {
-            info_unlimited!("Dragonball exited cleanly");
-            Ok(0.into())
-        }
-        Ok(exit) => {
-            error_unlimited!("Dragonball exited with code {}: {:?}", exit.code(), exit);
-            Ok(exit.code().into())
-        }
-        Err(e) => {
-            error_unlimited!("Dragonball exited with error: {e:?}");
-            Err(e)
-        }
-    }
+    let exit = start(cfg, shutdown_signals)
+        .await
+        .inspect(|exit| info_unlimited!("Dragonball exited with code {}", exit.code()))
+        .inspect_err(|e| error_unlimited!("Dragonball exited with error: {e:?}"))?;
+    Ok(exit.code().into())
 }
 
 async fn start(mut cfg: api::config::Config, shutdown_signals: ShutdownSignals) -> Result<VmmExit> {

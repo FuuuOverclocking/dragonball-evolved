@@ -1,5 +1,17 @@
+//! Pure decision layer of `vmm-main`.
+//!
+//! Each lifecycle state is a type. A transition is a method that consumes the state and returns a
+//! [`Step`]: the effects for the shell to execute, and what comes next. Nothing here performs I/O,
+//! reads the clock, or holds a thread, file descriptor or mapping.
+
+mod configuring;
 mod facts;
+mod running;
+mod step;
 mod stopping;
+#[cfg(test)]
+mod tests;
+mod vmm;
 
 use std::fmt;
 
@@ -26,7 +38,14 @@ impl fmt::Debug for VmmExit {
 }
 
 pub use self::facts::HostSignal;
+#[cfg(test)]
+pub(crate) use self::facts::HostStopTrigger;
 pub(crate) use self::facts::{
-    Executor, ExitFacts, FaultFact, GuestExitEvent, HostStopTrigger, StopCause, derive_exit_code,
+    Executor, ExitFacts, FaultFact, GuestExitEvent, StopCause, derive_exit_code,
 };
-pub(crate) use self::stopping::{Action, AllExited, Event, Finished, Phase, Running, Step, step};
+#[cfg(test)]
+pub(crate) use self::running::Running;
+pub(crate) use self::running::Spawned;
+pub(crate) use self::step::{Effect, Next, Step};
+pub(crate) use self::stopping::AllExited;
+pub(crate) use self::vmm::{Input, MachineInput, Vmm};

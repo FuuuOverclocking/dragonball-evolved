@@ -26,7 +26,7 @@ pub(crate) struct Machine {
     pub vcpus: Vec<KvmVcpu>,
     pub serial: SerialPort,
     pub vm: KvmVm,
-    pub host: HostMemory,
+    pub host_mem: HostMemory,
 }
 
 /// Errors returned while assembling a PVH guest machine.
@@ -83,22 +83,22 @@ pub(crate) fn build_pvh_machine(
     let map = plan_guest_ram(spec.mem_size(), caps.page_size)?;
     let tables = acpi::build_acpi_tables(spec.vcpu_count())?;
 
-    // Declare `host` before `vm` so an early error return still drops `vm` before `host`.
-    let mut host = HostMemory::new(gpa_limit(&map))?;
-    host.realize(&map)?;
+    // Declare `host_mem` before `vm` so an early error return still drops `vm` before `host_mem`.
+    let mut host_mem = HostMemory::new(gpa_limit(&map))?;
+    host_mem.realize(&map)?;
 
     let vm = KvmVm::create(ctx)?;
     vm.disable_slot_zap_all()?;
 
     for (slot, spec) in memory::project_memslots(&map) {
-        let host_addr = host
+        let host_addr = host_mem
             .memslot_host_addr(&spec)
             .ok_or(BuildError::MemslotNotMapped(slot))?;
         let flags = MemslotFlags {
             log_dirty_pages: false,
             read_only: spec.read_only,
         };
-        // SAFETY: `host` outlives `vm` (both on early return and inside `Machine`) and no RAM
+        // SAFETY: `host_mem` outlives `vm` (both on early return and inside `Machine`) and no RAM
         // region is unmapped at runtime, so `host_addr` stays mapped for `spec.range.len()` bytes
         // until after `vm` is dropped.
         unsafe { vm.set_memslot(slot, spec.range, host_addr, flags) }?;
@@ -106,9 +106,9 @@ pub(crate) fn build_pvh_machine(
 
     let vm = vm.create_irqchip()?;
 
-    // SAFETY: `host` outlives `boot_mem`, no region is unmapped while active, and no vCPU has
+    // SAFETY: `host_mem` outlives `boot_mem`, no region is unmapped while active, and no vCPU has
     // been created or entered `KVM_RUN` yet.
-    let boot_mem = unsafe { memory::boot_guest_memory(&host, &map) }?;
+    let boot_mem = unsafe { memory::boot_guest_memory(&host_mem, &map) }?;
     acpi::write_acpi_tables(&boot_mem, &tables).map_err(BuildError::WriteAcpi)?;
     let boot = pvh::load_pvh_kernel(&boot_mem, &map, spec.kernel(), spec.cmdline(), tables.rsdp)?;
     cpu::write_boot_gdt(&boot_mem)?;
@@ -160,7 +160,7 @@ pub(crate) fn build_pvh_machine(
         vcpus,
         serial,
         vm,
-        host,
+        host_mem,
     })
 }
 
@@ -182,7 +182,7 @@ mod tests {
             "limit {limit:#x} should cover RAM relocated past 4 GiB"
         );
 
-        let mut host = HostMemory::new(limit).unwrap();
-        host.realize(&map).unwrap();
+        let mut host_mem = HostMemory::new(limit).unwrap();
+        host_mem.realize(&map).unwrap();
     }
 }

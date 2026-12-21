@@ -57,8 +57,8 @@ impl KickSignal {
 /// Error returned while setting up vCPU kick signaling or binding a vCPU to a thread.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum KickError {
-    #[error("install vCPU kick signal handler")]
-    InstallHandler(#[source] vmm_sys_util::errno::Error),
+    #[error("install vCPU kick signal handler: {0}")]
+    InstallHandler(vmm_sys_util::errno::Error),
     #[error("unblock vCPU kick signal: {0}")]
     UnblockSignal(vmm_sys_util::signal::Error),
     #[error("current thread already has a bound vCPU")]

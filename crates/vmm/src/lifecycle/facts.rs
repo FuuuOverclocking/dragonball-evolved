@@ -108,6 +108,12 @@ impl From<StopCause> for ExitFacts {
     }
 }
 
+impl FromIterator<StopCause> for ExitFacts {
+    fn from_iter<I: IntoIterator<Item = StopCause>>(causes: I) -> Self {
+        causes.into_iter().fold(Self::default(), Self::with)
+    }
+}
+
 /// Derives the VMM process exit code from the converged [`ExitFacts`].
 ///
 /// Guest exit events and host stop triggers alone represent clean exits (`0`); any recorded

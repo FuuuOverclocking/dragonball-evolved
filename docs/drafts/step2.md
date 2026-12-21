@@ -86,7 +86,7 @@ T1 与 T2 互不依赖, 可以并行; T3 依赖二者.
 - **M1 决策返回效果**: 顶层决策 `on_input(state, input) -> (state, Vec<Effect>)` (或 `ControlFlow` 变体), 外壳按顺序执行 `Effect` (回复、写 `RunTarget`、kick、记日志、建机). 与 `lifecycle::step` 同构. 目的是让决策可以脱离 KVM 测试, 并与规约动作一一对应, 不是为了异步.
 - **M2 输入源用类型表达开关**: 接收端放进 `Option`, 关闭后置 `None`, 去掉 `requests_open`/`signals_open`/`reports_open`.
 - **M3 截止时间作为状态数据**: 停机超时、各等待者超时都记在纯状态里; 循环取最早的截止时间 `sleep_until`, 到期作为 `Input::Deadline(now)` 送入. 决策层只从输入拿到当前时间, 不读时钟.
-- **M4 准入表是纯函数**: `admit(&VmState, &VmmOp) -> Admission { Accept | Reject(kind) }`, 按 "状态 × 请求" 列全; C13 以此为单元.
+- **M4 准入与分发是同一张表**: 不单设 `admit` 函数, `Vmm::on_request` 是对 (状态, 请求) 的一个穷举 match, 每一格要么给出转移, 要么给出拒绝. 新增状态或请求时, 未决定准入就无法编译, 也不可能出现 "准入了却没有转移". 拒绝只产生一个 `Effect::Reject`, 状态不变 (C13).
 - **M5 确定性测试**: 决策层不碰 KVM, 用脚本化的输入序列测试 (对应 LC 的 C 系列与 lifecycle-research L1-L7); `QuiesceAndStop.tla` 的每个动作在 T1 的 README 中对应到一个 `Input` 或 `Effect`.
 - **小改动**: `KickSignal::install` 与 `HostCapabilities::probe` 移到建机路径, `vmm::start` 只创建线程.
 - **不做**: 任务执行器 (见 4.1 与 Q5); "永不阻塞" 的运行时耗时检测 (同步建机会让它每次都报, 等有了任务机制再考虑).
@@ -194,6 +194,7 @@ E1 与 E2 可以并行由后台 sub-agent 推进; E2 的两个变体也可以各
 - 2026-12-18: 修复并提交 §10 的建机 bug; 启动 E1、E2a、E2b 三个后台探索.
 - 2026-12-18: E1、E2a、E2b 全部完成并复核.
 - 2026-12-19: 第二轮审阅: E1、S1-S8、E2 已决; 规约合入 `main`, 开始实现 T2.
+- 2026-12-20: T2 在分支 `vmm-main-typestate` 上实现, 审过并合入 `main`. 与 §6.1 的建议相比又多做了两处简化: 准入与分发合并 (M4); `Launch` 作为 `Next` 的一种, 所有转移统一返回 `Step`.
 
 ## 10. 旁支问题
 

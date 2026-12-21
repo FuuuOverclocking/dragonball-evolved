@@ -34,6 +34,24 @@ pub(crate) struct SlowExit {
     pub reply: oneshot::Sender<Vec<u8>>,
 }
 
+/// Answer owed to a vCPU waiting on a [`SlowExit`], with the bytes to return already decided.
+#[derive(Debug)]
+pub(crate) struct SlowReply {
+    reply: oneshot::Sender<Vec<u8>>,
+    data: Vec<u8>,
+}
+
+impl SlowReply {
+    pub(crate) fn new(reply: oneshot::Sender<Vec<u8>>, data: Vec<u8>) -> Self {
+        Self { reply, data }
+    }
+
+    /// Wakes the vCPU with the bytes; a vCPU that is already gone is ignored.
+    pub(crate) fn send(self) {
+        let _ = self.reply.send(self.data);
+    }
+}
+
 /// Event reported from a vCPU thread to `vmm-main`.
 pub(crate) enum VcpuReport {
     Started { vcpu: VcpuId, kicker: VcpuKicker },
