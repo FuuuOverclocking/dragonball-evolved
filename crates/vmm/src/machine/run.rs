@@ -16,7 +16,7 @@ use crate::devices::serial::SerialPort;
 use crate::kvm::{KickSignal, KvmVm, VcpuKicker};
 use crate::lifecycle::{AllExited, Executor, FaultFact, MachineInput, Spawned, StopCause};
 use crate::machine::{Machine, dispatch};
-use crate::vcpu::{self, REPORTS_PER_VCPU, RunTargetWriter, SlowReply, VcpuReport};
+use crate::vcpu::{self, REPORTS_PER_VCPU, RunTarget, RunTargetWriter, SlowReply, VcpuReport};
 
 struct VcpuHandle {
     writer: RunTargetWriter,
@@ -24,6 +24,31 @@ struct VcpuHandle {
     kicker: Option<VcpuKicker>,
     /// `None` once the thread has been joined.
     join: Option<JoinHandle<()>>,
+}
+
+impl VcpuHandle {
+    /// Publishes `target`, and gets the vCPU out of the guest to look at it.
+    fn set_target(&self, target: RunTarget) {
+        self.writer.set(target);
+        self.interrupt();
+    }
+
+    /// Records the kicker of a vCPU that just started. Its target may have changed before there was
+    /// a way to kick it, and it only looks at its target when interrupted.
+    fn started(&mut self, kicker: VcpuKicker) {
+        self.kicker = Some(kicker);
+        self.interrupt();
+    }
+
+    /// Kicks the vCPU, if it has started, unless its target is to run.
+    fn interrupt(&self) {
+        if let Some(kicker) = &self.kicker
+            && self.writer.get() != RunTarget::Run
+        {
+            // False only if the thread is gone, and then there is nothing to interrupt.
+            let _ = kicker.kick();
+        }
+    }
 }
 
 /// A machine whose vCPU threads are spawned.
@@ -96,28 +121,34 @@ impl RunningMachine {
 
     /// Waits for the machine to report something and does the shell's part of it.
     ///
-    /// Cancel-safe: it awaits only the report itself, so dropping the future loses none.
+    /// Cancel-safe: it awaits only reports and handles each one at once, so dropping the future
+    /// loses none.
     pub(crate) async fn next_input(&mut self) -> MachineInput {
-        let Some(reports) = &mut self.vcpu_reports else {
-            return future::pending().await;
-        };
-        match reports.recv().await {
-            Some(report) => self.on_report(report),
-            None => {
+        loop {
+            let Some(reports) = &mut self.vcpu_reports else {
+                return future::pending().await;
+            };
+            let Some(report) = reports.recv().await else {
                 self.vcpu_reports = None;
-                MachineInput::ReportsClosed
+                return MachineInput::ReportsClosed;
+            };
+            if let Some(input) = self.on_report(report) {
+                return input;
             }
         }
     }
 
-    fn on_report(&mut self, report: VcpuReport) -> MachineInput {
-        match report {
+    /// Returns what there is to decide about `report`, if anything.
+    fn on_report(&mut self, report: VcpuReport) -> Option<MachineInput> {
+        let input = match report {
             VcpuReport::Started { vcpu, kicker } => {
                 if let Some(handle) = self.vcpu_handles.get_mut(&vcpu) {
-                    handle.kicker = Some(kicker);
+                    handle.started(kicker);
                 }
-                MachineInput::Started(vcpu)
+                return None;
             }
+            // Nothing asks the vCPUs to park yet.
+            VcpuReport::Parked { .. } => return None,
             VcpuReport::SlowExit(slow) => {
                 let outcome = dispatch::handle_slow_access(&mut self.serial, &slow.access);
                 MachineInput::SlowExit {
@@ -139,23 +170,14 @@ impl RunningMachine {
                     panicked,
                 }
             }
-        }
+        };
+        Some(input)
     }
 
-    /// Publishes `Exit` to every vCPU and kicks the ones that have started.
-    pub(crate) fn exit_all(&self) {
-        for (&vcpu, handle) in &self.vcpu_handles {
-            handle.writer.set_exit();
-            self.kick(vcpu);
-        }
-    }
-
-    /// Kicks a vCPU if it has started.
-    pub(crate) fn kick(&self, vcpu: VcpuId) {
-        if let Some(handle) = self.vcpu_handles.get(&vcpu)
-            && let Some(kicker) = &handle.kicker
-        {
-            let _ = kicker.kick();
+    /// Has every vCPU follow `target`, including the ones that are still starting.
+    pub(crate) fn set_target(&self, target: RunTarget) {
+        for handle in self.vcpu_handles.values() {
+            handle.set_target(target);
         }
     }
 
@@ -175,5 +197,88 @@ impl RunningMachine {
         if let Some(proof) = proof {
             release_host_memory(ManuallyDrop::into_inner(host_mem), proof);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::time::Duration;
+
+    use api::boot::BootConfig;
+    use primitive::VcpuId;
+    use tokio::{runtime, time};
+
+    use super::RunningMachine;
+    use crate::arch::x86_64::pvh;
+    use crate::host::HostCapabilities;
+    use crate::kvm::{KickSignal, KvmContext};
+    use crate::lifecycle::MachineInput;
+    use crate::machine::{self, MachineSpec, MachineSpecDraft};
+    use crate::vcpu::{ParkEpoch, RunTarget, VcpuReport};
+
+    const VCPUS: u32 = 3;
+
+    /// Waits until every vCPU has parked at `epoch`, answering slow exits meanwhile.
+    async fn all_parked(machine: &mut RunningMachine, epoch: ParkEpoch) {
+        let mut running: BTreeSet<_> = (0..VCPUS).map(VcpuId::new).collect();
+        while !running.is_empty() {
+            let report = machine.vcpu_reports.as_mut().unwrap().recv().await.unwrap();
+            if let VcpuReport::Parked { vcpu, epoch: at } = &report {
+                assert_eq!(*at, epoch);
+                assert!(running.remove(vcpu), "{vcpu:?} parked twice");
+            }
+            match machine.on_report(report) {
+                Some(MachineInput::SlowExit { reply, .. }) => reply.send(),
+                Some(_) => panic!("the guest must not stop"),
+                None => {}
+            }
+        }
+    }
+
+    /// The secondary vCPUs wait in the kernel to be started by the guest, so only a kick makes them
+    /// look at their target.
+    #[test]
+    fn a_target_set_before_the_vcpus_report_in_reaches_them_all() {
+        let Some(kernel) = pvh::tests::guest_kernel() else {
+            eprintln!("skipping machine test: no guest kernel image found");
+            return;
+        };
+        let draft = MachineSpecDraft {
+            cpus: Some(VCPUS),
+            memory_mib: Some(256),
+            boot: Some(BootConfig {
+                kernel,
+                cmdline: Some("console=ttyS0 reboot=k panic=-1".into()),
+                initrd: None,
+            }),
+            ..Default::default()
+        };
+        let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
+        let host = HostCapabilities::probe();
+        let spec = MachineSpec::from_draft(&draft, &host).unwrap();
+        let machine = machine::build_pvh_machine(&ctx, &host, &spec, Box::new(io::sink())).unwrap();
+        let (mut machine, _) = RunningMachine::start(machine, KickSignal::install().unwrap());
+
+        let scenario = async {
+            let first = ParkEpoch::default().next();
+            machine.set_target(RunTarget::Park(first));
+            all_parked(&mut machine, first).await;
+
+            machine.set_target(RunTarget::Run);
+            let second = first.next();
+            machine.set_target(RunTarget::Park(second));
+            all_parked(&mut machine, second).await;
+
+            machine.set_target(RunTarget::Exit);
+            while !matches!(machine.next_input().await, MachineInput::ReportsClosed) {}
+        };
+        let rt = runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async { time::timeout(Duration::from_secs(10), scenario).await })
+            .expect("a vCPU did not follow its target");
     }
 }

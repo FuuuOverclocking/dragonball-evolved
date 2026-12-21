@@ -10,7 +10,7 @@
 
 ## 2. 模型与实现的对应关系
 
-"未实现" 指 `5ad14eb` 上还没有对应代码 (Step 2 T3 要做的部分).
+"未实现" 指还没有对应代码 (Step 2 T3 的决策层部分). vCPU 侧的停靠已实现 (2026-12-21).
 
 ### 变量映射
 
@@ -18,19 +18,19 @@
 | :--- | :--- | :--- |
 | `vm` | `"Running"` / `"Pausing"` / `"Paused"` / `"Stopping"` / `"Exited"` | `lifecycle/vmm.rs` `Vmm::{Running, Stopping}`; `"Exited"` 即 `Next::Exit`, 之后 `vmm_main::run` 返回 `VmmExit`. `Pausing`/`Paused` 未实现 |
 | `epoch` | 当前或上一轮 `park_epoch` | 未实现 |
-| `target` | 每核 `RunTarget` 槽 (`Run` / `Park(e)` / `Exit`) | `vcpu/run_target.rs` (`Park` 未实现) |
-| `kickPending` | 已调用 `VcpuKicker::kick()`, 信号尚未投递 | `kvm/kick.rs`; 由 `Effect::ExitAll` (`RunningMachine::exit_all`) 与 `Effect::Kick` 发出 |
-| `parkedSeen` | 本轮已收到 `Parked(epoch)` 回执的 vCPU | 未实现 (`VcpuReport::Parked`) |
+| `target` | 每核 `RunTarget` 槽 (`Run` / `Park(e)` / `Exit`) | `vcpu/run_target.rs` `RunTarget` |
+| `kickPending` | 已调用 `VcpuKicker::kick()`, 信号尚未投递 | `kvm/kick.rs`; 由 `RunningMachine::set_target` 发出, vCPU 启动较晚时在处理 `Started` 时补发 |
+| `parkedSeen` | 本轮已收到 `Parked(epoch)` 回执的 vCPU | 未实现 (`VcpuReport::Parked` 已有, 尚未计数) |
 | `exitedSeen` | 已收到 `Exited` 回执的 vCPU | `lifecycle/stopping.rs` `Stopping::pending` 的补集 |
 | `facts` | `ExitFacts` (退出原因集合) | `lifecycle/facts.rs` `ExitFacts` |
 | `exitKind` | `Stopping` 如何结束 | `Effect::Teardown(Some(AllExited))` 或 `Effect::Teardown(None)` |
 | `unmapped` | `HostMemory` 已 munmap | `machine/run.rs` `release_host_memory` (只接受 `AllExited` 证明) |
-| `vs` | vCPU 线程局部状态 `InGuest` / `SlowPending` / `Interrupted` / `Parked` / `Held` / `Exited` | `vcpu/thread.rs` `run_vcpu_thread` 的循环位置; `Held` 为上报 guest 退出后的 `wait_for_exit`; `Parked` 未实现 |
+| `vs` | vCPU 线程局部状态 `InGuest` / `SlowPending` / `Interrupted` / `Parked` / `Held` / `Exited` | `vcpu/thread.rs` `run_vcpu_thread` 的循环位置; `Held` 为上报 guest 退出后的 `wait_for_exit`; `Parked` 为 `follow_target` 中的 `wait_for_change` |
 | `ie` | `kvm_run.immediate_exit` | `kvm/vcpu.rs` `KvmVcpu::run` (只在 `EINTR` 清零) |
 | `frags` | 当前指令在本段之后还剩的用户态 I/O 分段 | 内核侧状态 (`KVM_MAX_MMIO_FRAGMENTS == 2`, LC §2.3 探针) |
-| `parkedAt` | vCPU 停靠时读到的 `Park(e)` 中的 `e` | 未实现 |
+| `parkedAt` | vCPU 停靠时读到的 `Park(e)` 中的 `e` | `vcpu/thread.rs` `follow_target` 的 `current` |
 | `slowReplied` | 在途慢路径的单槽应答已写入 | `vcpu/mod.rs` `SlowExit::reply` (oneshot) |
-| `chan` | 每个 vCPU 发往 `vmm-main` 的回执 FIFO | `VcpuReport` 的 mpsc 通道 (`SlowExit` / `Stop` / `Exited`; `Parked` 未实现) |
+| `chan` | 每个 vCPU 发往 `vmm-main` 的回执 FIFO | `VcpuReport` 的 mpsc 通道 (`SlowExit` / `Parked` / `Stop` / `Exited`) |
 | `wStatus`, `wReplies` | 每个 `Pause` 请求 (等待者) 的状态与回复次数. 回复种类 (`Ok`、`PauseTimedOut`、`PauseAborted`、`InterruptedByShutdown`) 不建变量, 因为没有任何步骤读它, 建了会让状态数增加约 5 倍 (9.0M 对 1.7M) | `ReplyToken` (`crates/api`); `PauseVm` 未实现 |
 | `sent`, `replied` | 其它请求 (`Resume` / `PowerOff` / `Shutdown`) 的发送与回复计数, 以及信号次数 | `lifecycle/vmm.rs` `Vmm::on_request` 产生的 `Effect::Reply` / `Effect::Reject` |
 
@@ -48,8 +48,8 @@
 | `DeliverKick(v)` | 信号处理函数置 `immediate_exit = 1` | `kvm/kick.rs` 信号处理函数 |
 | `Interrupt(v)` | `KVM_RUN` 返回 `EINTR`, 清 `immediate_exit` | `kvm/vcpu.rs` `KvmVcpu::run` -> `VcpuExit::Interrupted` |
 | `Reenter(v)` | 收到应答后重入 `KVM_RUN`: 剩余分段继续抛出 (不看 `immediate_exit`), 末段后 `immediate_exit = 1` 则 `EINTR`, 否则回到 guest | `vcpu/thread.rs` 慢路径分支的 `continue` -> `bound.run()` |
-| `ReadTarget(v)` | 只在 `EINTR` 后读 `RunTarget`: `Run` 继续, `Park(e)` 上报 `Parked(e)` 并睡眠, `Exit` 退出并上报 `Exited` | `vcpu/thread.rs` `Interrupted` 分支 (`Park` 未实现) |
-| `Wake(v)` | 停靠的 vCPU 在 `RunTarget # Park(parkedAt)` 时醒来并按新目标处理 | 未实现 (`park_until_changed`) |
+| `ReadTarget(v)` | 只在 `EINTR` 后读 `RunTarget`: `Run` 继续, `Park(e)` 上报 `Parked(e)` 并睡眠, `Exit` 退出并上报 `Exited` | `vcpu/thread.rs` `follow_target` |
+| `Wake(v)` | 停靠的 vCPU 在 `RunTarget # Park(parkedAt)` 时醒来并按新目标处理 | `vcpu/run_target.rs` `RunTargetReader::wait_for_change`, 之后由 `follow_target` 的循环处理新目标 |
 | `HeldExit(v)` | 上报 guest 退出的 vCPU 看到 `Exit` 后退出 | `vcpu/thread.rs` `wait_for_exit` + `ExitedGuard` |
 | `ServeSlow(v)` | 服务慢路径并写应答; 访问本身可能是 guest 退出 (先停机再应答) | `machine/run.rs` `on_report` `SlowExit` (`dispatch::handle_slow_access`) -> `Effect::CompleteSlowExit` |
 | `RecvParked(v)` | 只计入本轮 `epoch` 的 `Parked` 回执 | 未实现 |
@@ -145,5 +145,5 @@ cd docs/specs/lifecycle
 4. **抢占时对 `SlowExitPending` vCPU 的 "中断结果" 应答 (LC §4.3 第 3 条)**: 规约不做特殊应答, `vmm-main` 在 `Stopping` 中照常服务慢路径 (含同一指令剩余的分段), 直到 vCPU 在 `EINTR` 读到 `Exit`. 这与当前代码一致, 且已能收敛 (`LivenessNoStopTimer.cfg`). 若实现确实要用特殊应答提前中断, 需要说明半条指令被丢弃在停机时可以接受.
 5. **停靠中的 vCPU 被新的 `Park(e')` 唤醒后做什么 (LC §2.2)**: 场景是上一轮被 `Resume` 中止后又立刻 `Pause`, 而 vCPU 还没来得及醒来. LC 只说醒来的条件, 没说之后的动作. 规约按 "直接按新目标处理" (再次上报 `Parked(e')` 并睡眠, 不进入 `KVM_RUN`). 先进入 `KVM_RUN` 再因新 kick 留下的 `immediate_exit = 1` 返回 `EINTR` 也是对的.
 6. **epoch 必须两侧都用到**: vCPU 的等待条件应是 "`RunTarget` 不等于自己停靠时的 `Park(e)`", `vmm-main` 只计入等于当前 `epoch` 的 `Parked` 回执. `NegNoEpoch.cfg` 去掉后者的检查, 得到中止后立即再次暂停时把上一轮的旧回执算进本轮的反例 (违反 C4).
-7. **kicker 注册前发起 `Pausing` 的竞态 (实现注意, 未建模)**: 若某 vCPU 的 `Started { kicker }` 回执还没被处理就开始 `Pausing`, 对它的 kick 发不出去; 若 guest 正停在内核 `HLT`, 它永远不会返回 `EINTR`, `Pausing` 只能靠等待者超时报告, 本身无法完成. 当前代码 (`machine/run.rs` `on_report` `Started`) 只在 `Stopping` 时补 kick; 实现 `Park` 时应改为 "收到 `Started` 时, 只要目标槽不是 `Run` 就补 kick". 规约从全部 kicker 已注册的 `Running` 开始, 看不到这个窗口.
+7. **kicker 注册前发起 `Pausing` 的竞态 (实现注意, 未建模)**: 若某 vCPU 的 `Started { kicker }` 回执还没被处理就开始 `Pausing`, 对它的 kick 发不出去; 若 guest 正停在内核 `HLT`, 它永远不会返回 `EINTR`, `Pausing` 只能靠等待者超时报告, 本身无法完成. 已实现: 收到 `Started` 时, 只要目标槽不是 `Run` 就补 kick (`machine/run.rs` `VcpuHandle::started`), 由测试 `a_target_set_before_the_vcpus_report_in_reaches_them_all` 覆盖. 规约从全部 kicker 已注册的 `Running` 开始, 看不到这个窗口.
 8. **vCPU 上报 guest 退出后的状态**: LC §2.2 与 §7.1 的 vCPU 状态表没有覆盖 "已上报 `Stop`, 正在等 `Exit`" (代码中是 `wait_for_exit`). 规约加了 `Held` 状态. 在 `Pausing` 中它不会停靠, Stage 1 因此不会完成, 但 `vmm-main` 处理该回执时必然抢占进入 `Stopping`, 所以没有问题. 若以后实现 `error_hold`, 这个状态还需要能响应 `Park`.

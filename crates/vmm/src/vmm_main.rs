@@ -27,6 +27,7 @@ use crate::lifecycle::{
 };
 use crate::machine::{self, BuildError, MachineSpec, MachineSpecDraft, RunningMachine};
 use crate::process_ctx::UpdateLoggerFn;
+use crate::vcpu::RunTarget;
 use crate::vmm_server::VmmServer;
 
 /// How long an exiting VMM waits for the guest's last console output to be read.
@@ -184,8 +185,7 @@ impl Shell {
                     .map_err(|error| ApiError::new(ApiErrorKind::InvalidArgument, error));
                 reply.send(result);
             }
-            Effect::ExitAll => self.machine().exit_all(),
-            Effect::Kick(vcpu) => self.machine().kick(vcpu),
+            Effect::ExitAll => self.machine().set_target(RunTarget::Exit),
             Effect::CompleteSlowExit(reply) => reply.send(),
             Effect::Teardown(proof) => self
                 .machine

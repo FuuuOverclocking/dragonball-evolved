@@ -73,7 +73,6 @@ enum Done {
     Answered,
     Described(VmState),
     ExitAll,
-    Kicked(VcpuId),
     SlowExitCompleted,
     TornDown { unmapped: bool },
 }
@@ -126,7 +125,6 @@ fn apply(effect: Effect) -> Done {
             Done::Answered
         }
         Effect::ExitAll => Done::ExitAll,
-        Effect::Kick(vcpu) => Done::Kicked(vcpu),
         Effect::CompleteSlowExit(reply) => {
             reply.send();
             Done::SlowExitCompleted
@@ -349,17 +347,6 @@ fn slow_exit_is_answered_after_the_stop_it_causes() {
     let (_, done) = feed_machine(stopping(1, now), now, input);
     assert_eq!(done, [Done::SlowExitCompleted]);
     assert_eq!(receiver.try_recv(), Ok(vec![0x5a]));
-}
-
-#[test]
-fn only_a_vcpu_that_starts_after_the_stop_is_kicked_on_its_own() {
-    let now = Instant::now();
-    let started = || MachineInput::Started(VcpuId::new(0));
-    assert_eq!(feed_machine(running(1), now, started()).1, []);
-    assert_eq!(
-        feed_machine(stopping(1, now), now, started()).1,
-        [Done::Kicked(VcpuId::new(0))]
-    );
 }
 
 #[test]

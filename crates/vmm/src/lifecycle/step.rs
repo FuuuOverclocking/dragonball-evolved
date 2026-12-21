@@ -4,7 +4,6 @@
 use api::instance_info::{InstanceInfo, VmState};
 use api::logger::LoggerConfig;
 use api::{ApiError, ApiResult, ReplyToken, VmmRequest};
-use primitive::VcpuId;
 
 use crate::lifecycle::configuring::Launch;
 use crate::lifecycle::facts::ExitFacts;
@@ -26,10 +25,8 @@ pub(crate) enum Effect {
     DescribeInstance(ReplyToken<ApiResult<InstanceInfo>>, VmState),
     /// Reconfigure the process logger and answer with the outcome.
     UpdateLogger(LoggerConfig, ReplyToken<ApiResult<()>>),
-    /// Set every vCPU's `RunTarget` to `Exit` and kick every vCPU that has started.
+    /// Have every vCPU leave the guest and exit.
     ExitAll,
-    /// Kick one vCPU that started only after its target had changed.
-    Kick(VcpuId),
     /// Answer a vCPU waiting on a slow-path access.
     CompleteSlowExit(SlowReply),
     /// Release the machine. Guest memory is unmapped only with an [`AllExited`] proof; without one,

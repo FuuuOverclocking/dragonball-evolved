@@ -1,15 +1,32 @@
 //! Level-triggered per-vCPU control slot with an absorbing [`RunTarget::Exit`] state.
+//!
+//! `vmm-main` publishes what it wants and the vCPU thread acts on whatever is current when it looks,
+//! so a target that is replaced before the vCPU sees it needs no undoing.
 
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+/// Identifies one round of parking the vCPUs.
+///
+/// A vCPU may report that it parked just as the round is called off. Without the epoch, the next
+/// round would count that report as its own while the vCPU runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ParkEpoch(u64);
+
+impl ParkEpoch {
+    /// Returns the epoch of the next round.
+    pub(crate) fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
 
 /// Desired execution state published by `vmm-main` for one vCPU thread.
-///
-/// `Park` will be added alongside `Pause` support. With only `Run` and `Exit`, `Exit` is
-/// absorbing by construction because [`RunTargetWriter`] exposes no transition back to `Run`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunTarget {
     /// Continue running `KVM_RUN`.
     Run,
+    /// Finish the current instruction, report `Parked` with this epoch, and stay out of the guest
+    /// until the target changes.
+    Park(ParkEpoch),
     /// Absorbing terminal target: leave the vCPU loop without re-entering guest mode.
     Exit,
 }
@@ -17,6 +34,20 @@ pub(crate) enum RunTarget {
 struct Slot {
     target: Mutex<RunTarget>,
     changed: Condvar,
+}
+
+impl Slot {
+    fn lock(&self) -> MutexGuard<'_, RunTarget> {
+        self.target.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Blocks while `unwanted` holds for the target, and returns the one that ends the wait.
+    fn wait_while(&self, unwanted: impl Fn(RunTarget) -> bool) -> RunTarget {
+        *self
+            .changed
+            .wait_while(self.lock(), |target| unwanted(*target))
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Exclusive write capability held by `vmm-main` for one vCPU's [`RunTarget`] slot.
@@ -44,52 +75,37 @@ pub(crate) fn run_target_slot() -> (RunTargetWriter, RunTargetReader) {
 }
 
 impl RunTargetWriter {
-    /// Transitions the slot to the absorbing [`RunTarget::Exit`] state and wakes any waiter.
-    pub(crate) fn set_exit(&self) {
-        let mut guard = self
-            .slot
-            .target
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = RunTarget::Exit;
-        drop(guard);
+    /// Publishes `target` and wakes the vCPU thread if it waits for a change. [`RunTarget::Exit`]
+    /// is final: later targets are ignored.
+    pub(crate) fn set(&self, target: RunTarget) {
+        let mut current = self.slot.lock();
+        if *current != RunTarget::Exit {
+            *current = target;
+        }
+        drop(current);
         self.slot.changed.notify_all();
     }
 
     /// Reads the current target value.
     pub(crate) fn get(&self) -> RunTarget {
-        *self
-            .slot
-            .target
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        *self.slot.lock()
     }
 }
 
 impl RunTargetReader {
     /// Reads the current target value without blocking.
     pub(crate) fn get(&self) -> RunTarget {
-        *self
-            .slot
-            .target
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        *self.slot.lock()
+    }
+
+    /// Blocks while the target is `seen`, and returns the one that replaced it.
+    pub(crate) fn wait_for_change(&self, seen: RunTarget) -> RunTarget {
+        self.slot.wait_while(|target| target == seen)
     }
 
     /// Blocks until the slot reaches [`RunTarget::Exit`].
     pub(crate) fn wait_for_exit(&self) {
-        let mut guard = self
-            .slot
-            .target
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        while *guard != RunTarget::Exit {
-            guard = self
-                .slot
-                .changed
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        self.slot.wait_while(|target| target != RunTarget::Exit);
     }
 }
 
@@ -99,42 +115,52 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{RunTarget, run_target_slot};
+    use super::{ParkEpoch, RunTarget, run_target_slot};
 
     #[test]
-    fn initial_target_is_run_and_set_exit_is_idempotent() {
+    fn the_latest_target_wins_until_exit_which_is_final() {
         let (writer, reader) = run_target_slot();
-        assert_eq!(writer.get(), RunTarget::Run);
+        let park = RunTarget::Park(ParkEpoch::default());
         assert_eq!(reader.get(), RunTarget::Run);
 
-        writer.set_exit();
-        assert_eq!(writer.get(), RunTarget::Exit);
-        assert_eq!(reader.get(), RunTarget::Exit);
-
-        writer.set_exit();
-        assert_eq!(writer.get(), RunTarget::Exit);
-        assert_eq!(reader.get(), RunTarget::Exit);
+        for target in [park, RunTarget::Run, park, RunTarget::Exit] {
+            writer.set(target);
+            assert_eq!(writer.get(), target);
+            assert_eq!(reader.get(), target);
+        }
+        for late in [RunTarget::Run, park, RunTarget::Exit] {
+            writer.set(late);
+            assert_eq!(reader.get(), RunTarget::Exit);
+        }
     }
 
     #[test]
-    fn wait_for_exit_wakes_on_set_exit() {
+    fn waiting_ends_only_at_the_awaited_target() {
         let (writer, reader) = run_target_slot();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (woke_tx, woke_rx) = mpsc::channel();
+        let first = ParkEpoch::default();
+        let second = RunTarget::Park(first.next());
+        let first = RunTarget::Park(first);
+        writer.set(first);
+        let (woke_tx, woke) = mpsc::channel();
 
         thread::scope(|scope| {
-            let handle = scope.spawn(move || {
-                started_tx.send(()).unwrap();
+            scope.spawn(move || {
+                woke_tx.send(reader.wait_for_change(first)).unwrap();
                 reader.wait_for_exit();
-                woke_tx.send(()).unwrap();
+                woke_tx.send(reader.get()).unwrap();
             });
 
-            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            writer.set_exit();
-            woke_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("wait_for_exit did not wake after set_exit");
-            handle.join().unwrap();
+            writer.set(first);
+            assert!(woke.recv_timeout(Duration::from_millis(50)).is_err());
+            writer.set(second);
+            assert_eq!(woke.recv_timeout(Duration::from_secs(5)), Ok(second));
+            writer.set(RunTarget::Run);
+            assert!(woke.recv_timeout(Duration::from_millis(50)).is_err());
+            writer.set(RunTarget::Exit);
+            assert_eq!(
+                woke.recv_timeout(Duration::from_secs(5)),
+                Ok(RunTarget::Exit)
+            );
         });
     }
 }

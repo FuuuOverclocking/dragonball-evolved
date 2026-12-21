@@ -20,7 +20,6 @@ use api::instance_info::VmState;
 use api::logger::UpdateLogger;
 use api::machine::{SetConsole, SetCpus, SetMemoryMib};
 use api::{ApiError, ApiErrorKind, VmmOp, VmmRequest};
-use primitive::VcpuId;
 
 use crate::lifecycle::configuring::Configuring;
 use crate::lifecycle::facts::{Executor, ExitFacts, HostSignal, HostStopTrigger, StopCause};
@@ -57,8 +56,6 @@ pub(crate) enum Input {
 
 /// Something observed about the machine, after the shell did its part of it.
 pub(crate) enum MachineInput {
-    /// A vCPU thread started and can be kicked from now on.
-    Started(VcpuId),
     /// A vCPU waits for the answer to an access that has been emulated, which may stop the VM.
     SlowExit {
         stop: Option<StopCause>,
@@ -198,8 +195,6 @@ impl Vmm {
             }
             .then(Effect::CompleteSlowExit(reply)),
             (vmm, MachineInput::Stop(cause)) => vmm.stop(now, ExitFacts::from(cause)),
-            (vmm @ Self::Running(_), MachineInput::Started(_)) => Step::to(vmm),
-            (Self::Stopping(state), MachineInput::Started(vcpu)) => state.started(vcpu),
             (Self::Running(state), MachineInput::Exited { executor, panicked }) => {
                 state.exited(now, executor, panicked)
             }

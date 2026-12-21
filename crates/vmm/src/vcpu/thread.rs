@@ -1,6 +1,7 @@
 //! Dedicated vCPU thread runner with single-loop convergence and slow-path forwarding.
 
 use std::io;
+use std::ops::ControlFlow;
 use std::thread::{self, JoinHandle};
 
 use kvm_bindings::{KVM_SYSTEM_EVENT_CRASH, KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN};
@@ -103,6 +104,32 @@ fn fill_read_reply(data: &mut [u8], reply: Result<Vec<u8>, oneshot::RecvError>) 
     }
 }
 
+/// Does what the target asks of an interrupted vCPU, parking it for as long as that takes. Returns
+/// whether to enter the guest again.
+///
+/// KVM interrupts a vCPU only after completing its current instruction, so a vCPU that gets here
+/// has no slow-path access in flight.
+fn follow_target(
+    vcpu: VcpuId,
+    target: &RunTargetReader,
+    reports: &mpsc::Sender<VcpuReport>,
+) -> ControlFlow<()> {
+    let mut current = target.get();
+    loop {
+        current = match current {
+            RunTarget::Run => return ControlFlow::Continue(()),
+            RunTarget::Exit => return ControlFlow::Break(()),
+            RunTarget::Park(epoch) => {
+                let parked = VcpuReport::Parked { vcpu, epoch };
+                if reports.blocking_send(parked).is_err() {
+                    return ControlFlow::Break(());
+                }
+                target.wait_for_change(current)
+            }
+        };
+    }
+}
+
 fn run_vcpu_thread(
     vcpu: KvmVcpu,
     signal: KickSignal,
@@ -175,9 +202,9 @@ fn run_vcpu_thread(
                 }
                 continue;
             }
-            Ok(VcpuExit::Interrupted) => match target.get() {
-                RunTarget::Run => continue,
-                RunTarget::Exit => return,
+            Ok(VcpuExit::Interrupted) => match follow_target(id, &target, &reports) {
+                ControlFlow::Continue(()) => continue,
+                ControlFlow::Break(()) => return,
             },
             Ok(VcpuExit::Again) => continue,
             Ok(other) => stop_cause(id, &other)
@@ -201,6 +228,9 @@ fn run_vcpu_thread(
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+    use std::time::Duration;
+
     use kvm_bindings::{KVM_SYSTEM_EVENT_CRASH, KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN};
     use primitive::{PioPort, VcpuId};
     use tokio::sync::mpsc;
@@ -208,7 +238,9 @@ mod tests {
     use super::{spawn_vcpu, stop_cause};
     use crate::kvm::{self, KickSignal, VcpuExit, VcpuKicker};
     use crate::lifecycle::{FaultFact, GuestExitEvent, StopCause};
-    use crate::vcpu::{self, REPORTS_PER_VCPU, SlowAccess, SlowExit, VcpuReport};
+    use crate::vcpu::{
+        self, ParkEpoch, REPORTS_PER_VCPU, RunTarget, SlowAccess, SlowExit, VcpuReport,
+    };
 
     fn recv_started(rx: &mut mpsc::Receiver<VcpuReport>) -> VcpuKicker {
         match rx.blocking_recv().unwrap() {
@@ -257,7 +289,7 @@ mod tests {
         );
         slow.reply.send(Vec::new()).unwrap();
 
-        writer.set_exit();
+        writer.set(RunTarget::Exit);
         let _ = kicker.kick();
         recv_clean_exit(&mut rx);
         handle.join().unwrap();
@@ -293,8 +325,91 @@ mod tests {
         );
         write.reply.send(Vec::new()).unwrap();
 
-        writer.set_exit();
+        writer.set(RunTarget::Exit);
         let _ = kicker.kick();
+        recv_clean_exit(&mut rx);
+        handle.join().unwrap();
+    }
+
+    fn recv_parked(rx: &mut mpsc::Receiver<VcpuReport>) -> ParkEpoch {
+        match rx.blocking_recv().unwrap() {
+            VcpuReport::Parked { vcpu, epoch } => {
+                assert_eq!(vcpu, VcpuId::new(0));
+                epoch
+            }
+            _ => panic!("expected Parked report"),
+        }
+    }
+
+    #[test]
+    fn a_vcpu_completes_a_split_access_before_it_parks() {
+        // mov eax, 0x11223344; mov [0x2ffe], eax (crosses a page boundary); jmp $
+        let code = [
+            0x66, 0xb8, 0x44, 0x33, 0x22, 0x11, 0x66, 0xa3, 0xfe, 0x2f, 0xeb, 0xfe,
+        ];
+        let (_vm, _page, vcpu) = kvm::setup_real_mode_vcpu(&code);
+        let (writer, reader) = vcpu::run_target_slot();
+        let (tx, mut rx) = mpsc::channel(REPORTS_PER_VCPU);
+        let handle = spawn_vcpu(vcpu, KickSignal::install().unwrap(), reader, tx).unwrap();
+        let kicker = recv_started(&mut rx);
+
+        let first = recv_slow(&mut rx);
+        let epoch = ParkEpoch::default().next();
+        writer.set(RunTarget::Park(epoch));
+        assert!(kicker.kick());
+        first.reply.send(Vec::new()).unwrap();
+
+        let second = recv_slow(&mut rx);
+        assert_eq!(
+            second.access,
+            SlowAccess::MmioWrite {
+                addr: 0x3000.into(),
+                data: vec![0x22, 0x11],
+            }
+        );
+        assert!(rx.try_recv().is_err());
+        second.reply.send(Vec::new()).unwrap();
+        assert_eq!(recv_parked(&mut rx), epoch);
+
+        writer.set(RunTarget::Exit);
+        recv_clean_exit(&mut rx);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_parked_vcpu_enters_the_guest_only_when_told_to_run() {
+        // mov dx, 0x3f8; mov al, 'A'; l: out dx, al; jmp l
+        let code = [0xba, 0xf8, 0x03, 0xb0, 0x41, 0xee, 0xeb, 0xfd];
+        let (_vm, _page, vcpu) = kvm::setup_real_mode_vcpu(&code);
+        let (writer, reader) = vcpu::run_target_slot();
+        let (tx, mut rx) = mpsc::channel(REPORTS_PER_VCPU);
+        let handle = spawn_vcpu(vcpu, KickSignal::install().unwrap(), reader, tx).unwrap();
+        let kicker = recv_started(&mut rx);
+
+        // The guest does nothing but slow exits, so any time in the guest would show up as one.
+        let slow = recv_slow(&mut rx);
+        let first = ParkEpoch::default().next();
+        writer.set(RunTarget::Park(first));
+        assert!(kicker.kick());
+        slow.reply.send(Vec::new()).unwrap();
+        assert_eq!(recv_parked(&mut rx), first);
+
+        let second = first.next();
+        writer.set(RunTarget::Park(second));
+        assert_eq!(recv_parked(&mut rx), second);
+        thread::sleep(Duration::from_millis(50));
+        assert!(rx.try_recv().is_err());
+
+        writer.set(RunTarget::Run);
+        let slow = recv_slow(&mut rx);
+        let third = second.next();
+        writer.set(RunTarget::Park(third));
+        assert!(kicker.kick());
+        slow.reply.send(Vec::new()).unwrap();
+        assert_eq!(recv_parked(&mut rx), third);
+
+        // Told to exit, it must not run first.
+        writer.set(RunTarget::Exit);
         recv_clean_exit(&mut rx);
         handle.join().unwrap();
     }

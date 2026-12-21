@@ -16,8 +16,6 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use primitive::VcpuId;
-
 use crate::lifecycle::facts::{Executor, ExitFacts, FaultFact, StopCause};
 use crate::lifecycle::step::{Effect, Step};
 use crate::lifecycle::vmm::Vmm;
@@ -63,11 +61,6 @@ impl Stopping {
     pub(crate) fn stop(mut self, facts: ExitFacts) -> Step {
         self.facts = self.facts.merge(facts);
         self.converge()
-    }
-
-    /// Kicks a vCPU that started too late for [`Effect::ExitAll`] to kick it.
-    pub(crate) fn started(self, vcpu: VcpuId) -> Step {
-        self.converge().then(Effect::Kick(vcpu))
     }
 
     /// Records that an executor exited; the last one ends the VMM.

@@ -3,17 +3,18 @@ mod thread;
 
 use primitive::{Gpa, PioPort, VcpuId};
 
-pub(crate) use self::run_target::{RunTargetWriter, run_target_slot};
+pub(crate) use self::run_target::{ParkEpoch, RunTarget, RunTargetWriter, run_target_slot};
 pub(crate) use self::thread::spawn_vcpu;
 use crate::kvm::VcpuKicker;
 use crate::lifecycle::StopCause;
 
-/// Maximum number of unread reports a single vCPU thread can ever have in flight simultaneously:
-/// `Started` + at most one of (`SlowExit` | `Stop`) + `Exited`.
+/// Unread reports the `vmm-main` channel has room for per vCPU: `Started`, `Parked`, one of
+/// (`SlowExit` | `Stop`) and `Exited`.
 ///
-/// Sizing the `vmm-main` report channel to `REPORTS_PER_VCPU * vcpu_count` guarantees that
-/// `blocking_send` on vCPU threads never waits on backpressure.
-pub(crate) const REPORTS_PER_VCPU: usize = 3;
+/// Only a vCPU told to park again and again before `vmm-main` reads its reports can have more. It
+/// then waits for room outside the guest, which cannot deadlock: `vmm-main` never waits for a vCPU
+/// to make progress.
+pub(crate) const REPORTS_PER_VCPU: usize = 4;
 
 /// Slow-path guest I/O access forwarded from a vCPU thread to `vmm-main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +55,23 @@ impl SlowReply {
 
 /// Event reported from a vCPU thread to `vmm-main`.
 pub(crate) enum VcpuReport {
-    Started { vcpu: VcpuId, kicker: VcpuKicker },
+    Started {
+        vcpu: VcpuId,
+        kicker: VcpuKicker,
+    },
     SlowExit(SlowExit),
-    Stop { vcpu: VcpuId, cause: StopCause },
-    Exited { vcpu: VcpuId, panicked: bool },
+    /// The vCPU completed its last instruction, slow-path accesses included, and stays out of the
+    /// guest until its target is no longer `RunTarget::Park(epoch)`.
+    Parked {
+        vcpu: VcpuId,
+        epoch: ParkEpoch,
+    },
+    Stop {
+        vcpu: VcpuId,
+        cause: StopCause,
+    },
+    Exited {
+        vcpu: VcpuId,
+        panicked: bool,
+    },
 }
