@@ -136,42 +136,18 @@ impl<A: Address, K: Clone + Eq> RangeLedger<A, K> {
             return Err(RangeLedgerError::ZeroLength);
         }
 
-        let win_start = window.start().to_u64();
-        let win_last = window.last().to_u64();
-        let mut cursor = win_start;
-
-        if let Some((_, &(prev_last, _))) = self.entries.range(..window.start()).next_back() {
-            let prev_last_u64 = prev_last.to_u64();
-            if prev_last_u64 >= win_last {
-                return Err(RangeLedgerError::NoSpace { window, len, align });
-            }
-            if prev_last_u64 >= cursor {
-                cursor = prev_last_u64 + 1;
-            }
-        }
-
-        let mut found = None;
-        for (&entry_start, &(entry_last, _)) in self.entries.range(window.start()..=window.last()) {
-            let entry_start_u64 = entry_start.to_u64();
-            let entry_last_u64 = entry_last.to_u64();
-
-            if entry_start_u64 > cursor
-                && let Some(candidate) = try_fit_gap(cursor, entry_start_u64 - 1, len, align)
-            {
-                found = Some(candidate);
-                break;
-            }
-            if entry_last_u64 >= win_last {
-                return Err(RangeLedgerError::NoSpace { window, len, align });
-            }
-            cursor = entry_last_u64 + 1;
-        }
-
-        if found.is_none() && cursor <= win_last {
-            found = try_fit_gap(cursor, win_last, len, align);
-        }
-
-        let allocated = found.ok_or(RangeLedgerError::NoSpace { window, len, align })?;
+        // Only the last range that starts before the window can reach into it from below.
+        let below = self.entries.range(..window.start()).next_back();
+        let inside = self.entries.range(window.start()..=window.last());
+        let taken = below
+            .into_iter()
+            .chain(inside)
+            .map(|(&start, &(last, _))| (start, last));
+        let allocated = first_fit(taken, window, len, align).ok_or(RangeLedgerError::NoSpace {
+            window,
+            len,
+            align,
+        })?;
         let mut entries = self.entries.clone();
         entries.insert(allocated.start(), (allocated.last(), owner));
         Ok((Self { entries }, allocated))
@@ -203,6 +179,30 @@ impl<A: Address, K: Clone + Eq> RangeLedger<A, K> {
         }
         Ok(ledger)
     }
+}
+
+/// Returns the lowest `align`-aligned range of `len` addresses in `window` that overlaps none of
+/// `taken`, which are the `(start, last)` of disjoint ranges in ascending order.
+fn first_fit<A: Address>(
+    taken: impl IntoIterator<Item = (A, A)>,
+    window: AddrRange<A>,
+    len: u64,
+    align: Pow2,
+) -> Option<AddrRange<A>> {
+    let window_last = window.last().to_u64();
+    let mut cursor = window.start().to_u64();
+    for (start, last) in taken {
+        if start.to_u64() > cursor
+            && let Some(found) = try_fit_gap(cursor, start.to_u64() - 1, len, align)
+        {
+            return Some(found);
+        }
+        if last.to_u64() >= window_last {
+            return None;
+        }
+        cursor = cursor.max(last.to_u64() + 1);
+    }
+    try_fit_gap(cursor, window_last, len, align)
 }
 
 fn try_fit_gap<A: Address>(
@@ -382,5 +382,96 @@ mod tests {
             let replayed = RangeLedger::replay(shuffled).unwrap();
             prop_assert_eq!(replayed, expected);
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{first_fit, try_fit_gap};
+    use crate::address::Address;
+    use crate::gpa::Gpa;
+    use crate::pio::PioPort;
+    use crate::pow2::proofs::any_pow2;
+    use crate::range::AddrRange;
+    use crate::range::proofs::{any_addr, any_range};
+
+    /// The gap search returns the lowest aligned range that fits, and `None` only if none does.
+    fn check_try_fit_gap<A: Address>() {
+        let gap_start = any_addr::<A>().to_u64();
+        let gap_last = any_addr::<A>().to_u64();
+        kani::assume(gap_start <= gap_last);
+        let len: u64 = kani::any_where(|len| *len != 0);
+        let align = any_pow2();
+        let found = try_fit_gap::<A>(gap_start, gap_last, len, align);
+
+        if let Some(range) = found {
+            assert!(range.start().to_u64() >= gap_start && range.last().to_u64() <= gap_last);
+            assert!(align.is_aligned(range.start().to_u64()));
+            assert_eq!(range.len(), len);
+        }
+        let other: u64 = kani::any();
+        if other >= gap_start
+            && other <= gap_last
+            && len - 1 <= gap_last - other
+            && align.is_aligned(other)
+        {
+            assert!(found.is_some_and(|range| range.start().to_u64() <= other));
+        }
+    }
+
+    #[kani::proof]
+    fn gap_search_is_exact_for_gpa() {
+        check_try_fit_gap::<Gpa>();
+    }
+
+    #[kani::proof]
+    fn gap_search_is_exact_for_pio() {
+        check_try_fit_gap::<PioPort>();
+    }
+
+    /// `N` disjoint ranges in ascending order.
+    fn any_taken<const N: usize>() -> [AddrRange<Gpa>; N] {
+        let taken: [AddrRange<Gpa>; N] = core::array::from_fn(|_| any_range());
+        kani::assume(taken.is_sorted_by(|a, b| a.last() < b.start()));
+        taken
+    }
+
+    /// First fit returns the lowest aligned range in the window that is free, and `None` only if
+    /// there is none.
+    fn check_first_fit<const N: usize>() {
+        let taken = any_taken::<N>();
+        let window: AddrRange<Gpa> = any_range();
+        // What `allocate` passes: the ranges that start in the window, and one that starts below.
+        kani::assume(taken.iter().all(|range| range.start() <= window.last()));
+        kani::assume(
+            taken
+                .iter()
+                .skip(1)
+                .all(|range| range.start() >= window.start()),
+        );
+        let len: u64 = kani::any_where(|len| *len != 0);
+        let align = any_pow2();
+        let found = first_fit(taken.map(|r| (r.start(), r.last())), window, len, align);
+
+        let fits = |range: &AddrRange<Gpa>| {
+            window.contains_range(range)
+                && align.is_aligned(range.start().raw())
+                && range.len() == len
+                && taken.iter().all(|other| !other.overlaps(range))
+        };
+        assert!(found.is_none_or(|range| fits(&range)));
+        let other = any_range();
+        if fits(&other) {
+            assert!(found.is_some_and(|range| range.start() <= other.start()));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn first_fit_is_exact_among_up_to_three_ranges() {
+        check_first_fit::<0>();
+        check_first_fit::<1>();
+        check_first_fit::<2>();
+        check_first_fit::<3>();
     }
 }

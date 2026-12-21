@@ -129,3 +129,35 @@ mod tests {
         assert_eq!(Pow2::try_from(6), Err(InvalidPow2Error(6)));
     }
 }
+
+#[cfg(kani)]
+pub(crate) mod proofs {
+    use super::Pow2;
+
+    pub(crate) fn any_pow2() -> Pow2 {
+        let shift: u32 = kani::any_where(|shift| *shift < u64::BITS);
+        Pow2::new(1 << shift).unwrap()
+    }
+
+    #[kani::proof]
+    fn new_accepts_exactly_the_powers_of_two() {
+        let value: u64 = kani::any();
+        assert_eq!(Pow2::new(value).is_some(), value.count_ones() == 1);
+    }
+
+    #[kani::proof]
+    fn align_up_finds_the_next_multiple_or_none_exists() {
+        let align = any_pow2();
+        let value: u64 = kani::any();
+        match align.align_up(value) {
+            Some(aligned) => {
+                assert!(align.is_aligned(aligned));
+                assert!(aligned >= value && aligned - value < align.get());
+            }
+            None => {
+                let candidate: u64 = kani::any_where(|c| *c >= value);
+                assert!(!align.is_aligned(candidate));
+            }
+        }
+    }
+}

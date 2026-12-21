@@ -175,3 +175,71 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+pub(crate) mod proofs {
+    use super::{AddrRange, GpaRange, PioRange};
+    use crate::address::Address;
+    use crate::gpa::Gpa;
+    use crate::pio::PioPort;
+
+    pub(crate) fn any_addr<A: Address>() -> A {
+        let raw = kani::any_where(|raw| *raw <= A::MAX.to_u64());
+        A::from_u64(raw).unwrap()
+    }
+
+    pub(crate) fn any_range<A: Address>() -> AddrRange<A> {
+        let range = AddrRange::new(any_addr(), any_addr());
+        kani::assume(range.is_some());
+        range.unwrap()
+    }
+
+    fn check_constructors<A: Address>() {
+        let start: A = any_addr();
+        let last: A = any_addr();
+        let whole_u64 = start.to_u64() == 0 && last.to_u64() == u64::MAX;
+        let range = AddrRange::new(start, last);
+        assert_eq!(range.is_some(), start <= last && !whole_u64);
+        if let Some(range) = range {
+            assert!(AddrRange::from_start_len(start, range.len()) == Some(range));
+        }
+
+        let len: u64 = kani::any();
+        let fits = len != 0 && len - 1 <= A::MAX.to_u64() - start.to_u64();
+        let range = AddrRange::from_start_len(start, len);
+        assert_eq!(range.is_some(), fits);
+        if let Some(range) = range {
+            assert!(range.start() == start && range.len() == len);
+        }
+    }
+
+    #[kani::proof]
+    fn constructors_agree_and_reject_exactly_what_does_not_fit() {
+        check_constructors::<Gpa>();
+        check_constructors::<PioPort>();
+    }
+
+    #[kani::proof]
+    fn ranges_overlap_exactly_if_they_share_an_address() {
+        let a: GpaRange = any_range();
+        let b: GpaRange = any_range();
+        assert_eq!(a.overlaps(&b), b.overlaps(&a));
+        if a.overlaps(&b) {
+            let shared = a.start().max(b.start());
+            assert!(a.contains(shared) && b.contains(shared));
+        } else {
+            let addr: Gpa = any_addr();
+            assert!(!(a.contains(addr) && b.contains(addr)));
+        }
+    }
+
+    #[kani::proof]
+    fn a_contained_range_holds_no_address_outside() {
+        let a: PioRange = any_range();
+        let b: PioRange = any_range();
+        let addr: PioPort = any_addr();
+        if a.contains_range(&b) && b.contains(addr) {
+            assert!(a.contains(addr));
+        }
+    }
+}

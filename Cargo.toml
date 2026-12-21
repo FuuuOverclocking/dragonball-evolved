@@ -69,6 +69,7 @@ vmm-sys-util = "0.15.0"
 
 [workspace.lints.rust]
 redundant_imports = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [package]
 name = "dragonball-evolved"
