@@ -8,7 +8,7 @@
 //! rendered on the caller's thread only as far as its message, then queued; the
 //! writer thread owns the settings and does the field assembly. A crash record
 //! cannot wait for a thread or take a lock, so it is written straight to a
-//! reserved descriptor from the signal handler. See `docs/logger-design.md`.
+//! reserved descriptor from the signal handler.
 
 mod buf;
 mod crash;
@@ -22,9 +22,10 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SendError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use std::{fmt, thread};
 
 use log::{LevelFilter, Log, Metadata, Record};
@@ -32,12 +33,15 @@ use log::{LevelFilter, Log, Metadata, Record};
 use crate::entry::Entry;
 use crate::writer::{Msg, Settings, Sink, Update};
 
-/// Queue depth. Deep enough to absorb a burst, shallow enough that a stalled
-/// writer costs a few hundred kilobytes rather than the host's memory.
+/// How many records may wait in the queue. Deep enough to absorb a burst, shallow
+/// enough that a stalled writer costs a few megabytes rather than the host's memory.
 const QUEUE_DEPTH: usize = 8192;
 
+/// How long [`flush`] waits for the writer thread.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
 static FRONTEND: Frontend = Frontend;
-static SENDER: OnceLock<SyncSender<Msg>> = OnceLock::new();
+static QUEUE: OnceLock<Queue> = OnceLock::new();
 static INSTANCE_ID: OnceLock<String> = OnceLock::new();
 
 /// Records the queue refused since the last one it accepted.
@@ -51,6 +55,38 @@ static CRASH_FOLLOWS_LOG: AtomicBool = AtomicBool::new(true);
 /// at it without a target change in the same call. The writer thread owns the
 /// original and may drop it at any time, hence a copy rather than a raw number.
 static LOG_FD: Mutex<Option<OwnedFd>> = Mutex::new(None);
+
+/// The sending end of the queue to the writer thread.
+///
+/// Nothing guarantees that anyone reads the log target, and then the writer
+/// thread is stuck in its write for good. So sending never blocks: a record that
+/// finds [`QUEUE_DEPTH`] others waiting is refused. Control messages are always
+/// accepted: they are rare, and losing one would leave the configuration
+/// silently stale.
+#[derive(Debug)]
+struct Queue {
+    sender: mpsc::Sender<Msg>,
+    /// Records in the queue. The writer thread counts them out.
+    records: Arc<AtomicUsize>,
+}
+
+impl Queue {
+    /// Fails if `msg` is a record and the queue is full, or if the writer thread
+    /// is gone.
+    fn send(&self, msg: Msg) -> Result<(), SendError<Msg>> {
+        if matches!(msg, Msg::Entry(_)) {
+            let has_room = |queued| (queued < QUEUE_DEPTH).then_some(queued + 1);
+            if self
+                .records
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, has_room)
+                .is_err()
+            {
+                return Err(SendError(msg));
+            }
+        }
+        self.sender.send(msg)
+    }
+}
 
 /// How a line is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -259,12 +295,17 @@ pub fn init(mut config: Config) -> Result<FlushGuard, Error> {
     let mut settings = Settings::new(Sink::Stderr);
     settings.apply(update);
 
-    let (sender, receiver) = mpsc::sync_channel(QUEUE_DEPTH);
+    let (sender, receiver) = mpsc::channel();
+    let records = Arc::new(AtomicUsize::new(0));
+    let queue = Queue {
+        sender,
+        records: records.clone(),
+    };
     thread::Builder::new()
         .name("logger".into())
-        .spawn(move || writer::run(receiver, settings))
+        .spawn(move || writer::run(receiver, &records, settings))
         .map_err(Error::Spawn)?;
-    SENDER.set(sender).map_err(|_| Error::AlreadyInitialised)?;
+    QUEUE.set(queue).map_err(|_| Error::AlreadyInitialised)?;
 
     log::set_logger(&FRONTEND).map_err(|_| Error::AlreadyInitialised)?;
     log::set_max_level(level.unwrap_or(LevelFilter::Info));
@@ -275,14 +316,18 @@ pub fn init(mut config: Config) -> Result<FlushGuard, Error> {
 /// Reconfigure a running logger. `Config::id` is ignored.
 ///
 /// The change reaches the writer through the record queue, so it applies to
-/// exactly the records logged after this call returns.
+/// exactly the records logged after this call returns, and successive updates
+/// add up in order.
+///
+/// This never waits for the writer thread. If that is behind, the records queued
+/// before the change are still written the old way first, to the old target; if
+/// it is stuck in a write, the change takes effect once that write returns. Only
+/// the level and the crash target, which the writer has no part in, change at
+/// once in any case.
 pub fn update(config: Config) -> Result<(), Error> {
     let (level, update) = split(config)?;
-    let sender = SENDER.get().ok_or(Error::NotInitialised)?;
-
-    // Control messages block rather than drop: they are rare, and losing one
-    // would leave the configuration silently stale.
-    sender
+    let queue = QUEUE.get().ok_or(Error::NotInitialised)?;
+    queue
         .send(Msg::Update(update))
         .map_err(|_| Error::NotInitialised)?;
 
@@ -295,24 +340,26 @@ pub fn update(config: Config) -> Result<(), Error> {
     Ok(())
 }
 
-/// Wait until everything logged so far has reached the target.
+/// Wait until everything logged so far has reached the target, but no longer than
+/// [`FLUSH_TIMEOUT`]: the target may be one that nobody reads. Records that have
+/// not been written by then stay queued, and are lost if the process exits.
 ///
 /// Does nothing if the logger was never initialised.
 pub fn flush() {
-    let Some(sender) = SENDER.get() else {
+    let Some(queue) = QUEUE.get() else {
         return;
     };
 
     let (ack, done) = oneshot::channel();
-    if sender.send(Msg::Flush(ack)).is_ok() {
-        let _ = done.recv();
+    if queue.send(Msg::Flush(ack)).is_ok() {
+        let _ = done.recv_timeout(FLUSH_TIMEOUT);
     }
 }
 
 /// Flushes on drop.
 ///
-/// [`flush`] is an idempotent barrier, so hold as many guards as convenient —
-/// one in `main`, one per test, one per thread.
+/// [`flush`] is idempotent and its wait is bounded, so hold as many guards as
+/// convenient — one in `main`, one per test, one per thread.
 #[derive(Debug)]
 pub struct FlushGuard;
 
@@ -428,16 +475,13 @@ impl Log for Frontend {
     }
 
     fn log(&self, record: &Record<'_>) {
-        let Some(sender) = SENDER.get() else {
+        let Some(queue) = QUEUE.get() else {
             return;
         };
 
         // Claim the outstanding count so it rides out with this record.
         let dropped = DROPPED.swap(0, Ordering::Relaxed);
-        if sender
-            .try_send(Msg::Entry(Entry::new(record, dropped)))
-            .is_err()
-        {
+        if queue.send(Msg::Entry(Entry::new(record, dropped))).is_err() {
             // Hand back what this record claimed, and count itself.
             DROPPED.fetch_add(dropped + 1, Ordering::Relaxed);
         }

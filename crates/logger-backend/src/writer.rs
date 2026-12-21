@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, IsTerminal as _, Write as _};
 use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use log::Level;
@@ -141,7 +142,9 @@ pub enum Msg {
     Flush(oneshot::Sender<()>),
 }
 
-pub fn run(rx: Receiver<Msg>, mut settings: Settings) {
+/// Writes what arrives on `rx` until the senders are gone. `records` counts the
+/// records in the queue, and each one taken out is deducted.
+pub fn run(rx: Receiver<Msg>, records: &AtomicUsize, mut settings: Settings) {
     let mut names = ThreadNames::default();
     let mut line = Vec::with_capacity(512);
 
@@ -161,7 +164,10 @@ pub fn run(rx: Receiver<Msg>, mut settings: Settings) {
         };
 
         match msg {
-            Msg::Entry(entry) => write_entry(&entry, &mut settings, &mut names, &mut line),
+            Msg::Entry(entry) => {
+                records.fetch_sub(1, Ordering::Relaxed);
+                write_entry(&entry, &mut settings, &mut names, &mut line);
+            }
             Msg::Update(update) => settings.apply(update),
             Msg::Flush(ack) => {
                 let _ = settings.sink.flush();

@@ -1,6 +1,6 @@
 //! End-to-end lifecycle tests that run the `dragonball-evolved` binary against `/dev/kvm`.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -45,6 +45,7 @@ struct Vmm {
 
 impl Vmm {
     /// Writes `config` into a fresh directory named after the test and starts the VMM with it.
+    /// Its stderr goes to a file there, which [`Self::log`] reads.
     fn spawn(test: &str, config: impl FnOnce(&Path) -> String) -> Self {
         let mut vmm = Self::spawn_unread(test, config);
         let mut stdout = vmm.child.stdout.take().unwrap();
@@ -60,6 +61,17 @@ impl Vmm {
 
     /// Like [`Self::spawn`], but leaves reading `child.stdout` to the caller.
     fn spawn_unread(test: &str, config: impl FnOnce(&Path) -> String) -> Self {
+        Self::spawn_with_stderr(test, config, |dir| {
+            fs::File::create(dir.join("stderr.txt")).unwrap().into()
+        })
+    }
+
+    /// Like [`Self::spawn_unread`], but `stderr` picks the stderr, given the directory.
+    fn spawn_with_stderr(
+        test: &str,
+        config: impl FnOnce(&Path) -> String,
+        stderr: impl FnOnce(&Path) -> Stdio,
+    ) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -71,7 +83,7 @@ impl Vmm {
             .arg(&config_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(fs::File::create(dir.join("stderr.txt")).unwrap())
+            .stderr(stderr(&dir))
             .spawn()
             .unwrap();
 
@@ -270,4 +282,45 @@ fn a_vm_that_fails_to_start_exits_with_an_error() {
         "log:\n{}",
         vmm.log()
     );
+}
+
+#[test]
+fn a_log_nobody_reads_blocks_nothing() {
+    if !kvm_available() {
+        return;
+    }
+    // Full from the start, so the first record already blocks the `logger` thread.
+    let (_reader, mut pipe) = io::pipe().unwrap();
+    let capacity = rustix::pipe::fcntl_setpipe_size(&pipe, 4096).unwrap();
+    pipe.write_all(&vec![b'\n'; capacity]).unwrap();
+
+    let mut vmm = Vmm::spawn_with_stderr(
+        "a_log_nobody_reads_blocks_nothing",
+        |dir| {
+            format!(
+                "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\n\
+                 logger.target = \"stderr\"\n",
+                dir.join("api.sock").display()
+            )
+        },
+        |_| pipe.into(),
+    );
+    let sock = vmm.dir.join("api.sock");
+    vmm.wait_until("the API socket", || sock.exists());
+
+    // Every failed start logs one record; make them overflow the queue of 8192.
+    let boot = json!({ "kernel": "/missing-vmlinux" });
+    assert_eq!(api(&sock, "PUT", "/v1/boot", Some(boot)).0, 200);
+    assert_eq!(api(&sock, "PUT", "/v1/cpus", Some(json!(255))).0, 200);
+    for _ in 0..8200 {
+        assert_eq!(api(&sock, "POST", "/v1/start-vm", None).0, 400);
+    }
+
+    let update = json!({ "format": "json" });
+    let (status, error) = api(&sock, "PATCH", "/v1/logger", Some(update));
+    assert_eq!(status, 200, "{error}");
+    assert_eq!(state(&sock), "configuring");
+
+    vmm.signal(Signal::TERM);
+    assert_eq!(vmm.wait().code(), Some(0));
 }
