@@ -72,8 +72,9 @@ fn boots_pvh_kernel_to_serial_banner() {
         mut devices,
         mut vcpus,
         workers: _,
-    } = machine::build_pvh_machine(&ctx, &host, &spec, Box::new(console.clone())).unwrap();
+    } = machine::build_pvh_machine(&ctx, &host, &spec, Some(Box::new(console.clone()))).unwrap();
     let vcpu = vcpus.pop().unwrap();
+    let serial_port = devices.serial.as_mut().unwrap();
 
     let signal = KickSignal::install().unwrap();
     let (mut bound, kicker) = vcpu.bind_to_current_thread(signal).unwrap();
@@ -103,7 +104,7 @@ fn boots_pvh_kernel_to_serial_banner() {
                 VcpuExit::IoOut { port, data } => {
                     if let Some(offset) = serial::com1_offset(port) {
                         for &byte in data {
-                            devices.serial.pio_write(offset, byte).unwrap();
+                            serial_port.pio_write(offset, byte).unwrap();
                         }
                         if let Some(line) = complete_banner_line(&console.contents()) {
                             banner = Some(line);
@@ -114,7 +115,7 @@ fn boots_pvh_kernel_to_serial_banner() {
                 VcpuExit::IoIn { port, data } => {
                     if let Some(offset) = serial::com1_offset(port) {
                         for byte in data.iter_mut() {
-                            *byte = devices.serial.pio_read(offset);
+                            *byte = serial_port.pio_read(offset);
                         }
                     } else {
                         data.fill(0xff);

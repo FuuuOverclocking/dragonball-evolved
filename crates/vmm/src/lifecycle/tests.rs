@@ -5,12 +5,16 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use api::boot::{BootConfig, SetBoot};
+use api::console::{
+    AddVirtioConsole, ConsoleConfig, ConsoleDevice, EndpointConfig, SerialConfig, SetConsole,
+    SetSerial, VirtioConsoleConfig,
+};
 use api::disk::{AddDisk, DiskConfig};
 use api::instance_info::{GetInstanceInfo, InstanceInfo, VmState};
 use api::lifecycle::{BuildVm, PauseVm, PowerOffVm, ResumeVm, ShutdownVmm, StartVm};
 use api::live_upgrade::HandoverState;
 use api::logger::{LoggerConfig, UpdateLogger};
-use api::machine::{ConsoleConfig, SetConsole, SetCpus, SetMemoryMib};
+use api::machine::{SetCpus, SetMemoryMib};
 use api::{ApiError, ApiErrorKind, ApiResult, RawVmmOp, VmmRequest};
 use primitive::{DevFn, FunctionPath, VcpuId};
 use proptest::prelude::*;
@@ -64,7 +68,26 @@ fn disk() -> DiskConfig {
         id: "rootfs".into(),
         path: "/rootfs".into(),
         read_only: false,
-        root: true,
+    }
+}
+
+fn serial() -> SerialConfig {
+    SerialConfig {
+        endpoint: EndpointConfig::Null {},
+    }
+}
+
+fn virtio_console() -> VirtioConsoleConfig {
+    VirtioConsoleConfig {
+        id: "main".into(),
+        endpoint: EndpointConfig::Null {},
+    }
+}
+
+fn console() -> ConsoleConfig {
+    ConsoleConfig {
+        device: ConsoleDevice::Virtio,
+        endpoint: EndpointConfig::Stdio {},
     }
 }
 
@@ -193,7 +216,7 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
     ];
     let machine = [Err(InvalidState), Ok(()), Ok(()), Ok(()), Err(ShuttingDown)];
     // Columns: configuring, running, pausing, paused, stopping.
-    let table: [Case; 14] = [
+    let table: [Case; 16] = [
         (|| request(GetInstanceInfo), [Ok(()); 5]),
         (
             || request(UpdateLogger(LoggerConfig::default())),
@@ -201,9 +224,11 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
         ),
         (|| request(SetCpus(2)), edit),
         (|| request(SetMemoryMib(256)), edit),
-        (|| request(SetConsole(ConsoleConfig::default())), edit),
         (|| request(SetBoot(boot())), edit),
         (|| request(AddDisk(disk())), edit),
+        (|| request(SetSerial(serial())), edit),
+        (|| request(AddVirtioConsole(virtio_console())), edit),
+        (|| request(SetConsole(console())), edit),
         (|| request(StartVm), edit),
         (|| request(PauseVm), machine),
         (|| request(ResumeVm), machine),
@@ -360,9 +385,11 @@ fn failed_start_keeps_every_edit() {
     let edits = [
         request(SetCpus(2)),
         request(SetMemoryMib(256)),
-        request(SetConsole(ConsoleConfig::default())),
         request(SetBoot(boot())),
         request(AddDisk(disk())),
+        request(SetSerial(serial())),
+        request(AddVirtioConsole(virtio_console())),
+        request(SetConsole(console())),
     ];
     let mut vmm = Vmm::default();
     for (request, answer) in edits {
@@ -383,9 +410,11 @@ fn failed_start_keeps_every_edit() {
     let expected = MachineSpecDraft {
         cpus: Some(2),
         memory_mib: Some(256),
-        console: Some(ConsoleConfig::default()),
         boot: Some(boot()),
         disks: vec![disk()],
+        serial: Some(serial()),
+        virtio_consoles: vec![virtio_console()],
+        console: Some(console()),
     };
     assert_eq!(configuring.draft(), &expected);
 }

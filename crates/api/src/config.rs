@@ -63,8 +63,12 @@ pub struct ProcessConfig {
 mod tests {
     use super::*;
     use crate::boot::{BootConfig, SetBoot};
+    use crate::console::{
+        AddVirtioConsole, ConsoleConfig, ConsoleDevice, EndpointConfig, SetConsole,
+        VirtioConsoleConfig,
+    };
     use crate::disk::{AddDisk, DiskConfig};
-    use crate::machine::{ConsoleConfig, SetConsole, SetCpus, SetMemoryMib};
+    use crate::machine::{SetCpus, SetMemoryMib};
 
     #[test]
     fn example_machine_section_becomes_commands() {
@@ -72,13 +76,13 @@ mod tests {
             "machine": {
                 "cpus": 2,
                 "memory_mib": 1024,
-                "console": "stdio",
+                "console": "serial,stdio",
+                "virtio_consoles": [{ "id": "main", "endpoint": { "type": "null" } }],
                 "boot": { "kernel": "/path/to/pvh-vmlinux" },
                 "disks": [{
                     "id": "rootfs",
                     "path": "/path/to/rootfs.ext4",
                     "read_only": true,
-                    "root": true,
                 }],
             },
         }))
@@ -91,10 +95,6 @@ mod tests {
         let expected = [
             format!("{:?}", VmmCommand::SetCpus(SetCpus(2), ())),
             format!("{:?}", VmmCommand::SetMemoryMib(SetMemoryMib(1024), ())),
-            format!(
-                "{:?}",
-                VmmCommand::SetConsole(SetConsole(ConsoleConfig::Stdio), ())
-            ),
             format!(
                 "{:?}",
                 VmmCommand::SetBoot(
@@ -113,7 +113,26 @@ mod tests {
                         id: "rootfs".into(),
                         path: "/path/to/rootfs.ext4".into(),
                         read_only: true,
-                        root: true,
+                    }),
+                    (),
+                )
+            ),
+            format!(
+                "{:?}",
+                VmmCommand::AddVirtioConsole(
+                    AddVirtioConsole(VirtioConsoleConfig {
+                        id: "main".into(),
+                        endpoint: EndpointConfig::Null {},
+                    }),
+                    (),
+                )
+            ),
+            format!(
+                "{:?}",
+                VmmCommand::SetConsole(
+                    SetConsole(ConsoleConfig {
+                        device: ConsoleDevice::Serial,
+                        endpoint: EndpointConfig::Stdio {},
                     }),
                     (),
                 )

@@ -2,6 +2,7 @@ mod arch;
 mod console;
 mod devices;
 mod duration_tally;
+mod endpoint;
 mod host;
 #[allow(
     dead_code,

@@ -1,7 +1,7 @@
 //! PVH guest machine assembly from pure layout/CPU builders and KVM/memory shells.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io;
 use std::sync::Arc;
 
 use kvm_bindings::Msrs;
@@ -24,6 +24,7 @@ use crate::devices::Devices;
 use crate::devices::block::BlockDevice;
 use crate::devices::pci::{AddFunctionError, BarTarget, PciHost, Placement};
 use crate::devices::serial::{COM1_GSI, SerialPort};
+use crate::endpoint::Output;
 use crate::host::HostCapabilities;
 use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};
 use crate::machine::MachineSpec;
@@ -61,7 +62,7 @@ pub(crate) enum BuildError {
     WriteAcpi(#[source] GuestMemoryError),
     #[error("write boot GDT/IDT into guest memory: {0}")]
     WriteBootGdt(#[from] GuestMemoryError),
-    #[error("create COM1 irqfd eventfd: {0}")]
+    #[error("create an eventfd: {0}")]
     EventFd(#[source] io::Error),
     #[error("memslot {0:?} is not mapped in host memory")]
     MemslotNotMapped(MemslotId),
@@ -96,7 +97,8 @@ fn pci_windows(ports: u8) -> PciHostWindows {
     }
 }
 
-/// Assembles a ready-to-run PVH guest machine described by `spec` on a host with `caps`.
+/// Assembles a ready-to-run PVH guest machine described by `spec` on a host with `caps`. It has a
+/// serial port if there is a place for the output of one.
 ///
 /// vCPU 0 (the BSP) is created first and initialized for 32-bit protected-mode PVH entry;
 /// secondary vCPUs (APs) receive CPUID, boot MSRs, and LAPIC configuration while staying in KVM's
@@ -105,7 +107,7 @@ pub(crate) fn build_pvh_machine(
     ctx: &KvmContext,
     caps: &HostCapabilities,
     spec: &MachineSpec,
-    console: Box<dyn Write + Send>,
+    serial: Option<Output>,
 ) -> Result<Machine, BuildError> {
     // Validate RAM layout and ACPI/vCPU count before allocating host memory or opening a KVM VM.
     let map = plan_guest_ram(spec.mem_size(), caps.page_size)?;
@@ -194,8 +196,13 @@ pub(crate) fn build_pvh_machine(
         vcpus.push(vcpu);
     }
 
-    let irq_evt = EventFd::new(EFD_NONBLOCK).map_err(BuildError::EventFd)?;
-    vm.register_irqfd(&irq_evt, COM1_GSI)?;
+    let serial = serial
+        .map(|output| {
+            let irq_evt = EventFd::new(EFD_NONBLOCK).map_err(BuildError::EventFd)?;
+            vm.register_irqfd(&irq_evt, COM1_GSI)?;
+            Ok::<_, BuildError>(SerialPort::new(irq_evt, output))
+        })
+        .transpose()?;
     let mut pci_host = PciHost::new(pci.ecam, pci.mmio32);
     let (disks, workers) = add_disks(
         &mut pci_host,
@@ -205,7 +212,7 @@ pub(crate) fn build_pvh_machine(
         &host_mem,
     )?;
     let devices = Devices {
-        serial: SerialPort::new(irq_evt, console),
+        serial,
         pci: pci_host,
         disks,
     };

@@ -5,8 +5,10 @@ use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
 use api::boot::BootConfig;
+use api::console::{
+    ConsoleConfig, ConsoleDevice, EndpointConfig, SerialConfig, VirtioConsoleConfig,
+};
 use api::disk::DiskConfig;
-use api::machine::ConsoleConfig;
 use api::{ApiError, ApiErrorKind};
 
 use crate::arch::x86_64::acpi::MAX_XAPIC_VCPUS;
@@ -25,8 +27,12 @@ const DEFAULT_CPUS: u32 = 1;
 /// Guest RAM used when the draft does not set it.
 const DEFAULT_MEMORY_MIB: u32 = 128;
 
-/// Kernel command line used when the boot source does not set one.
-const DEFAULT_CMDLINE: &str = "console=ttyS0 reboot=k panic=1";
+/// Kernel command line used when the boot source does not set one. Nothing in it depends on the
+/// devices of the machine: whoever wants the kernel to use one has to say so.
+const DEFAULT_CMDLINE: &str = "reboot=k panic=1";
+
+/// ID of the virtio console that [`MachineSpecDraft::console`] stands for.
+const SHORT_FORM_ID: &str = "console";
 
 /// Machine description accumulated by configuration edits.
 ///
@@ -36,9 +42,12 @@ const DEFAULT_CMDLINE: &str = "console=ttyS0 reboot=k panic=1";
 pub(crate) struct MachineSpecDraft {
     pub cpus: Option<u32>,
     pub memory_mib: Option<u32>,
-    pub console: Option<ConsoleConfig>,
     pub boot: Option<BootConfig>,
     pub disks: Vec<DiskConfig>,
+    pub serial: Option<SerialConfig>,
+    pub virtio_consoles: Vec<VirtioConsoleConfig>,
+    /// Short form of one more console.
+    pub console: Option<ConsoleConfig>,
 }
 
 /// Complete, checked description of the machine to build.
@@ -51,11 +60,35 @@ pub(crate) struct MachineSpec {
     vcpu_count: NonZeroU8,
     mem_size: u64,
     kernel: PathBuf,
-    /// Includes the root device, if a disk is it.
     cmdline: String,
     disks: Vec<DiskConfig>,
     /// Of all disks, because Linux names those on the root bus first.
     disk_placement: Placement,
+    /// The host side of the serial port, if there is one.
+    serial: Option<Endpoint>,
+}
+
+/// Host side of a character device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    Stdio,
+    Null,
+    File(PathBuf),
+}
+
+impl TryFrom<&EndpointConfig> for Endpoint {
+    type Error = SpecError;
+
+    fn try_from(config: &EndpointConfig) -> Result<Self, SpecError> {
+        match config {
+            EndpointConfig::Stdio {} => Ok(Self::Stdio),
+            EndpointConfig::Null {} => Ok(Self::Null),
+            EndpointConfig::File { path } => Ok(Self::File(path.clone())),
+            EndpointConfig::Unix { .. } => {
+                Err(SpecError::Unsupported("a console on a Unix socket"))
+            }
+        }
+    }
 }
 
 /// Why a draft does not describe a machine this VMM can build on this host.
@@ -73,8 +106,8 @@ pub(crate) enum SpecError {
     TooManyDisks(usize),
     #[error("disk id {0:?} is used more than once")]
     DuplicateDisk(String),
-    #[error("only one disk can be the root device")]
-    MultipleRoots,
+    #[error("the serial port is described by both `serial` and `console`")]
+    DuplicateSerial,
 }
 
 impl From<SpecError> for ApiError {
@@ -86,7 +119,7 @@ impl From<SpecError> for ApiError {
             | SpecError::Memory { .. }
             | SpecError::TooManyDisks(_)
             | SpecError::DuplicateDisk(_)
-            | SpecError::MultipleRoots => ApiErrorKind::InvalidArgument,
+            | SpecError::DuplicateSerial => ApiErrorKind::InvalidArgument,
         };
         ApiError::new(kind, error)
     }
@@ -98,9 +131,6 @@ impl MachineSpec {
         draft: &MachineSpecDraft,
         host: &HostCapabilities,
     ) -> Result<Self, SpecError> {
-        if let Some(ConsoleConfig::Unix(_)) = draft.console {
-            return Err(SpecError::Unsupported("unix socket console"));
-        }
         let boot = draft.boot.as_ref().ok_or(SpecError::MissingBoot)?;
         if boot.initrd.is_some() {
             return Err(SpecError::Unsupported("initrd"));
@@ -115,20 +145,19 @@ impl MachineSpec {
                     cpus,
                     max: MAX_XAPIC_VCPUS,
                 })?;
-        let mut cmdline = boot
-            .cmdline
-            .clone()
-            .unwrap_or_else(|| DEFAULT_CMDLINE.to_owned());
-        if let Some(root) = root_params(&draft.disks)? {
-            cmdline = format!("{cmdline} {root}");
+        let cmdline = boot.cmdline.as_deref().unwrap_or(DEFAULT_CMDLINE);
+        let (serial, virtio_consoles) = consoles(draft)?;
+        if !virtio_consoles.is_empty() {
+            return Err(SpecError::Unsupported("a virtio console"));
         }
         let spec = Self {
             vcpu_count,
             mem_size: u64::from(draft.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB)) * MIB,
             kernel: boot.kernel.clone(),
-            cmdline,
+            cmdline: cmdline.to_owned(),
             disks: draft.disks.clone(),
             disk_placement: Placement::RootBus,
+            serial: serial.map(TryInto::try_into).transpose()?,
         };
         spec.check(host)?;
         Ok(spec)
@@ -182,6 +211,10 @@ impl MachineSpec {
         self.disk_placement
     }
 
+    pub(crate) fn serial(&self) -> Option<&Endpoint> {
+        self.serial.as_ref()
+    }
+
     /// Returns how many root ports the machine has.
     pub(crate) fn root_ports(&self) -> u8 {
         match self.disk_placement {
@@ -200,26 +233,30 @@ impl MachineSpec {
     }
 }
 
-/// Returns the kernel parameters that choose the root device, if one of `disks` is it.
-fn root_params(disks: &[DiskConfig]) -> Result<Option<String>, SpecError> {
-    let mut roots = disks.iter().enumerate().filter(|(_, disk)| disk.root);
-    let Some((index, disk)) = roots.next() else {
-        return Ok(None);
-    };
-    if roots.next().is_some() {
-        return Err(SpecError::MultipleRoots);
+/// Returns the endpoint of the serial port, if there is one, and the virtio consoles, with the short
+/// form of a console taken for what it stands for.
+fn consoles(
+    draft: &MachineSpecDraft,
+) -> Result<(Option<&EndpointConfig>, Vec<VirtioConsoleConfig>), SpecError> {
+    let mut serial = draft.serial.as_ref().map(|serial| &serial.endpoint);
+    let mut virtio = draft.virtio_consoles.clone();
+    if let Some(ConsoleConfig { device, endpoint }) = &draft.console {
+        match device {
+            ConsoleDevice::Serial => {
+                if serial.replace(endpoint).is_some() {
+                    return Err(SpecError::DuplicateSerial);
+                }
+            }
+            ConsoleDevice::Virtio => virtio.insert(
+                0,
+                VirtioConsoleConfig {
+                    id: SHORT_FORM_ID.to_owned(),
+                    endpoint: endpoint.clone(),
+                },
+            ),
+        }
     }
-    let mode = if disk.read_only { "ro" } else { "rw" };
-    Ok(Some(format!("root=/dev/{} {mode}", disk_name(index))))
-}
-
-/// Returns the name Linux gives the disk it finds at position `index`: `vda` to `vdz`, then `vdaa`.
-fn disk_name(index: usize) -> String {
-    let letter = |n: usize| char::from(b'a' + (n % 26) as u8);
-    match index.checked_sub(26) {
-        None => format!("vd{}", letter(index)),
-        Some(rest) => format!("vd{}{}", letter(rest / 26), letter(rest)),
-    }
+    Ok((serial, virtio))
 }
 
 #[cfg(test)]
@@ -306,9 +343,13 @@ mod tests {
     }
 
     #[test]
-    fn backends_without_a_device_model_are_unsupported() {
+    fn what_no_device_model_serves_is_unsupported() {
         let unix = MachineSpecDraft {
-            console: Some(ConsoleConfig::Unix("/run/console.sock".into())),
+            serial: Some(SerialConfig {
+                endpoint: EndpointConfig::Unix {
+                    path: "/run/console.sock".into(),
+                },
+            }),
             ..bootable()
         };
         let mut initrd = bootable();
@@ -316,40 +357,39 @@ mod tests {
         for draft in [unix, initrd] {
             assert!(matches!(spec(&draft), Err(SpecError::Unsupported(_))));
         }
-        let stdio = MachineSpecDraft {
-            console: Some(ConsoleConfig::Stdio),
-            ..bootable()
-        };
-        assert!(spec(&stdio).is_ok());
     }
 
-    fn disk(id: &str, read_only: bool, root: bool) -> DiskConfig {
+    #[test]
+    fn a_serial_port_exists_only_if_configured_once() {
+        assert_eq!(spec(&bootable()).unwrap().serial(), None);
+
+        let serial = MachineSpecDraft {
+            serial: Some(SerialConfig {
+                endpoint: EndpointConfig::Null {},
+            }),
+            ..bootable()
+        };
+        assert_eq!(spec(&serial).unwrap().serial(), Some(&Endpoint::Null));
+
+        let console = Some(ConsoleConfig {
+            device: ConsoleDevice::Serial,
+            endpoint: EndpointConfig::Stdio {},
+        });
+        let short = MachineSpecDraft {
+            console: console.clone(),
+            ..bootable()
+        };
+        assert_eq!(spec(&short).unwrap().serial(), Some(&Endpoint::Stdio));
+
+        let both = MachineSpecDraft { console, ..serial };
+        assert_eq!(spec(&both), Err(SpecError::DuplicateSerial));
+    }
+
+    fn disk(id: &str) -> DiskConfig {
         DiskConfig {
             id: id.into(),
             path: "/disk".into(),
-            read_only,
-            root,
-        }
-    }
-
-    #[test]
-    fn the_root_disk_is_named_on_the_command_line() {
-        let mut draft = bootable();
-        draft.disks = vec![disk("data", false, false)];
-        assert_eq!(spec(&draft).unwrap().cmdline(), DEFAULT_CMDLINE);
-
-        draft.disks.push(disk("root", true, true));
-        let expected = format!("{DEFAULT_CMDLINE} root=/dev/vdb ro");
-        assert_eq!(spec(&draft).unwrap().cmdline(), expected);
-
-        draft.disks.push(disk("other-root", false, true));
-        assert_eq!(spec(&draft), Err(SpecError::MultipleRoots));
-    }
-
-    #[test]
-    fn disks_are_named_like_linux_does() {
-        for (index, name) in [(0, "vda"), (25, "vdz"), (26, "vdaa"), (30, "vdae")] {
-            assert_eq!(disk_name(index), name);
+            read_only: false,
         }
     }
 
@@ -357,13 +397,13 @@ mod tests {
     fn disks_need_distinct_ids_and_a_place_on_the_bus() {
         let mut draft = bootable();
         draft.disks = (0..MAX_DISKS)
-            .map(|index| disk(&index.to_string(), false, false))
+            .map(|index| disk(&index.to_string()))
             .collect();
         assert_eq!(spec(&draft).unwrap().disks().len(), MAX_DISKS);
 
         draft.disks[1].id = "0".into();
         assert_eq!(spec(&draft), Err(SpecError::DuplicateDisk("0".into())));
-        draft.disks.push(disk("last", false, false));
+        draft.disks.push(disk("last"));
         assert_eq!(spec(&draft), Err(SpecError::TooManyDisks(MAX_DISKS + 1)));
     }
 }

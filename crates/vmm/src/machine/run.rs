@@ -351,7 +351,8 @@ mod tests {
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let host = HostCapabilities::probe();
         let spec = MachineSpec::from_draft(&draft, &host).unwrap();
-        let machine = machine::build_pvh_machine(&ctx, &host, &spec, Box::new(io::sink())).unwrap();
+        let machine =
+            machine::build_pvh_machine(&ctx, &host, &spec, Some(Box::new(io::sink()))).unwrap();
         let (mut machine, _) = RunningMachine::start(machine, KickSignal::install().unwrap());
 
         let scenario = async {

@@ -19,7 +19,7 @@ use crate::worker::WorkerReport;
 
 /// Devices of a machine that `vmm-main` emulates.
 pub(crate) struct Devices {
-    pub serial: SerialPort,
+    pub serial: Option<SerialPort>,
     pub pci: PciHost,
     pub disks: BTreeMap<FunctionPath, BlockDevice>,
 }

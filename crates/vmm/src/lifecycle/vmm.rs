@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use api::instance_info::VmState;
 use api::logger::UpdateLogger;
-use api::machine::{SetConsole, SetCpus, SetMemoryMib};
+use api::machine::{SetCpus, SetMemoryMib};
 use api::{ApiError, ApiErrorKind, VmmOp, VmmRequest};
 
 use crate::lifecycle::configuring::Configuring;
@@ -148,22 +148,30 @@ impl Vmm {
             (Self::Configuring(state), VmmOp::SetMemoryMib(SetMemoryMib(mib), reply)) => {
                 state.edit(reply, |draft| draft.memory_mib = Some(mib))
             }
-            (Self::Configuring(state), VmmOp::SetConsole(SetConsole(console), reply)) => {
-                state.edit(reply, |draft| draft.console = Some(console))
-            }
             (Self::Configuring(state), VmmOp::SetBoot(boot, reply)) => {
                 state.edit(reply, |draft| draft.boot = Some(boot.0))
             }
             (Self::Configuring(state), VmmOp::AddDisk(disk, reply)) => {
                 state.edit(reply, |draft| draft.disks.push(disk.0))
             }
+            (Self::Configuring(state), VmmOp::SetSerial(serial, reply)) => {
+                state.edit(reply, |draft| draft.serial = Some(serial.0))
+            }
+            (Self::Configuring(state), VmmOp::AddVirtioConsole(console, reply)) => {
+                state.edit(reply, |draft| draft.virtio_consoles.push(console.0))
+            }
+            (Self::Configuring(state), VmmOp::SetConsole(console, reply)) => {
+                state.edit(reply, |draft| draft.console = Some(console.0))
+            }
             (
                 vmm @ (Self::Running(_) | Self::Pausing(_) | Self::Paused(_) | Self::Stopping(_)),
                 request @ (VmmOp::SetCpus(..)
                 | VmmOp::SetMemoryMib(..)
-                | VmmOp::SetConsole(..)
                 | VmmOp::SetBoot(..)
-                | VmmOp::AddDisk(..)),
+                | VmmOp::AddDisk(..)
+                | VmmOp::SetSerial(..)
+                | VmmOp::AddVirtioConsole(..)
+                | VmmOp::SetConsole(..)),
             ) => vmm.not_now(request, "the VM can only be configured before it starts"),
 
             (Self::Configuring(state), VmmOp::StartVm(_, reply)) => state.start(reply),

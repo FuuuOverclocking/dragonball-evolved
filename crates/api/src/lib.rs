@@ -2,6 +2,7 @@ pub mod helpers;
 
 pub mod boot;
 pub mod config;
+pub mod console;
 pub mod disk;
 pub mod instance_info;
 pub mod lifecycle;
@@ -62,10 +63,6 @@ define_schema! {
             config: ".machine.memory_mib";
             route: PUT /v1/memory-mib;
         }
-        machine::SetConsole -> ApiResult<()> {
-            config: ".machine.console";
-            route: PUT /v1/console;
-        }
         boot::SetBoot -> ApiResult<()> {
             config: ".machine.boot";
             route: PUT /v1/boot;
@@ -73,6 +70,18 @@ define_schema! {
         disk::AddDisk -> ApiResult<()> {
             config: ".machine.disks[]";
             route: POST /v1/disks;
+        }
+        console::SetSerial -> ApiResult<()> {
+            config: ".machine.serial";
+            route: PUT /v1/serial;
+        }
+        console::AddVirtioConsole -> ApiResult<()> {
+            config: ".machine.virtio_consoles[]";
+            route: POST /v1/virtio-consoles;
+        }
+        console::SetConsole -> ApiResult<()> {
+            config: ".machine.console";
+            route: PUT /v1/console;
         }
         live_upgrade::HandoverState -> ApiResult<live_upgrade::LiveUpgradeState> {
             route: POST /v1/live-upgrade/handover-state;

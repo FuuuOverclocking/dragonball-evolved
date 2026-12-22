@@ -14,7 +14,8 @@ pub struct SetBoot(pub BootConfig);
 pub struct BootConfig {
     /// Path to the guest kernel image.
     pub kernel: PathBuf,
-    /// Kernel command line.
+    /// Kernel command line, `reboot=k panic=1` if unset. It is passed on as it is: which console and
+    /// which root device the kernel uses, such as `console=hvc0 root=/dev/vda`, is for it to say.
     #[serde(default)]
     pub cmdline: Option<String>,
     /// Path to the initial ramdisk.

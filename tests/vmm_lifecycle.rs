@@ -20,7 +20,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_CMDLINE: &str = "console=ttyS0 panic=0";
 
 /// Command line that keeps kernel messages out of what the program on the root disk prints.
-const QUIET_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 quiet";
+const QUIET_CMDLINE: &str = "console=ttyS0 root=/dev/vda rw reboot=k panic=1 quiet";
 
 /// Reports that the calling test cannot run here, or fails it if `DBE_NO_SKIP` is set, as
 /// `make check` does.
@@ -241,7 +241,7 @@ fn spawn_guest(test: &str, kernel: &Path) -> (Vmm, PathBuf) {
     let vmm = Vmm::spawn(test, |dir| {
         format!(
             "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nlogger.target = \"stderr\"\n\n\
-             [machine]\ncpus = 2\n\n\
+             [machine]\ncpus = 2\nconsole = \"serial,stdio\"\n\n\
              [machine.boot]\nkernel = \"{}\"\ncmdline = \"{IDLE_CMDLINE}\"\n",
             dir.join("api.sock").display(),
             kernel.display()
@@ -284,6 +284,8 @@ fn api_starts_and_powers_off_a_vm() {
 
     // Edits are only recorded; the draft is checked when the VM starts, and a failed start
     // leaves it editable.
+    let serial = json!({ "endpoint": { "type": "stdio" } });
+    assert_eq!(api(&sock, "PUT", "/v1/serial", Some(serial)).0, 200);
     let boot = json!({ "kernel": kernel, "cmdline": IDLE_CMDLINE });
     assert_eq!(api(&sock, "PUT", "/v1/boot", Some(boot)).0, 200);
     assert_eq!(api(&sock, "PUT", "/v1/cpus", Some(json!(255))).0, 200);
@@ -322,9 +324,9 @@ fn spawn_with_root_disk(test: &str, kernel: &Path, from_host: &[u8], files: &[&s
         let image = root_disk::create(dir, from_host, files);
         format!(
             "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nlogger.target = \"stderr\"\n\n\
-             [machine]\ncpus = 2\n\n\
+             [machine]\ncpus = 2\nconsole = \"serial,stdio\"\n\n\
              [machine.boot]\nkernel = \"{}\"\ncmdline = \"{QUIET_CMDLINE}\"\n\n\
-             [[machine.disks]]\nid = \"root\"\npath = \"{}\"\nroot = true\n",
+             [[machine.disks]]\nid = \"root\"\npath = \"{}\"\n",
             dir.join("api.sock").display(),
             kernel.display(),
             image.display()
@@ -380,6 +382,7 @@ fn sigterm_stops_a_running_vm() {
     let mut vmm = Vmm::spawn("sigterm_stops_a_running_vm", |_| {
         format!(
             "[dragonball]\nkvm_dev = \"/dev/kvm\"\nlogger.target = \"stderr\"\n\n\
+             [machine]\nconsole = \"serial,stdio\"\n\n\
              [machine.boot]\nkernel = \"{}\"\ncmdline = \"{IDLE_CMDLINE}\"\n",
             kernel.display()
         )
@@ -505,6 +508,7 @@ fn an_unread_console_does_not_block_shutdown() {
     let mut vmm = Vmm::spawn_unread("an_unread_console_does_not_block_shutdown", |_| {
         format!(
             "[dragonball]\nkvm_dev = \"/dev/kvm\"\nlogger.target = \"stderr\"\n\n\
+             [machine]\nconsole = \"serial,stdio\"\n\n\
              [machine.boot]\nkernel = \"{}\"\ncmdline = \"{IDLE_CMDLINE}\"\n",
             kernel.display()
         )
@@ -532,6 +536,7 @@ fn a_vm_that_fails_to_start_exits_with_an_error() {
     let mut vmm = Vmm::spawn("a_vm_that_fails_to_start_exits_with_an_error", |dir| {
         format!(
             "[dragonball]\nkvm_dev = \"/dev/kvm\"\nlogger.target = \"stderr\"\n\n\
+             [machine]\nconsole = \"serial,stdio\"\n\n\
              [machine.boot]\nkernel = \"{}\"\n",
             dir.join("missing-vmlinux").display()
         )

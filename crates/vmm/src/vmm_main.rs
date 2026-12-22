@@ -8,9 +8,9 @@
 //! inputs that arrive meanwhile are delayed, not lost.
 
 use std::collections::BTreeSet;
+use std::future;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
-use std::{future, io};
 
 use api::instance_info::{InstanceInfo, VmState};
 use api::{ApiError, ApiErrorKind, ApiResult, VmmRequest};
@@ -18,8 +18,7 @@ use logger::{error_unlimited, info_unlimited, warn_unlimited};
 use tokio::sync::{mpsc, watch};
 use tokio::time;
 
-use crate::ProcessContext;
-use crate::console::{self, ConsoleThread};
+use crate::console::ConsoleThread;
 use crate::host::HostCapabilities;
 use crate::kvm::{KickSignal, KvmContext};
 use crate::lifecycle::{
@@ -30,6 +29,7 @@ use crate::pause_waiters::PauseWaiters;
 use crate::process_ctx::UpdateLoggerFn;
 use crate::vcpu::RunTarget;
 use crate::vmm_server::VmmServer;
+use crate::{ProcessContext, endpoint};
 
 /// How long an exiting VMM waits for the guest's last console output to be read.
 const CONSOLE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -241,14 +241,20 @@ impl Shell {
             KickSignal::install().map_err(|error| ApiError::new(ApiErrorKind::Internal, error))?;
         let host = HostCapabilities::probe();
         let spec = MachineSpec::from_draft(draft, &host)?;
-        let (console, console_thread) = console::spawn(io::stdout()).map_err(|error| {
-            ApiError::new(
-                ApiErrorKind::Internal,
-                format_args!("start the console thread: {error}"),
-            )
-        })?;
-        let machine = machine::build_pvh_machine(&self.kvm_ctx, &host, &spec, Box::new(console))
+        let (serial, console_thread) = spec
+            .serial()
+            .map(endpoint::open_output)
+            .transpose()
             .map_err(|error| {
+                let message = format_args!("open the endpoint of the serial port: {error}");
+                ApiError::new(ApiErrorKind::InvalidArgument, message)
+            })?
+            .unzip();
+        if serial.is_none() {
+            warn_unlimited!("The VM has no console, so nobody sees what it prints");
+        }
+        let machine =
+            machine::build_pvh_machine(&self.kvm_ctx, &host, &spec, serial).map_err(|error| {
                 let kind = match error {
                     BuildError::BootKernel(_) | BuildError::OpenDisk { .. } => {
                         ApiErrorKind::InvalidArgument
@@ -264,7 +270,7 @@ impl Shell {
         );
         let (machine, spawned) = RunningMachine::start(machine, kick);
         self.machine = Some(machine);
-        self.console = Some(console_thread);
+        self.console = console_thread.flatten();
         Ok(spawned)
     }
 }
@@ -333,7 +339,7 @@ mod tests {
         let host = HostCapabilities::probe();
         let console = CaptureConsole::default();
         let machine =
-            machine::build_pvh_machine(&ctx, &host, spec, Box::new(console.clone())).unwrap();
+            machine::build_pvh_machine(&ctx, &host, spec, Some(Box::new(console.clone()))).unwrap();
         let signal = KickSignal::install().unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -508,14 +514,13 @@ mod tests {
         let mut text = format!("{SECOND}\n").into_bytes();
         text.resize(1 << 20, 0);
         fs::write(&second, text).unwrap();
-        let disk = |id: &str, path, root: bool| DiskConfig {
+        let disk = |id: &str, path, read_only| DiskConfig {
             id: id.into(),
             path,
-            read_only: !root,
-            root,
+            read_only,
         };
-        let disks = vec![disk("root", root, true), disk("second", second, false)];
-        let Some(spec) = spec(2, "quiet", disks) else {
+        let disks = vec![disk("root", root, false), disk("second", second, true)];
+        let Some(spec) = spec(2, "root=/dev/vda rw quiet", disks) else {
             return;
         };
         let (facts, output, _) = run_machine(&spec.with_disks_behind_ports(), None);

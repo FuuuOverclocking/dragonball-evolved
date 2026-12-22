@@ -1,11 +1,13 @@
 //! Legacy x86 COM1 (16550A UART) serial port backed by `vm-superio`.
 
-use std::io::{self, Write};
+use std::io;
 
 use primitive::{Gsi, PioPort};
 use vm_superio::Trigger;
 use vm_superio::serial::{self, NoEvents, Serial};
 use vmm_sys_util::eventfd::EventFd;
+
+use crate::endpoint::Output;
 
 /// Base x86 I/O port for COM1.
 pub(crate) const COM1_BASE: PioPort = PioPort::new(0x3f8);
@@ -46,12 +48,12 @@ pub(crate) struct SerialError(#[from] serial::Error<io::Error>);
 
 /// Emulated 16550A serial port with owned `irqfd` trigger and boxed output writer.
 pub(crate) struct SerialPort {
-    inner: Serial<IrqfdTrigger, NoEvents, Box<dyn Write + Send>>,
+    inner: Serial<IrqfdTrigger, NoEvents, Output>,
 }
 
 impl SerialPort {
     /// Creates a new serial port that signals interrupts via `irq` and writes guest output to `out`.
-    pub(crate) fn new(irq: EventFd, out: Box<dyn Write + Send>) -> Self {
+    pub(crate) fn new(irq: EventFd, out: Output) -> Self {
         Self {
             inner: Serial::new(IrqfdTrigger(irq), out),
         }

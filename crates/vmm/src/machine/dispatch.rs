@@ -60,10 +60,12 @@ pub(crate) fn handle_slow_access(
             let route = route_pio(*port);
             match route {
                 PioRoute::Com1(offset) => {
-                    for &byte in data {
-                        // An irqfd write fails only on eventfd counter overflow; this is a local
-                        // device fault and the guest keeps running.
-                        let _ = devices.serial.pio_write(offset, byte);
+                    if let Some(serial) = &mut devices.serial {
+                        for &byte in data {
+                            // An irqfd write fails only on eventfd counter overflow; this is a
+                            // local device fault and the guest keeps running.
+                            let _ = serial.pio_write(offset, byte);
+                        }
                     }
                 }
                 PioRoute::I8042 => {
@@ -82,9 +84,10 @@ pub(crate) fn handle_slow_access(
         SlowAccess::PioRead { port, len } => {
             let route = route_pio(*port);
             let reply = match route {
-                PioRoute::Com1(offset) => {
-                    (0..*len).map(|_| devices.serial.pio_read(offset)).collect()
-                }
+                PioRoute::Com1(offset) => match &mut devices.serial {
+                    Some(serial) => (0..*len).map(|_| serial.pio_read(offset)).collect(),
+                    None => vec![0xff; *len],
+                },
                 PioRoute::I8042 => vec![i8042::read(*port); *len],
                 PioRoute::Unclaimed => vec![0xff; *len],
             };
@@ -150,7 +153,7 @@ mod tests {
         let irq = EventFd::new(EFD_NONBLOCK).unwrap();
         let console = CaptureConsole::default();
         let devices = Devices {
-            serial: SerialPort::new(irq, Box::new(console.clone())),
+            serial: Some(SerialPort::new(irq, Box::new(console.clone()))),
             pci: PciHost::new(
                 Ecam::new(0xe000_0000.into(), 0).unwrap(),
                 GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap(),
@@ -206,6 +209,23 @@ mod tests {
         assert_eq!(lsr.stop, None);
         assert_eq!(lsr.reply.len(), 1);
         assert_ne!(lsr.reply[0] & (1 << 5), 0);
+    }
+
+    #[test]
+    fn without_a_serial_port_its_registers_read_as_ones() {
+        let (mut devices, vm, _console) = test_devices();
+        devices.serial = None;
+        let port = PioPort::new(0x3fd);
+        let read = SlowAccess::PioRead { port, len: 1 };
+        assert_eq!(
+            handle_slow_access(&mut devices, &vm, &read).reply,
+            vec![0xff]
+        );
+        let write = SlowAccess::PioWrite {
+            port,
+            data: vec![1],
+        };
+        assert_eq!(handle_slow_access(&mut devices, &vm, &write).stop, None);
     }
 
     #[test]

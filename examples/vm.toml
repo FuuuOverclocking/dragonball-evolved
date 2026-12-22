@@ -9,13 +9,22 @@ kvm_dev = "/dev/my_kvm"
 [machine]
 cpus = 2
 memory_mib = 1024
-console = "stdio"
+# Short form of a single console, instead of the sections below:
+# console = "virtio,stdio"
+
 [machine.boot]
 kernel = "/path/to/pvh-vmlinux"
-cmdline = ""
+# Passed on as it is. Consoles are hvc0, hvc1, ... and ttyS0 (serial), disks are vda, vdb, ...
+cmdline = "console=hvc0 root=/dev/vda ro reboot=k panic=1"
+
+[machine.serial]
+endpoint = { type = "file", path = "/tmp/fuu-vm/serial.log" }
+
+[[machine.virtio_consoles]]
+id = "main"
+endpoint = { type = "stdio" }
 
 [[machine.disks]]
 id = "rootfs"
 path = "/path/to/rootfs.ext4"
 read_only = true
-root = true
