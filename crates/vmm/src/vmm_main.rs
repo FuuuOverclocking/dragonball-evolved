@@ -271,7 +271,6 @@ impl Shell {
 mod tests {
     use std::collections::BTreeSet;
     use std::ops::ControlFlow;
-    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use api::ApiErrorKind;
@@ -298,10 +297,7 @@ mod tests {
         cpus: u32,
         pre_stop: Option<HostSignal>,
     ) -> Option<(ExitFacts, Vec<u8>, Duration)> {
-        let Some(kernel) = pvh::tests::guest_kernel() else {
-            eprintln!("skipping vmm_main test: no guest kernel image found");
-            return None;
-        };
+        let kernel = pvh::tests::guest_kernel()?;
 
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let host = HostCapabilities::probe();
@@ -363,10 +359,6 @@ mod tests {
     /// With a vCPU that never parks, only the time limit gets the client an answer.
     #[tokio::test]
     async fn a_pause_that_takes_too_long_wakes_the_loop() {
-        if !Path::new("/dev/kvm").exists() {
-            eprintln!("skipping vmm_main test: /dev/kvm is not available");
-            return;
-        }
         let mut shell = Shell {
             id: String::new(),
             version: String::new(),

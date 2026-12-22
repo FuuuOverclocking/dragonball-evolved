@@ -47,7 +47,6 @@ fn complete_banner_line(output: &[u8]) -> Option<String> {
 #[test]
 fn boots_pvh_kernel_to_serial_banner() {
     let Some(kernel) = pvh::tests::guest_kernel() else {
-        eprintln!("skipping PVH boot smoke test: no guest kernel image found");
         return;
     };
 

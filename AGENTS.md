@@ -33,3 +33,4 @@ Dragonball 开源版本的 Rust 重构. 当前正在实现基线 (`docs/scope.md
 - 在代码或文档中显式记录关键不变量与代数性质 (如事实聚合的交换律/结合律, 资源分配不重叠, 重放结果一致), 并先用单元测试或性质测试覆盖.
 - 新增的纯算术或边界判断附带 Kani 证明 (同文件的 `#[cfg(kani)] mod proofs`, 用 `make kani` 运行). Kani 几乎无法处理 `BTreeMap`/`BTreeSet`, 所以把判断写成接收迭代器或简单值的函数来证明, 集合只负责提供数据, 例如 `first_fit`.
 - 涉及多进程状态移交 (Handover) 或跨网络迁移 (Precopy) 的协议, 建议在实现前先写协议规约 (如 TLA+).
+- 提交前运行 `make check`. 它包含全部快速检查, 并让缺少内核, KVM 或 `ptrace` 权限的测试失败而不是跳过. `make kani` 与 `docs/specs/*/run.sh` 较慢, 改到相关代码或规约时再运行.

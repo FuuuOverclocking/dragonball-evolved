@@ -242,13 +242,20 @@ pub(crate) mod tests {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 
-    /// Locates the guest PVH kernel image for integration tests, returning `None` if absent.
+    /// Locates the guest PVH kernel image. Without one, returns `None` to skip the calling test, or
+    /// fails it if `DBE_NO_SKIP` is set, as `make check` does.
     pub(crate) fn guest_kernel() -> Option<PathBuf> {
         let path = match std::env::var_os("DBE_GUEST_KERNEL") {
             Some(val) => PathBuf::from(val),
             None => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/vmlinux")),
         };
-        path.is_file().then_some(path)
+        if path.is_file() {
+            return Some(path);
+        }
+        let missing = format!("no guest kernel at {}", path.display());
+        assert!(std::env::var_os("DBE_NO_SKIP").is_none(), "{missing}");
+        eprintln!("skipping: {missing}");
+        None
     }
 
     #[test]
@@ -398,7 +405,6 @@ pub(crate) mod tests {
     #[test]
     fn load_pvh_kernel_writes_entry_cmdline_and_start_info() {
         let Some(kernel) = guest_kernel() else {
-            eprintln!("skipping PVH kernel test: no guest kernel image found");
             return;
         };
 

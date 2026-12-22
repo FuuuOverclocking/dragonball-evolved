@@ -244,7 +244,6 @@ mod tests {
     #[test]
     fn a_target_set_before_the_vcpus_report_in_reaches_them_all() {
         let Some(kernel) = pvh::tests::guest_kernel() else {
-            eprintln!("skipping machine test: no guest kernel image found");
             return;
         };
         let draft = MachineSpecDraft {

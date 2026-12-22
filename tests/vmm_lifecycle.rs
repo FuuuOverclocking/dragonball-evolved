@@ -17,10 +17,17 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Command line that keeps a guest without a root disk running after its mount panic.
 const IDLE_CMDLINE: &str = "console=ttyS0 panic=0";
 
+/// Reports that the calling test cannot run here, or fails it if `DBE_NO_SKIP` is set, as
+/// `make check` does.
+fn skip(reason: &str) {
+    assert!(std::env::var_os("DBE_NO_SKIP").is_none(), "{reason}");
+    eprintln!("skipping: {reason}");
+}
+
 fn kvm_available() -> bool {
     let available = Path::new("/dev/kvm").exists();
     if !available {
-        eprintln!("skipping: /dev/kvm is not available");
+        skip("/dev/kvm is not available");
     }
     available
 }
@@ -30,11 +37,14 @@ fn guest_kernel() -> Option<PathBuf> {
         Some(path) => PathBuf::from(path),
         None => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/vmlinux")),
     };
-    let found = kvm_available() && path.is_file();
-    if !found {
-        eprintln!("skipping: no guest kernel at {}", path.display());
+    if !kvm_available() {
+        return None;
     }
-    found.then_some(path)
+    if !path.is_file() {
+        skip(&format!("no guest kernel at {}", path.display()));
+        return None;
+    }
+    Some(path)
 }
 
 /// A VMM process whose serial console is collected from its stdout.
@@ -165,7 +175,7 @@ impl HeldThread {
 
         if let Err(error) = ptrace(libc::PTRACE_SEIZE, tid) {
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
-            eprintln!("skipping: not permitted to ptrace the VMM");
+            skip("not permitted to ptrace the VMM");
             return None;
         }
         let held = Self(tid);

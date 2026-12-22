@@ -7,7 +7,7 @@ SCHEMA_DIR ?= $(DIST)/schema
 CONFIG     ?= examples/vm.toml
 PYTHON     ?= python3
 
-.PHONY: all build schema-export schema-check schema-verify release test kani api-features fmt fmt-check clippy lint clean distclean help
+.PHONY: all build schema-export schema-check schema-verify release test check kani api-features fmt fmt-check clippy lint clean distclean help
 
 all: build
 
@@ -25,6 +25,12 @@ schema-verify: schema-export
 
 test:
 	cargo test --workspace
+
+# Every check that is quick enough to run before each commit; `kani` and the TLA+ specs take minutes.
+# Tests that lack a guest kernel, /dev/kvm or the permission to ptrace fail here instead of passing
+# unrun. DBE_GUEST_KERNEL names the kernel; the default is target/vmlinux, which `clean` deletes.
+check: export DBE_NO_SKIP := 1
+check: fmt-check clippy test api-features schema-verify
 
 # Needs Kani, which brings its own toolchain:
 #   cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
@@ -78,6 +84,7 @@ help:
 	@echo 'schema-verify  export and validate OpenAPI 3.1 + JSON Schema (auto-setup target/.venv; PYTHON selects bootstrap interpreter)'
 	@echo 'release        build, split debuginfo into a standalone file'
 	@echo 'test           cargo test --workspace'
+	@echo 'check          every quick check; fails if a test cannot run here'
 	@echo 'kani           check the Kani proofs (see the Makefile for how to install Kani)'
 	@echo 'api-features   clippy + test all 8 API feature combinations'
 	@echo 'lint           fmt-check + clippy -D warnings'
