@@ -261,7 +261,7 @@ impl Shell {
             warn_unlimited!("The VM has no console, so nobody sees what it prints");
         }
         let machine =
-            machine::build_pvh_machine(&self.kvm_ctx, &host, &spec, consoles).map_err(|error| {
+            machine::build_machine(&self.kvm_ctx, &host, &spec, consoles).map_err(|error| {
                 let kind = match error {
                     BuildError::BootKernel(_) | BuildError::OpenDisk { .. } => {
                         ApiErrorKind::InvalidArgument
@@ -383,7 +383,7 @@ mod tests {
             serial: Some(Box::new(console.clone())),
             virtio: vec![],
         };
-        let machine = machine::build_pvh_machine(&ctx, &host, spec, consoles).unwrap();
+        let machine = machine::build_machine(&ctx, &host, spec, consoles).unwrap();
         let signal = KickSignal::install().unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()

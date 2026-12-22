@@ -111,7 +111,7 @@ pub(crate) struct Consoles {
 /// vCPU 0 (the BSP) is created first and initialized for 32-bit protected-mode PVH entry;
 /// secondary vCPUs (APs) receive CPUID, boot MSRs, and LAPIC configuration while staying in KVM's
 /// wait-for-SIPI state until the guest brings them up via INIT-SIPI through the in-kernel LAPIC.
-pub(crate) fn build_pvh_machine(
+pub(crate) fn build_machine(
     ctx: &KvmContext,
     caps: &HostCapabilities,
     spec: &MachineSpec,

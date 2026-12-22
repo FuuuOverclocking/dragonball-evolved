@@ -76,7 +76,7 @@ fn boots_pvh_kernel_to_serial_banner() {
         mut devices,
         mut vcpus,
         workers: _,
-    } = machine::build_pvh_machine(&ctx, &host, &spec, consoles).unwrap();
+    } = machine::build_machine(&ctx, &host, &spec, consoles).unwrap();
     let vcpu = vcpus.pop().unwrap();
     let serial_port = devices.serial.as_mut().unwrap();
 
