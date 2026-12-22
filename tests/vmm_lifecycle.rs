@@ -1,12 +1,13 @@
 //! End-to-end lifecycle tests that run the `dragonball-evolved` binary against `/dev/kvm`.
 
+use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use std::{fs, thread};
 
 use rustix::process::{Pid, Signal};
 use serde_json::{Value, json};
@@ -146,6 +147,54 @@ impl Drop for Vmm {
     }
 }
 
+/// A thread of the VMM that stands still until this is dropped.
+///
+/// A vCPU held this way cannot park, which keeps a pause from completing. Only the thread that
+/// created this can release it again, and it must do so before it waits for the VMM to exit.
+struct HeldThread(libc::pid_t);
+
+impl HeldThread {
+    /// Stops the thread called `name`. Returns `None` if this environment does not permit it.
+    fn hold(vmm: &Vmm, name: &str) -> Option<Self> {
+        let tasks = fs::read_dir(format!("/proc/{}/task", vmm.child.id())).unwrap();
+        let task = tasks
+            .map(|task| task.unwrap().path())
+            .find(|task| fs::read_to_string(task.join("comm")).unwrap().trim_end() == name)
+            .unwrap_or_else(|| panic!("the VMM has no thread {name}"));
+        let tid = task.file_name().unwrap().to_str().unwrap().parse().unwrap();
+
+        if let Err(error) = ptrace(libc::PTRACE_SEIZE, tid) {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            eprintln!("skipping: not permitted to ptrace the VMM");
+            return None;
+        }
+        let held = Self(tid);
+        ptrace(libc::PTRACE_INTERRUPT, tid).unwrap();
+        let mut status = 0;
+        // SAFETY: `status` is valid for writes. `__WALL` is needed to wait for a mere thread.
+        let waited = unsafe { libc::waitpid(tid, &mut status, libc::__WALL) };
+        assert_eq!(waited, tid, "{}", io::Error::last_os_error());
+        // Not stopped by a signal, which releasing the thread would swallow.
+        assert_eq!(status >> 16, libc::PTRACE_EVENT_STOP, "status {status:#x}");
+        Some(held)
+    }
+}
+
+impl Drop for HeldThread {
+    fn drop(&mut self) {
+        let _ = ptrace(libc::PTRACE_DETACH, self.0);
+    }
+}
+
+/// Issues a ptrace request that takes no arguments.
+fn ptrace(request: libc::c_uint, tid: libc::pid_t) -> io::Result<()> {
+    // SAFETY: Without arguments, the kernel accesses no memory of this process.
+    match unsafe { libc::ptrace(request, tid, 0, 0) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
 /// Sends one HTTP request over the API socket and returns the status code and JSON body.
 fn api(sock: &Path, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
     let body = body.map(|body| body.to_string()).unwrap_or_default();
@@ -169,6 +218,34 @@ fn state(sock: &Path) -> Value {
     let (status, info) = api(sock, "GET", "/v1/", None);
     assert_eq!(status, 200, "{info}");
     info["state"].clone()
+}
+
+/// Starts a VM with two vCPUs and returns it with its API socket, once its kernel runs.
+fn spawn_guest(test: &str, kernel: &Path) -> (Vmm, PathBuf) {
+    let vmm = Vmm::spawn(test, |dir| {
+        format!(
+            "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nlogger.target = \"stderr\"\n\n\
+             [machine]\ncpus = 2\n\n\
+             [machine.boot]\nkernel = \"{}\"\ncmdline = \"{IDLE_CMDLINE}\"\n",
+            dir.join("api.sock").display(),
+            kernel.display()
+        )
+    });
+    let sock = vmm.dir.join("api.sock");
+    vmm.wait_until("the API socket", || sock.exists());
+    vmm.wait_for_console("Linux version");
+    (vmm, sock)
+}
+
+/// Requests a pause that cannot complete because a vCPU is held, and waits until the VM is pausing.
+/// The thread returns the answer.
+fn begin_pause(vmm: &Vmm, sock: &Path) -> JoinHandle<(u16, Value)> {
+    let client = {
+        let sock = sock.to_owned();
+        thread::spawn(move || api(&sock, "POST", "/v1/pause-vm", None))
+    };
+    vmm.wait_until("the VM to be pausing", || state(sock) == "pausing");
+    client
 }
 
 #[test]
@@ -233,6 +310,103 @@ fn sigterm_stops_a_running_vm() {
     assert!(vmm.log().contains("Signal(Term)"), "log:\n{}", vmm.log());
     let sender = format!("Received SIGTERM from pid {}", std::process::id());
     assert!(vmm.log().contains(&sender), "log:\n{}", vmm.log());
+}
+
+#[test]
+fn a_paused_guest_stands_still_until_it_is_resumed() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let (mut vmm, sock) = spawn_guest("a_paused_guest_stands_still_until_it_is_resumed", &kernel);
+    assert_eq!(api(&sock, "POST", "/v1/pause-vm", None).0, 200);
+    assert_eq!(state(&sock), "paused");
+    // What the guest printed before may still be on its way here.
+    thread::sleep(Duration::from_millis(100));
+    let console = vmm.console();
+    assert!(
+        !console.contains("Kernel panic"),
+        "the guest had nothing left to print before it was paused"
+    );
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(vmm.console(), console);
+
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+    assert_eq!(state(&sock), "running");
+    // The guest needs both vCPUs to get there.
+    vmm.wait_for_console("smp: Brought up 1 node, 2 CPUs");
+    vmm.wait_for_console("Kernel panic");
+
+    // Parked vCPUs exit as well.
+    assert_eq!(api(&sock, "POST", "/v1/pause-vm", None).0, 200);
+    vmm.signal(Signal::TERM);
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+    assert!(vmm.log().contains("Paused -> Stopping"), "{}", vmm.log());
+}
+
+#[test]
+fn resuming_calls_off_a_pause_in_progress() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let (vmm, sock) = spawn_guest("resuming_calls_off_a_pause_in_progress", &kernel);
+    let Some(held) = HeldThread::hold(&vmm, "vcpu-0") else {
+        return;
+    };
+    let pause = begin_pause(&vmm, &sock);
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+    let (status, error) = pause.join().unwrap();
+    assert_eq!((status, &error["kind"]), (409, &json!("aborted")));
+    assert_eq!(state(&sock), "running");
+
+    // The held vCPU never saw that pause, and the next one waits for it anew.
+    let pause = begin_pause(&vmm, &sock);
+    drop(held);
+    assert_eq!(pause.join().unwrap().0, 200);
+    assert_eq!(state(&sock), "paused");
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+    vmm.wait_for_console("Kernel panic");
+}
+
+#[test]
+fn a_pausing_vm_refuses_to_power_off() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let (mut vmm, sock) = spawn_guest("a_pausing_vm_refuses_to_power_off", &kernel);
+    let Some(held) = HeldThread::hold(&vmm, "vcpu-0") else {
+        return;
+    };
+    let pause = begin_pause(&vmm, &sock);
+    let (status, error) = api(&sock, "POST", "/v1/power-off-vm", None);
+    assert_eq!((status, &error["kind"]), (409, &json!("busy")));
+    assert_eq!(state(&sock), "pausing");
+
+    drop(held);
+    assert_eq!(pause.join().unwrap().0, 200);
+    assert_eq!(api(&sock, "POST", "/v1/power-off-vm", None).0, 200);
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+}
+
+#[test]
+fn sigterm_preempts_a_pause_in_progress() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let (mut vmm, sock) = spawn_guest("sigterm_preempts_a_pause_in_progress", &kernel);
+    let Some(held) = HeldThread::hold(&vmm, "vcpu-0") else {
+        return;
+    };
+    let pause = begin_pause(&vmm, &sock);
+    vmm.signal(Signal::TERM);
+    // Answered although a vCPU is still held.
+    let (status, error) = pause.join().unwrap();
+    assert_eq!((status, &error["kind"]), (503, &json!("shutting_down")));
+
+    drop(held);
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
 }
 
 /// A guest whose console nobody reads must not take the control plane down with it.

@@ -204,6 +204,7 @@ E1 与 E2 可以并行由后台 sub-agent 推进; E2 的两个变体也可以各
 - 2026-12-21: 收尾 T3 之前的旁支问题: 控制台与日志不再阻塞 `vmm-main`, FADT 声明没有 RTC, 采纳 `slow-exit.md` 的建议 (§8, §10). 下一步 T3.
 - 2026-12-21: T3 分三步: (1) vCPU 侧停靠, (2) 决策层与 API, (3) 端到端测试. 第 1 步在分支 `pause-resume` 上实现, 待审. 补 kick (S7) 移到 `RunningMachine`, 对任何非 `Run` 目标生效, 因此决策层不再需要 `Started` 与 `Effect::Kick`.
 - 2026-12-21: Kani 证明合入 `main`; T3 第 1 步已提交. 第 2 步审过并合入 `main`: `Pausing`/`Paused` 两个状态类型, API `PauseVm`/`ResumeVm`, 三种新错误 (`Busy` 与 `Aborted` 对应 HTTP 409, `TimedOut` 对应 504), 以及在真实决策层代码上的穷举测试. 审阅后把等待者移到外壳 (§8), 穷举的状态从约 8.7 万个降到约 2.5 万个, 耗时不到 1 秒; 答复规则与到期顺序由 `pause_waiters.rs` 的测试覆盖. 状态变化与暂停超时记日志. 下一步: 第 3 步端到端测试.
+- 2026-12-21: T3 第 3 步审过并合入 `main`: `tests/vmm_lifecycle.rs` 新增 4 个端到端测试 (运行中暂停与恢复并在暂停后收到 SIGTERM、`ResumeVm` 中止、暂停中拒绝 `PowerOffVm`、SIGTERM 抢占暂停). 后三个用 `ptrace` 停住一个 vCPU 线程, 使暂停停在半途; 不允许 `ptrace` 的环境中跳过.
 
 ## 10. 旁支问题
 
