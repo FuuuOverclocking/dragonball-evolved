@@ -2,6 +2,8 @@
 
 > 在无穷维空间中选择了这种设计, 体现了作者什么样的观点呢..
 
+本文描述目标模型, 其中一部分还没有实现, 见 §5. 执行体之间的并发协议与不变量编号 (C1-C14) 见 `docs/drafts/lifecycle-concurrency.md`, 其形式化规约见 `docs/specs/lifecycle/`.
+
 ## 1. 类型分类
 
 项目建模 VMM 的方法论是**类型驱动**. 我们先对这些类型做个分类, 来加深认识:
@@ -64,6 +66,10 @@ pub enum Guest {
 
 由于不可逆的停机拆到了顶层 `Vmm::Stopping`, `Guest::Busy` 的职责保持纯粹: 它只表达**完成后仍留在 `Owned` 内的互斥变更**.
 
+`Busy` 只用于推进依赖其他执行体 (§2.3) 的操作, 例如 `Pausing` 要等每个 vCPU 停靠. 只依赖宿主内核且耗时有界的操作 (例如建机) 同步执行, 不设 `Busy` 状态: 期间到达的请求与信号只是推迟, 不会丢失. 恢复也没有 `Busy` 状态, 因为它的每一步都不需要等待.
+
+"已构建但从未运行" 与 "冷恢复完成" 不单设状态, 统一为 `Guest::Paused`.
+
 ```mermaid
 stateDiagram-v2
     [*] --> Configuring
@@ -75,20 +81,38 @@ stateDiagram-v2
     Importing --> [*]: Abort / ShutdownVmm
 
     state Owned {
-        Running --> Busy: Pause / ResetVm
+        Running --> Busy: PauseVm / ResetVm
         Paused --> Busy: ResetVm
         Busy --> Paused: Quiesced
-        Busy --> Running: Reset done
-        Paused --> Running: Resume
+        Busy --> Running: ResumeVm (calls off a pause) / Reset done
+        Paused --> Running: ResumeVm
     }
 
     Owned --> [*]: Handover / Migration committed
-    Owned --> Stopping: PowerOffVm / ShutdownVmm / Guest exit / Fault
+    Owned --> Stopping: PowerOffVm (not while Busy) / ShutdownVmm / Signal / Guest exit / Fault
     Owned --> ErrorHeld: Fatal fault (with error_hold)
     Stopping --> [*]: Converged (log ExitFacts)
     Stopping --> ErrorHeld: Teardown fault or timeout (with error_hold)
     ErrorHeld --> [*]: ShutdownVmm
 ```
+
+对外的 `VmState` 是上述状态的扁平投影: `Configuring`, `Importing`, `Running`, `Pausing`, `Paused`, `Resetting`, `Stopping`, `ErrorHeld`. `Busy` 按正在进行的操作显示为 `Pausing` 或 `Resetting`.
+
+### 2.3 谁在推进状态
+
+状态只由一个线程推进, 其他执行体向它上报事实, 并按它给出的目标行动:
+
+| 执行体 | 职责 | 持有 |
+| :--- | :--- | :--- |
+| `vmm-main` | 唯一推进状态的线程; 模拟设备, 应答 vCPU 的慢路径退出 | 整台机器: `KvmVm`, `HostMemory`, 设备, 每个 vCPU 的 `RunTarget` 写端 |
+| `vcpu-N` | 运行 guest, 把慢路径退出与 guest 事件转发给 `vmm-main` | 自己的 vCPU fd, `RunTarget` 读端 |
+| `worker-M` | 驱动设备的异步 I/O | 运行期借入的设备 `Core`, 停靠时交还 |
+| `api-server`, `signals` | 把请求与信号送给 `vmm-main` | 请求与信号的发送端, 以及 API 连接; 不持有机器的任何部分 |
+| `console`, `logger` | 执行可能阻塞的写 | 各自的输出 |
+
+- **`vmm-main` 的主循环从不等待其他执行体或外部进程**. 其他执行体可以等待它, 所以等待关系不会成环 (C1). 主循环结束后的收尾可以等待, 但必须有时限.
+- **`vmm-main` 下发目标, 而不是命令**. 每个 vCPU 有一个 `RunTarget` 槽 (`Run`, `Park(epoch)`, `Exit`), vCPU 总是按最新的值行动, 被覆盖的旧目标不需要撤销. `Exit` 是最终值, 写入后不再改变 (C2). `epoch` 标识是哪一轮暂停, 使上一轮迟到的停靠回执不会算进这一轮.
+- **决策与副作用分开**. 状态转移是纯函数, 产出效果列表, 由外壳依次执行. 答复请求也是一种效果, 或者由转移后的状态决定 (§3.5).
 
 ## 3. 操作分类
 
@@ -98,10 +122,19 @@ stateDiagram-v2
 
 例如: `Pause`, 本地快照生成准备, `ResetVm` (硬复位).
 
-- **在等什么**: 等待 Host 侧受控执行体静止或完成重建, 包括所有 vCPU 线程退出 `KVM_RUN`, 设备工作线程与 `io_uring` 在途 I/O 排空.
-- **超时/中止的含义**: Host 侧受控步骤正常应在有界时间内完成, 不支持常规用户取消; 若超时则意味着内核调用卡死或后端死锁, 无法保证状态一致性, 按整机故障处理 (转入 `Stopping` 或按策略进入 `ErrorHeld`).
-- **状态中的位置**: 位于 `Vmm::Owned { guest: Guest::Busy(..) }`, 独占整机状态转移, 完成后携带相应 `Proof` (如 `AllParked`) 进入 `Paused` 或 `Running`.
-- **Shutdown 时**: 立即中止原变更目标, 向挂起的请求方回复被关机打断的错误, 已发起的停顿等待直接合流升级入 `Vmm::Stopping`.
+- **在等什么**: 等待 Host 侧受控执行体静止或完成重建. 以 `PauseVm` 为例分两步:
+  1. **静止**, 需要等待, 三项全部满足才算完成:
+     - 每个 vCPU 都已停靠: 当前指令已执行完, 没有在途的慢路径退出;
+     - 每个 Worker 都已排空在途 I/O, 完成标脏, 并交还 `Core`;
+     - 没有在途的内存 retire.
+  2. **采集时间锚点并停表**, 只依赖宿主内核, 同步完成, 不需要等待. 完整的机器状态推迟到首次导出时才提取, 单纯的暂停与恢复不付这个代价.
+- **超时/中止的含义**: 停顿可能因宿主存储或内核变慢而拖长, 这不代表状态已损坏, 所以超时只影响答复, 不影响机器 (C11):
+  - 每个 `PauseVm` 最多等 1 分钟, 到期答复 `timed_out` 并列出还没停下的执行体, VM 继续暂停. 之后可以查询状态, 或再发一次 `PauseVm`.
+  - 暂停途中的 `PauseVm` 加入同一次暂停, 各自计时.
+  - 暂停途中的 `ResumeVm` 中止暂停, 回到 `Running`, 正在等待的 `PauseVm` 得到 `aborted`.
+  - `ResetVm` 的超时语义留到实现时再定.
+- **状态中的位置**: 位于 `Vmm::Owned { guest: Guest::Busy(..) }`, 独占整机状态转移, 完成后进入 `Paused` 或 `Running`. 期间照常应答 vCPU 的慢路径退出, 否则 vCPU 执行不完当前指令, 无法停靠. `PowerOffVm` 等 VM 级请求被拒绝为 `busy`, 且不改变任何状态 (C13).
+- **Shutdown 时**: `ShutdownVmm`, 信号, guest 退出与故障都不能拒绝, 立即抢占并进入 `Vmm::Stopping`. 已停靠的执行体直接退出, 不先恢复运行. 正在等待的请求得到 `shutting_down`.
 
 ### 3.2 领域级变更
 
@@ -111,6 +144,8 @@ stateDiagram-v2
 - **超时/中止的含义**: 局部故障就地隔离. 失败或超时仅回滚该领域变更并向调用方返回错误, 不中断 Guest 运行 (唯有底层地址空间/IOMMU 映射出现不可恢复的半途不一致时, 才升级为整机故障).
 - **状态中的位置**: 保持在 `Guest::Running` 或 `Guest::Paused` 内, 由所属领域的局部状态承载互斥, 不进入整机 `Guest::Busy`.
 - **Shutdown 时**: 取消尚未提交的局部变更; 已打开或已绑定的后端资源随整机一并纳入 `Vmm::Stopping` 的排空与落盘集合.
+
+内存 retire 是领域级变更中唯一会被整机暂停等待的一类: 暂停不回滚它, 而是等它自然完成. Worker 全部停靠后不会再有新的 retire, 在途的只减不增, 所以等待会结束. 具体规则见 `docs/drafts/lifecycle-concurrency.md` §5.
 
 ### 3.3 等待 guest
 
@@ -134,6 +169,21 @@ guest 可能永远不响应, 不阻塞 `Pause`/快照等. 例如: `PressPowerBut
   - 提交点之前: 立即中止导出流, 转入 `Vmm::Stopping` 执行正常的本机停机与刷盘流程.
   - 提交点之后: 已脱离 `Owned`, 拒绝 VM 级关机请求; 若收到进程级 `ShutdownVmm`, 仅退出当前空壳进程, 绝不触碰已移交的后端资源.
 
+### 3.5 何时答复
+
+每个请求恰好得到一次答复 (C9). 答复成功时, 请求要的状态已经成立, 或者已经不可撤销:
+
+| 请求 | 答复成功时 |
+| :--- | :--- |
+| `StartVm`, `ResumeVm` | 已经是 `Running` |
+| `PauseVm` | 已经是 `Paused`; 不能提前答复, 因为 `Pausing` 还可能被中止或抢占 |
+| `PowerOffVm`, `ShutdownVmm` | 已经是 `Stopping` (没有机器时 VMM 直接退出); 停机是否完成以进程退出为准, 有无故障看退出码 |
+
+- **重复请求可以安全重试**: `Paused` 时的 `PauseVm` 与 `Running` 时的 `ResumeVm` 立即成功.
+- **不适用的请求立即失败**: 对 `PauseVm`, `ResumeVm`, `PowerOffVm`, 还没有机器时答复 `invalid_state`, 停机期间答复 `shutting_down`, 都不改变状态.
+- **等待者不属于状态**: 等待答复的请求不影响状态转移, 该答复什么由转移后的状态决定, 所以由外壳保管. 这只适合结果能从状态看出的操作; 自带结果的操作 (如快照) 需要另行设计.
+- 若以后 VMM 在 `PowerOffVm` 之后继续存活, `PowerOffVm` 应改为等停机完成再答复.
+
 ## 4. 关闭与复位操作设计
 
 "关闭" 跨越 Guest OS, VM 实例资源 (`Owner`) 与 VMM 宿主进程三层边界, 需要用不同的动词操作显式区分前置条件与资源语义.
@@ -143,10 +193,12 @@ guest 可能永远不响应, 不阻塞 `Pause`/快照等. 例如: `PressPowerBut
 | 阶段 | 操作命名 | 有效状态范围 | 核心语义 |
 | :--- | :--- | :--- | :--- |
 | 基线 | `PressPowerButton` | 仅 `Vmm::Owned` (`Guest::Running`) | 向 ACPI 注入电源键事件, 请求 Guest OS 优雅关机; 注入即返回, 属于"等待 guest" |
-| 基线 | `PowerOffVm` | 仅 `Vmm::Owned` | 虚拟"拔电源线": 踢出所有 vCPU, 排空并 flush 块设备等后端, 进入 `Vmm::Stopping`; 在非 `Owned` 状态下明确拒绝以防管控误操作 |
-| 基线 | `ShutdownVmm` | `Vmm` 全部状态 (`SIGINT`/`SIGTERM` 同义) | 关闭当前 VMM 进程: `Configuring`/`Importing` 下清理本地状态直接退出; `Owned` 下进入 `Vmm::Stopping`; `ErrorHeld` 下解除异常冻结并退出 |
+| 基线 | `PowerOffVm` | `Vmm::Owned` 且非 `Busy` | 虚拟"拔电源线": 踢出所有 vCPU, 排空并 flush 块设备等后端, 进入 `Vmm::Stopping`; 在其他状态下明确拒绝以防管控误操作. 暂停卡住时, 可先用 `ResumeVm` 中止暂停, 或直接用 `ShutdownVmm` |
+| 基线 | `ShutdownVmm` | `Vmm` 全部状态 (`SIGINT`/`SIGTERM`/`SIGHUP` 同义) | 关闭当前 VMM 进程: `Configuring`/`Importing` 下清理本地状态直接退出; `Owned` 下进入 `Vmm::Stopping`; `ErrorHeld` 下解除异常冻结并退出 |
 | 后续 | `ResetVm` | 仅 `Vmm::Owned` | 硬复位机器: 经 `Guest::Busy(Resetting)` 停住 vCPU 并重置设备与寄存器, 复用已有 `VmFd`/内存/VFIO 映射重新引导, 不进入 `Stopping` |
 | 后续 | `ShutdownWithStrategy` | 由前置条件指定 | 托管在 VMM 内的单调升级关机策略 (见 4.3) |
+
+guest 发起的复位由 `RebootPolicy` 决定去向. 基线只有 `Exit`: 复位等同于 guest 退出, 进入 `Vmm::Stopping`. 原地复位随 `ResetVm` 一起实现.
 
 **不提供 `KillVmm` API**: Linux 内核在进程退出时会自动关闭 fd 并回收 KVM 与 `iommufd`/VFIO 内核态映射; 用户态优雅关机比强杀多出的核心责任正是块设备缓存落盘 (如 qcow2 元数据防损坏) 与外部会话有序断连. 若管控面明确放弃落盘而追求毫秒级强杀, 直接向进程发送宿主 OS 的 `SIGKILL` 即可, 不在 API 中引入破坏一致性的布尔强制开关.
 
@@ -171,6 +223,8 @@ pub struct ExitFacts {
 关键不变量与代数性质:
 - **交换律, 结合律, 幂等律**: `ExitFacts` 在并集操作下构成有限并半格 (`merge` 满足 `a ∪ b = b ∪ a`, `(a ∪ b) ∪ c = a ∪ (b ∪ c)`, `a ∪ a = a`). 无论各 vCPU 上报, 设备刷盘错误与 `ShutdownVmm` 请求以何种顺序交错到达, 收敛完成时得到的 `ExitFacts` 完全确定.
 - **等待集合与完成证明**: `Stopping` 维护待退出的执行体集合 (`vCPU` 与异步设备任务), 全部回收后产生 `AllExited` 证明令牌; 若到达停机超时仍未收齐, 则向 `ExitFacts` 记入 `StoppingTimeout` 事实并结束等待.
+- **`AllExited` 把守 guest 内存的释放 (C8)**: 只有持有该证明才能 `munmap` guest 内存, 并且要先释放设备与 `KvmVm`. 停机超时后拿不到证明, 可能仍有线程持有 guest 内存的地址, 此时跳过 `munmap`, 由内核在进程退出时回收.
+- **停机不可逆 (C7)**: 停机期间到达的其他原因只并入 `ExitFacts`, 不重置期限, 也不离开 `Stopping`.
 - **终结分流纯函数化**:
   - 决策层通过纯函数 `should_error_hold(&facts, &policy) -> bool` 判断去向: 仅当开启了 `error_hold` 且存在异常事实时进入 `Vmm::ErrorHeld`, 否则将完整 `ExitFacts` 记录到日志并由纯函数 `derive_exit_code(&facts)` 决定进程退出码.
   - 注意运行期致命错误若命中 `error_hold` (目的是保留内存与寄存器现场供 GDB/dump 排查), 应仅踢停 vCPU 冻结执行并直接转入 `ErrorHeld`, 避免经由 `Stopping` 释放内存映射与 `VmFd`.
@@ -199,3 +253,31 @@ pub struct GracefulShutdown {
 
 例如: "仅当 `Owned` 时执行 ACPI 关机, 60s 超时后强制关机, 随后无限等待刷盘完成后退出 VMM", 即对应 `precondition: RequireOwned`, `graceful: Some(AcpiPowerButton, 60s)`, `stopping_timeout: None`.
 - 在 Stage 1 倒计时期间, VM 仍处于 `Owned { guest: Running }` ("等待 guest"); 若 Guest 提前完成 S5 关机则立即取消定时器进入 `Stopping`; 若期间收到 `PowerOffVm` 或 `ShutdownVmm` 则直接短路升级进入 `Stopping`.
+
+### 4.4 `Owner::drop` 的边界
+
+`Owner` 的析构只做本地释放, 不承担任何需要成功的工作: 不刷盘, 不复位与其他进程共享的硬件, 不 `unlink` 路径, 不无界阻塞. 这些工作放在离开 `Owned` 时按值消耗机器的显式路径里, 三条路径各不相同:
+
+- **进入 `Stopping`**: 排空 I/O 并刷盘, 收齐执行体后释放.
+- **提交移交**: 刷盘在提交点之前完成; 提交后只关闭本地句柄, 绝不触碰已移交的后端.
+- **进入 `ErrorHeld`**: 只冻结执行, 不释放任何现场.
+
+这样, 无论 `Owner` 因为哪种原因被析构 (包括 panic 展开), 都不会破坏磁盘或对端的状态.
+
+## 5. 实现状态
+
+截至 2026-12-21, 路径相对 `crates/vmm/src/`:
+
+| 部分 | 状态 | 位置 |
+| :--- | :--- | :--- |
+| `Configuring`, `Running`, `Pausing`, `Paused`, `Stopping` | 已实现 | `lifecycle/` |
+| 暂停的静止条件 | 只有 vCPU 一项; Worker 与内存 retire 尚未接入 | `lifecycle/pausing.rs` |
+| 暂停的时间锚点与停表 | 未实现: PIT 与时钟在暂停期间继续走, 恢复后 guest 预计会看到时间跳变 (未实测). 归时钟专题, 做快照前必须解决 | - |
+| `PauseVm` 的超时, 中止与抢占 | 已实现 | `pause_waiters.rs`, `lifecycle/vmm.rs` |
+| `StartVm`, `PauseVm`, `ResumeVm`, `PowerOffVm`, `ShutdownVmm` | 已实现. 例外: 部分 vCPU 线程创建失败时, `StartVm` 仍答复成功, 随后立即停机, 不符合 §3.5 | `lifecycle/vmm.rs` `Vmm::on_request` |
+| `BuildVm` (构建但不运行), `HandoverState` | 有 API, 目前答复 `unsupported` | - |
+| `ExitFacts`, `AllExited`, 停机超时 | 已实现, 执行体只有 vCPU; 还没有需要刷盘的后端 | `lifecycle/{facts,stopping}.rs` |
+| guest 复位后退出 | 已实现; 还没有 `RebootPolicy` 配置项 | `lifecycle/facts.rs` |
+| `Importing`, `ErrorHeld`, `PressPowerButton`, `ResetVm`, `ShutdownWithStrategy` | 未实现 | - |
+
+代码没有 `Owned` 与 `Guest` 这两层嵌套: `Running`, `Pausing`, `Paused` 直接是 `Vmm` 的变体, 共有的数据放在 `Live` 中. 嵌套在本文中表达的约束 (只有持有机器时才有运行状态) 仍然成立, 因为只有这几个状态类型持有 `Live`.
