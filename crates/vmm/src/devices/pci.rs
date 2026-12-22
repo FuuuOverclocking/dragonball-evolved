@@ -228,6 +228,7 @@ mod tests {
             let id = DeviceId {
                 vendor: 0x1234,
                 device: 0x5678,
+                revision: 0,
             };
             let class = ClassCode {
                 base: 0xff,

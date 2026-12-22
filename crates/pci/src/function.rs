@@ -4,6 +4,9 @@ use crate::bar::{Bar, BarIndex};
 use crate::config::{ClassCode, ConfigSpace, DeviceId};
 use crate::msix::{self, Msix, MsixLayout, MsixRegister};
 
+/// Capability ID for what only a vendor defines.
+const VENDOR_SPECIFIC_CAPABILITY: u8 = 0x09;
+
 /// A PCI function with a type 0 header: what every such device has in common.
 ///
 /// The guest configures it through [`Self::write_config`] and [`Self::write_msix`]. What follows
@@ -58,6 +61,20 @@ impl Function {
             .config
             .add_capability(msix::CAPABILITY_ID, body, writable);
         self.msix = Some(Msix::new(layout, capability));
+        self
+    }
+
+    /// Adds a vendor-specific capability, which the guest cannot change. `body` follows the two
+    /// bytes every capability starts with, so its first byte is the length of the capability.
+    ///
+    /// # Panics
+    ///
+    /// If that length is wrong, or if there is no room for the capability.
+    pub fn with_vendor_capability<const N: usize>(mut self, body: [u8; N]) -> Self {
+        let len = body.first().copied().map(usize::from);
+        assert_eq!(len, Some(2 + N), "the length covers the capability");
+        self.config
+            .add_capability(VENDOR_SPECIFIC_CAPABILITY, body, [0; N]);
         self
     }
 
@@ -162,6 +179,7 @@ mod tests {
         let id = DeviceId {
             vendor: 0x1234,
             device: 0x5678,
+            revision: 0x9a,
         };
         let class = ClassCode {
             base: 0x01,
@@ -191,7 +209,7 @@ mod tests {
         function.write_config(0, &[0xff; 16]);
         assert_eq!(read_u32(&function, 0x00), 0x5678_1234);
         assert_eq!(read_u32(&function, 0x04), 0x0000_0006);
-        assert_eq!(read_u32(&function, 0x08), 0x0102_0300);
+        assert_eq!(read_u32(&function, 0x08), 0x0102_039a);
     }
 
     #[test]

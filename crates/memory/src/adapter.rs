@@ -1,9 +1,8 @@
 //! Thin boot-time `vm-memory 0.18` compatibility adapter for `linux-loader`.
 //!
 //! Runtime device accesses must use [`crate::OnlineReader::view`], [`crate::GuestReadLease`], and
-//! [`crate::GuestWriteLease`] rather than `vm-memory`'s `GuestMemoryMmap`. A short-lived
-//! `vm_memory::GuestMemory` adapter for `virtio-queue` will be added here once the `virtio` crate
-//! lands.
+//! [`crate::GuestWriteLease`] rather than `vm-memory`'s `GuestMemoryMmap`. `virtio-queue` goes
+//! through [`crate::ShortView`].
 
 use primitive::RegionId;
 use rustix::mm::{MapFlags, ProtFlags};

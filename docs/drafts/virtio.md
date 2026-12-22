@@ -1,26 +1,26 @@
 # Virtio: 传输层与设备生命周期 (草案)
 
-> 状态: 草案. 拆分自原 `docs/drafts/crates.md` (切面 3), 参考 Virtio 1.4 规范与 QEMU, Cloud Hypervisor, Firecracker 源码, 结论未经原型验证.
+> 状态: 草案. 拆分自原 `docs/drafts/crates.md` (切面 3), 参考 Virtio 1.4 规范与 QEMU, Cloud Hypervisor, Firecracker 源码. §1 已实现, §2-§3 未经原型验证.
 >
 > 前置: `threading.md`; 门铃 ioeventfd 与 MSI-X 路由见 `pci.md`; 暂停时的 Worker 停靠见 `snapshot.md`.
 
-## 1. 模块落点
+## 1. 传输层 (已实现, 2026-12-21)
 
 ```text
 crates/virtio/src/
-├── queue.rs        # QueueConfig (传输层) 与 QueueCursor (游标纯状态) 分离
-├── lifecycle.rs    # DeviceLifecycle<Core, Running, Resetting>
-├── pci.rs          # VirtioPciLayout, VirtioPciTransport, VirtioMmioEffect, IoeventfdSpec
-└── devices/
-    ├── blk.rs      # BlkCore (纯状态 + 游标), BlkSnapshot, Worker 边界
-    └── console.rs  # ConsoleCore (纯状态 + RX 缓冲), ConsoleSnapshot, Worker 边界
+├── bar.rs         # BAR 布局, vendor capability, 地址解码
+├── transport.rs   # Transport: 寄存器与状态机, 写操作返回 Effect
+└── queue.rs       # QueueConfig: 校验过的队列布局 -> virtio_queue::Queue
+crates/memory/src/short_view.rs   # ShortView: 供 virtio-queue 使用的 vm_memory::GuestMemory
 ```
 
-要点:
-- Virtio 1.4 队列配置与游标分离.
-- `VirtioPciLayout`: 单 64-bit BAR0, `notify_off_multiplier >= 4`.
-- `VirtioPciTransport`: `write_bar -> VirtioMmioEffect`, 异步 `Resetting` + `finish_reset()`.
-- `GuestMemorySnapshot` 是 `memory` 的本地类型, 在 `memory` 中为其实现 `vm_memory::GuestMemory` 供 `virtio-queue` 使用 (无孤儿规则冲突).
+- `Transport` 是纯状态. `write` 返回 `Option<Effect>`: `Activate` (带齐特性, 队列与向量), `Reset`, `Notify`.
+- **激活后寄存器冻结**, 直到复位完成. Worker 使用的配置就是 `Activation` 中的那一份, 不会与寄存器不一致.
+- **复位期间 `device_status` 保持非 0**, 直到外壳调用 `finish_reset()`. 性质测试证明: 任意写序列下, `Activate` 只在空闲时出现, `Reset` 只在运行时出现.
+- 队列布局不合法 (大小, 对齐, 回绕) 时不激活, 置 `DEVICE_NEEDS_RESET`.
+- **一个 32 位 BAR**, 32 KiB: 公共配置, ISR, 设备配置, 门铃, MSI-X 表, PBA 各占独立的页. 门铃每队列 4 字节. 原计划用 64 位 BAR, 但窗口在 4 GiB 以下, 64 位没有好处.
+- **没有实现 `VIRTIO_PCI_CAP_PCI_CFG`** (规范 4.1.4.9 要求提供). 它让不能映射 BAR 的固件通过配置空间访问设备; 我们没有固件, Linux 也不使用它. 需要引导固件时再补.
+- `DirtySlice` 使 `virtio-queue` 写 used 环时也标脏.
 
 ## 2. 设备生命周期 Typestate
 

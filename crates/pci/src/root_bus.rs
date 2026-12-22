@@ -11,6 +11,7 @@ use crate::function::Function;
 const HOST_BRIDGE_ID: DeviceId = DeviceId {
     vendor: 0x1b36,
     device: 0x0008,
+    revision: 0,
 };
 
 const HOST_BRIDGE_CLASS: ClassCode = ClassCode {

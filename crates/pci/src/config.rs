@@ -11,6 +11,7 @@ const VENDOR_ID: usize = 0x00;
 const DEVICE_ID: usize = 0x02;
 const COMMAND: usize = 0x04;
 const STATUS: usize = 0x06;
+const REVISION_ID: usize = 0x08;
 const CLASS_CODE: usize = 0x09;
 const BAR0: usize = 0x10;
 const CAPABILITIES_POINTER: usize = 0x34;
@@ -25,11 +26,12 @@ const COMMAND_BUS_MASTER: u16 = 1 << 2;
 const STATUS_CAPABILITIES_LIST: u16 = 1 << 4;
 const BAR_TYPE_64_BIT: u64 = 0b10 << 1;
 
-/// Vendor and device ID, which drivers bind to.
+/// Which device a function is, which drivers bind to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceId {
     pub vendor: u16,
     pub device: u16,
+    pub revision: u8,
 }
 
 /// What kind of device a function is.
@@ -53,6 +55,7 @@ impl ConfigSpace {
         let mut registers = Registers::new(CONFIG_SPACE_SIZE);
         registers.define(VENDOR_ID, id.vendor.to_le_bytes(), [0; 2]);
         registers.define(DEVICE_ID, id.device.to_le_bytes(), [0; 2]);
+        registers.define(REVISION_ID, [id.revision], [0]);
         let class = [class.interface, class.sub, class.base];
         registers.define(CLASS_CODE, class, [0; 3]);
         let command = COMMAND_MEMORY_SPACE | COMMAND_BUS_MASTER;

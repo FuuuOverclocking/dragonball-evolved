@@ -79,12 +79,12 @@ enum ViewKind {
 }
 
 #[derive(Debug)]
-struct ViewRegion {
+pub(crate) struct ViewRegion {
     id: RegionId,
     range: GpaRange,
     hva: NonNull<u8>,
     access: MemoryAccess,
-    dirty: Option<Arc<DirtyBitmap>>,
+    pub(crate) dirty: Option<Arc<DirtyBitmap>>,
     kind: ViewKind,
 }
 
@@ -337,12 +337,12 @@ pub struct ViewGuard<'r> {
     _reader: PhantomData<(&'r mut OnlineReader, *const ())>,
 }
 
-struct ResolvedPiece<'r> {
-    region: &'r ViewRegion,
-    region_offset: u64,
+pub(crate) struct ResolvedPiece<'r> {
+    pub(crate) region: &'r ViewRegion,
+    pub(crate) region_offset: u64,
     gpa: Gpa,
-    ptr: NonNull<u8>,
-    len: usize,
+    pub(crate) ptr: NonNull<u8>,
+    pub(crate) len: usize,
     counter: Option<&'r LeaseCounterRef>,
 }
 
@@ -458,7 +458,7 @@ impl<'r> ViewGuard<'r> {
         Ok(GuestWriteLease::new(segments, dirty, tokens))
     }
 
-    fn resolve_range(
+    pub(crate) fn resolve_range(
         &self,
         gpa: Gpa,
         len: usize,

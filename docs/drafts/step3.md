@@ -75,7 +75,7 @@ guest 可以改 BAR, `MSE`, 桥窗口, 总线号, MSI-X 表项. 逐个推断每�
 
 ### 步骤 3: virtio-blk (本步最大, 分三次提交)
 
-1. **传输层与队列**: 新 crate `virtio`: 寄存器布局, 特性协商, 复位; `memory` 补上供 `virtio-queue` 使用的短视图 `ShortView`.
+1. **传输层与队列** (已完成, 见 `virtio.md` §1): 新 crate `virtio`: 寄存器布局, 特性协商, 复位; `memory` 补上供 `virtio-queue` 使用的短视图 `ShortView`.
 2. **块设备与 Worker**: 每个设备一个常驻线程, 建机时创建. 读, 写, flush, 取序列号; 门铃先走慢路径. `AddDisk` 从此可用, `root` 磁盘自动加上 `root=/dev/vda`.
 3. **ioeventfd**.
 

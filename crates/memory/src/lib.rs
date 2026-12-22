@@ -9,7 +9,7 @@
 //!    diffing, retirement convergence, and restore validation directly amenable to property
 //!    testing and formal verification.
 //! 2. **Shell layer** (`backing`, `reservation`, `host`, `qsbr`, `dirty`, `lease`, `view`,
-//!    `adapter`): owns sealed `memfd` backings, the VM-lifetime 1 GiB-aligned `PROT_NONE`
+//!    `adapter`, `short_view`): owns sealed `memfd` backings, the VM-lifetime 1 GiB-aligned `PROT_NONE`
 //!    reservation, production QSBR grace periods, userspace dirty bitmaps, typed read/write
 //!    leases, atomic view publication, and the non-owning boot-time `vm-memory 0.18` adapter.
 //!
@@ -49,6 +49,7 @@ mod project;
 mod qsbr;
 mod reservation;
 mod retire;
+mod short_view;
 mod validate;
 mod view;
 
@@ -80,6 +81,7 @@ pub use crate::retire::{
     Action, Fact, GraceProgress, OnViolation, Projection, RetireError, RetireRequest, RetireState,
     RetireStateKind, RetireTarget, begin, step,
 };
+pub use crate::short_view::{DirtySlice, ShortView};
 pub use crate::validate::{
     RestoreValidationError, RestoreValidationInput, ValidatedRestore, VirtioMemRestoreView,
     validate_restore,

@@ -35,7 +35,7 @@ check: fmt-check clippy test api-features schema-verify
 # Needs Kani, which brings its own toolchain:
 #   cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 kani:
-	cargo kani -p primitive -p pci --output-format terse
+	cargo kani -p primitive -p pci -p virtio --output-format terse
 
 api-features:
 	@set -eu; \
