@@ -15,6 +15,9 @@ mod memlab;
 mod pause_waiters;
 mod process_ctx;
 #[cfg(test)]
+#[path = "../../../tests/root_disk/mod.rs"]
+mod root_disk;
+#[cfg(test)]
 mod smoke;
 #[allow(dead_code, reason = "some report fields are only read by tests so far")]
 mod vcpu;

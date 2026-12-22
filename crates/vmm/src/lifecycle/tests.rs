@@ -12,7 +12,7 @@ use api::live_upgrade::HandoverState;
 use api::logger::{LoggerConfig, UpdateLogger};
 use api::machine::{ConsoleConfig, SetConsole, SetCpus, SetMemoryMib};
 use api::{ApiError, ApiErrorKind, ApiResult, RawVmmOp, VmmRequest};
-use primitive::{DevFn, VcpuId};
+use primitive::{DevFn, FunctionPath, VcpuId};
 use proptest::prelude::*;
 
 use crate::lifecycle::facts::{
@@ -329,7 +329,7 @@ fn a_stop_preempts_a_pause() {
 #[test]
 fn a_worker_may_be_lost_but_not_paused() {
     let now = Instant::now();
-    let worker = Executor::Worker(DevFn::from_raw(8));
+    let worker = Executor::Worker(FunctionPath::on_root_bus(DevFn::from_raw(8)));
     let mut machine = spawned(1);
     machine.executors.insert(worker);
     let step = Running::start(now, machine);

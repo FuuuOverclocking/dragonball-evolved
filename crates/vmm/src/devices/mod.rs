@@ -9,7 +9,7 @@ pub(crate) mod serial;
 
 use std::collections::BTreeMap;
 
-use primitive::{DevFn, Gpa};
+use primitive::{Bdf, FunctionPath, Gpa};
 
 use self::block::BlockDevice;
 use self::pci::PciHost;
@@ -21,17 +21,26 @@ use crate::worker::WorkerReport;
 pub(crate) struct Devices {
     pub serial: SerialPort,
     pub pci: PciHost,
-    pub disks: BTreeMap<DevFn, BlockDevice>,
+    pub disks: BTreeMap<FunctionPath, BlockDevice>,
 }
 
 impl Devices {
+    /// Writes to the configuration registers at `offset` of the function at `bdf`.
+    pub(crate) fn write_config(&mut self, vm: &KvmVm, bdf: Bdf, offset: u16, data: &[u8]) {
+        if let Some(reset) = self.pci.write_config(vm, bdf, offset, data)
+            && let Some(disk) = self.disks.get_mut(&reset)
+        {
+            disk.reset();
+        }
+    }
+
     /// Reads from the BAR at `addr`. Returns whether there is one.
     pub(crate) fn read_bar(&self, addr: Gpa, data: &mut [u8]) -> bool {
         let Some(target) = self.pci.decode_memory(addr) else {
             return false;
         };
         if !self.pci.read_msix(target, data)
-            && let Some(disk) = self.disks.get(&target.devfn)
+            && let Some(disk) = self.disks.get(&target.path)
         {
             disk.read(target.offset, data);
         }
@@ -44,7 +53,7 @@ impl Devices {
             return false;
         };
         if !self.pci.write_msix(vm, target, data)
-            && let Some(disk) = self.disks.get_mut(&target.devfn)
+            && let Some(disk) = self.disks.get_mut(&target.path)
         {
             disk.write(target.offset, data);
         }

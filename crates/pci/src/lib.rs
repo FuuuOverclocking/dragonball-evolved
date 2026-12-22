@@ -13,10 +13,12 @@
 mod bar;
 mod config;
 mod ecam;
+mod express;
 mod function;
 mod msix;
 mod registers;
 mod root_bus;
+mod root_port;
 
 pub use crate::bar::{Bar, BarIndex, BarWidth};
 pub use crate::config::{ClassCode, DeviceId};

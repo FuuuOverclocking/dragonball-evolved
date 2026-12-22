@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 
 use logger::warn;
 use pci::{BarIndex, BusFullError, Ecam, Function, RootBus};
-use primitive::{Bdf, DevFn, Gpa, GpaRange, Gsi, IdLedger, IdLedgerError, MsiMessage};
+use primitive::{Bdf, FunctionPath, Gpa, GpaRange, Gsi, IdLedger, IdLedgerError, MsiMessage};
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -15,15 +15,28 @@ use crate::devices::doorbells;
 use crate::devices::msi_routes::MsiRoutes;
 use crate::kvm::{FIRST_MSI_GSI, KvmVm, LAST_MSI_GSI};
 
-/// MSI-X vector of a function on bus 0.
-type Vector = (DevFn, u16);
+/// MSI-X vector of a function.
+type Vector = (FunctionPath, u16);
 
-/// Part of a BAR of a function on bus 0.
+/// Part of a BAR of a function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BarTarget {
-    pub devfn: DevFn,
+    pub path: FunctionPath,
     pub bar: BarIndex,
     pub offset: u64,
+}
+
+/// Where to put a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the API does not offer ports yet")
+)]
+pub(crate) enum Placement {
+    /// On bus 0, as part of the root complex.
+    RootBus,
+    /// Behind a root port of its own.
+    BehindPort,
 }
 
 /// Error returned when a function cannot be added.
@@ -66,20 +79,24 @@ impl PciHost {
         }
     }
 
-    /// Adds `function` to the bus. Returns where it is, and an eventfd for each MSI-X vector on
-    /// which its device signals interrupts.
+    /// Adds `function` at `placement`. Returns where that is, and an eventfd for each MSI-X vector
+    /// on which its device signals interrupts.
     pub(crate) fn add_function(
         &mut self,
         function: Function,
-    ) -> Result<(DevFn, Vec<EventFd>), AddFunctionError> {
+        placement: Placement,
+    ) -> Result<(FunctionPath, Vec<EventFd>), AddFunctionError> {
         let vectors = function.msix_vectors();
         let mut bus = self.bus.clone();
-        let devfn = bus.add(function)?;
+        let path = match placement {
+            Placement::RootBus => bus.add(function),
+            Placement::BehindPort => bus.add_behind_port(function),
+        }?;
 
         let mut gsis = self.gsis.clone();
         let mut signals = Vec::new();
         let mut interrupts = Vec::new();
-        for vector in (0..vectors).map(|index| (devfn, index)) {
+        for vector in (0..vectors).map(|index| (path, index)) {
             let gsi;
             (gsis, gsi) = gsis.allocate(FIRST_MSI_GSI..=LAST_MSI_GSI, vector)?;
             let interrupt = EventFd::new(EFD_NONBLOCK)?;
@@ -90,7 +107,7 @@ impl PciHost {
         self.bus = bus;
         self.gsis = gsis;
         self.interrupts.extend(interrupts);
-        Ok((devfn, signals))
+        Ok((path, signals))
     }
 
     /// Has writes to `target` signal `doorbell`, from the next time the guest writes to the
@@ -109,33 +126,43 @@ impl PciHost {
     }
 
     /// Writes configuration registers. `vm` follows the change by the time this returns.
-    pub(crate) fn write_config(&mut self, vm: &KvmVm, bdf: Bdf, offset: u16, data: &[u8]) {
-        self.bus.write_config(bdf, offset, data);
+    ///
+    /// Returns the function that this reset, if any, whose device the caller has to reset too.
+    #[must_use]
+    pub(crate) fn write_config(
+        &mut self,
+        vm: &KvmVm,
+        bdf: Bdf,
+        offset: u16,
+        data: &[u8],
+    ) -> Option<FunctionPath> {
+        let reset = self.bus.write_config(bdf, offset, data);
         self.update_routes(vm);
         self.update_doorbells(vm);
+        reset
     }
 
     /// Returns what the bridge passes an access to `addr` on to, if anything.
     pub(crate) fn decode_memory(&self, addr: Gpa) -> Option<BarTarget> {
-        let (devfn, bar, offset) = self.bus.decode_memory(&self.mmio32, addr)?;
-        Some(BarTarget { devfn, bar, offset })
+        let (path, bar, offset) = self.bus.decode_memory(&self.mmio32, addr)?;
+        Some(BarTarget { path, bar, offset })
     }
 
     /// Reads the MSI-X structures, if `target` is part of them. Returns whether it is.
     pub(crate) fn read_msix(&self, target: BarTarget, data: &mut [u8]) -> bool {
-        let BarTarget { devfn, bar, offset } = target;
-        self.bus.function(devfn).is_some_and(|function| {
-            function.read_msix(bar, offset, data, |vector| self.is_pending((devfn, vector)))
+        let BarTarget { path, bar, offset } = target;
+        self.bus.function(path).is_some_and(|function| {
+            function.read_msix(bar, offset, data, |vector| self.is_pending((path, vector)))
         })
     }
 
     /// Writes the MSI-X structures, if `target` is part of them. Returns whether it is. `vm`
     /// follows the change by the time this returns.
     pub(crate) fn write_msix(&mut self, vm: &KvmVm, target: BarTarget, data: &[u8]) -> bool {
-        let BarTarget { devfn, bar, offset } = target;
+        let BarTarget { path, bar, offset } = target;
         let written = self
             .bus
-            .function_mut(devfn)
+            .function_mut(path)
             .is_some_and(|function| function.write_msix(bar, offset, data));
         if written {
             self.update_routes(vm);
@@ -156,14 +183,7 @@ impl PciHost {
 
     /// Returns the MSIs that KVM should send right now.
     fn wanted_msis(&self) -> BTreeMap<Gsi, MsiMessage> {
-        let deliverable: BTreeMap<Vector, MsiMessage> = self
-            .bus
-            .functions()
-            .flat_map(|(devfn, function)| {
-                let msis = function.deliverable_msis();
-                msis.map(move |(index, message)| ((devfn, index), message))
-            })
-            .collect();
+        let deliverable: BTreeMap<Vector, MsiMessage> = self.bus.deliverable_msis().collect();
         self.gsis
             .records()
             .filter_map(|(gsi, vector)| Some((gsi, *deliverable.get(vector)?)))
@@ -208,8 +228,8 @@ impl PciHost {
             .doorbells
             .keys()
             .filter_map(|&target| {
-                let BarTarget { devfn, bar, offset } = target;
-                let addr = self.bus.locate(&self.mmio32, devfn, bar, offset)?;
+                let BarTarget { path, bar, offset } = target;
+                let addr = self.bus.locate(&self.mmio32, path, bar, offset)?;
                 Some((addr, target))
             })
             .collect();
@@ -248,10 +268,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use pci::{Bar, BarIndex, BarWidth, ClassCode, DeviceId, Ecam, Function, MsixLayout};
-    use primitive::{Bdf, DevFn, GpaRange, Pow2, VcpuId};
+    use primitive::{Bdf, FunctionPath, GpaRange, Pow2, VcpuId};
     use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-    use super::{BarTarget, PciHost};
+    use super::{BarTarget, PciHost, Placement};
     use crate::kvm::{KvmContext, KvmVcpu, KvmVm, VcpuExit, setup_real_mode_vcpu};
 
     const BAR: u64 = 0xc010_0000;
@@ -280,6 +300,14 @@ mod tests {
         Function::new(id, class).with_bar(bar).with_msix(layout)
     }
 
+    /// Returns where the guest finds a function on the root bus.
+    fn bdf(path: FunctionPath) -> Bdf {
+        Bdf {
+            bus: 0,
+            devfn: path.devfn(),
+        }
+    }
+
     fn empty_host() -> PciHost {
         let ecam = Ecam::new(0xe000_0000.into(), 0).unwrap();
         let mmio32 = GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap();
@@ -292,7 +320,7 @@ mod tests {
         vm: KvmVm,
         vcpu: KvmVcpu,
         host: PciHost,
-        devfn: DevFn,
+        bdf: Bdf,
         signals: Vec<EventFd>,
     }
 
@@ -306,12 +334,12 @@ mod tests {
             vcpu.set_lapic(&lapic).unwrap();
 
             let mut host = empty_host();
-            let (devfn, signals) = host.add_function(function()).unwrap();
+            let (path, signals) = host.add_function(function(), Placement::RootBus).unwrap();
             let mut fixture = Self {
                 vm,
                 vcpu,
                 host,
-                devfn,
+                bdf: bdf(path),
                 signals,
             };
             fixture.write_config(0x10, &(BAR as u32).to_le_bytes());
@@ -321,11 +349,8 @@ mod tests {
         }
 
         fn write_config(&mut self, offset: u16, data: &[u8]) {
-            let bdf = Bdf {
-                bus: 0,
-                devfn: self.devfn,
-            };
-            self.host.write_config(&self.vm, bdf, offset, data);
+            let reset = self.host.write_config(&self.vm, self.bdf, offset, data);
+            assert_eq!(reset, None);
         }
 
         fn write_memory(&mut self, offset: u64, data: u32) {
@@ -470,15 +495,15 @@ mod tests {
 
         let mut host = empty_host();
         let mut add = || {
-            let (devfn, _signals) = host.add_function(function()).unwrap();
+            let (path, _signals) = host.add_function(function(), Placement::RootBus).unwrap();
             let target = BarTarget {
-                devfn,
+                path,
                 bar: BarIndex::new(0).unwrap(),
                 offset: DOORBELL,
             };
             let doorbell = EventFd::new(EFD_NONBLOCK).unwrap();
             host.add_doorbell(target, doorbell.try_clone().unwrap());
-            (Bdf { bus: 0, devfn }, doorbell)
+            (bdf(path), doorbell)
         };
         let (first, first_doorbell) = add();
         let (second, second_doorbell) = add();
@@ -487,20 +512,20 @@ mod tests {
 
         // Both are at the same address, where the first one answers.
         for bdf in [second, first] {
-            host.write_config(&vm, bdf, 0x10, &(BAR as u32).to_le_bytes());
-            host.write_config(&vm, bdf, 0x04, &[0b010]);
+            let _ = host.write_config(&vm, bdf, 0x10, &(BAR as u32).to_le_bytes());
+            let _ = host.write_config(&vm, bdf, 0x04, &[0b010]);
         }
         assert_eq!(next_exit(&mut vcpu), REGISTER);
         assert_eq!(first_doorbell.read().unwrap(), 1);
         assert!(second_doorbell.read().is_err());
 
         // Without the first one there, it is up to the second.
-        host.write_config(&vm, first, 0x10, &(BAR as u32 + 0x1000).to_le_bytes());
+        let _ = host.write_config(&vm, first, 0x10, &(BAR as u32 + 0x1000).to_le_bytes());
         assert_eq!(next_exit(&mut vcpu), REGISTER);
         assert_eq!(second_doorbell.read().unwrap(), 1);
         assert!(first_doorbell.read().is_err());
 
-        host.write_config(&vm, second, 0x04, &[0]);
+        let _ = host.write_config(&vm, second, 0x04, &[0]);
         assert_eq!(next_exit(&mut vcpu), DOORBELL);
         assert!(second_doorbell.read().is_err());
     }

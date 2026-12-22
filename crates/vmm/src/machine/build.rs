@@ -10,7 +10,7 @@ use memory::{
     ViewSnapshot,
 };
 use pci::Ecam;
-use primitive::{DevFn, GpaRange, MemslotId, VcpuId};
+use primitive::{FunctionPath, GpaRange, MemslotId, VcpuId};
 use virtio::{BlockBackend, Transport};
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -22,7 +22,7 @@ use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
 use crate::arch::x86_64::pvh::{self, BootError};
 use crate::devices::Devices;
 use crate::devices::block::BlockDevice;
-use crate::devices::pci::{AddFunctionError, BarTarget, PciHost};
+use crate::devices::pci::{AddFunctionError, BarTarget, PciHost, Placement};
 use crate::devices::serial::{COM1_GSI, SerialPort};
 use crate::host::HostCapabilities;
 use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};
@@ -87,10 +87,10 @@ fn gpa_limit(map: &MemoryMap) -> u64 {
         .unwrap_or(0)
 }
 
-/// Places the PCI host bridge, with no bus but bus 0.
-fn pci_windows() -> PciHostWindows {
+/// Places the PCI host bridge, with bus 0 and one bus for each root port.
+fn pci_windows(ports: u8) -> PciHostWindows {
     PciHostWindows {
-        ecam: Ecam::new(PCI_ECAM_START, 0).expect("the ECAM window is aligned for 256 buses"),
+        ecam: Ecam::new(PCI_ECAM_START, ports).expect("the ECAM window is aligned for 256 buses"),
         mmio32: GpaRange::from_start_len(PCI_MMIO32_START, PCI_MMIO32_SIZE)
             .expect("PCI BAR window valid"),
     }
@@ -109,7 +109,7 @@ pub(crate) fn build_pvh_machine(
 ) -> Result<Machine, BuildError> {
     // Validate RAM layout and ACPI/vCPU count before allocating host memory or opening a KVM VM.
     let map = plan_guest_ram(spec.mem_size(), caps.page_size)?;
-    let pci = pci_windows();
+    let pci = pci_windows(spec.root_ports());
     let tables = acpi::build_acpi_tables(spec.vcpu_count(), &pci)?;
 
     let backends = spec
@@ -197,7 +197,13 @@ pub(crate) fn build_pvh_machine(
     let irq_evt = EventFd::new(EFD_NONBLOCK).map_err(BuildError::EventFd)?;
     vm.register_irqfd(&irq_evt, COM1_GSI)?;
     let mut pci_host = PciHost::new(pci.ecam, pci.mmio32);
-    let (disks, workers) = add_disks(&mut pci_host, backends, &map, &host_mem)?;
+    let (disks, workers) = add_disks(
+        &mut pci_host,
+        backends,
+        spec.disk_placement(),
+        &map,
+        &host_mem,
+    )?;
     let devices = Devices {
         serial: SerialPort::new(irq_evt, console),
         pci: pci_host,
@@ -217,9 +223,10 @@ pub(crate) fn build_pvh_machine(
 fn add_disks(
     pci: &mut PciHost,
     backends: Vec<BlockBackend>,
+    placement: Placement,
     map: &MemoryMap,
     host_mem: &HostMemory,
-) -> Result<(BTreeMap<DevFn, BlockDevice>, Vec<Worker>), BuildError> {
+) -> Result<(BTreeMap<FunctionPath, BlockDevice>, Vec<Worker>), BuildError> {
     if backends.is_empty() {
         return Ok(Default::default());
     }
@@ -240,15 +247,15 @@ fn add_disks(
     let mut workers = Vec::new();
     for backend in backends {
         let transport = Transport::new(backend.description());
-        let (devfn, interrupts) = pci.add_function(transport.pci_function())?;
+        let (path, interrupts) = pci.add_function(transport.pci_function(), placement)?;
         let (handle, worker) =
-            worker::new_worker(devfn, Arc::clone(&domain)).map_err(BuildError::EventFd)?;
+            worker::new_worker(path, Arc::clone(&domain)).map_err(BuildError::EventFd)?;
         let (bar, offset) = Transport::doorbell(0);
         let doorbell = handle.doorbell().try_clone().map_err(BuildError::EventFd)?;
-        pci.add_doorbell(BarTarget { devfn, bar, offset }, doorbell);
+        pci.add_doorbell(BarTarget { path, bar, offset }, doorbell);
         let memory = Arc::clone(&memory);
-        let disk = BlockDevice::new(devfn, transport, backend, interrupts, memory, handle);
-        disks.insert(devfn, disk);
+        let disk = BlockDevice::new(path, transport, backend, interrupts, memory, handle);
+        disks.insert(path, disk);
         workers.push(worker);
     }
     Ok((disks, workers))

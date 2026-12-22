@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 
 use logger::warn;
 use memory::{QsbrDomain, QsbrReader};
-use primitive::DevFn;
+use primitive::FunctionPath;
 use rustix::event::{self, PollFd, PollFlags};
 use rustix::io::Errno;
 use tokio::sync::mpsc as reports;
@@ -37,23 +37,23 @@ enum Command {
 pub(crate) enum WorkerReport {
     /// The driver broke the rules, so the worker does nothing until the device is reset.
     Failed {
-        device: DevFn,
+        device: FunctionPath,
         error: DeviceError,
     },
     /// The worker no longer uses guest memory, as the reset asked for.
     Returned {
-        device: DevFn,
+        device: FunctionPath,
         backend: BlockBackend,
     },
     Exited {
-        device: DevFn,
+        device: FunctionPath,
         panicked: bool,
     },
 }
 
 impl WorkerReport {
     /// Returns the device whose worker this is from.
-    pub(crate) fn device(&self) -> DevFn {
+    pub(crate) fn device(&self) -> FunctionPath {
         match *self {
             Self::Failed { device, .. }
             | Self::Returned { device, .. }
@@ -103,7 +103,7 @@ impl WorkerHandle {
 
 /// A worker whose thread has not been spawned yet.
 pub(crate) struct Worker {
-    device: DevFn,
+    device: FunctionPath,
     commands: mpsc::Receiver<Command>,
     wake: EventFd,
     doorbell: EventFd,
@@ -112,7 +112,7 @@ pub(crate) struct Worker {
 
 /// Creates the worker for `device`, which needs one of the reader slots of `domain`.
 pub(crate) fn new_worker(
-    device: DevFn,
+    device: FunctionPath,
     domain: Arc<QsbrDomain>,
 ) -> io::Result<(WorkerHandle, Worker)> {
     let (sender, receiver) = mpsc::channel();
@@ -135,7 +135,7 @@ pub(crate) fn new_worker(
 
 /// Reports the exit of the thread, however it ends.
 struct ExitedGuard {
-    device: DevFn,
+    device: FunctionPath,
     reports: reports::Sender<WorkerReport>,
 }
 
@@ -149,7 +149,7 @@ impl Drop for ExitedGuard {
 }
 
 impl Worker {
-    pub(crate) fn device(&self) -> DevFn {
+    pub(crate) fn device(&self) -> FunctionPath {
         self.device
     }
 
@@ -158,7 +158,7 @@ impl Worker {
         reports: reports::Sender<WorkerReport>,
     ) -> io::Result<JoinHandle<()>> {
         thread::Builder::new()
-            .name(format!("disk-{:02x}", self.device.raw()))
+            .name(format!("disk-{}", self.device))
             .spawn(move || {
                 // Dropped last, when nothing here refers to guest memory anymore.
                 let _exited = ExitedGuard {
@@ -231,7 +231,7 @@ impl Worker {
             }
             Command::Exit => {
                 if let Err(error) = backend.flush() {
-                    warn!("Failed to flush the disk at {:?}: {error}", self.device);
+                    warn!("Failed to flush the disk at {}: {error}", self.device);
                 }
                 ControlFlow::Break(())
             }

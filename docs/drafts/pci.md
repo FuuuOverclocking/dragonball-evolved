@@ -1,6 +1,6 @@
 # PCI: BAR 重编址与 MSI-X 中断路由 (草案)
 
-> 状态: 草案. 拆分自原 `docs/drafts/crates.md` (切面 1, 2), 参考 PCIe 7.1, Linux KVM ABI 与 QEMU, Cloud Hypervisor, Firecracker 源码. §1-§4 与 §6 已实现; §5 中根端口的部分尚未实现.
+> 状态: 草案. 拆分自原 `docs/drafts/crates.md` (切面 1, 2), 参考 PCIe 7.1, Linux KVM ABI 与 QEMU, Cloud Hypervisor, Firecracker 源码. §1-§6 已实现, §5 中的直通与热插拔除外.
 >
 > 前置: `threading.md` (快慢路径与 Effect 上报).
 
@@ -13,8 +13,10 @@ crates/pci/src/                      # 纯状态, 不碰 KVM
 ├── config.rs     # Type 0 头, BAR 寄存器, 能力链表
 ├── bar.rs        # Bar: 编号, 位宽, 大小
 ├── msix.rs       # MsixLayout, 表与 PBA 的解码
+├── express.rs    # PCI Express 能力, 内容由 function 所在位置决定
 ├── function.rs   # Function = 配置空间 + BAR + MSI-X
-└── root_bus.rs   # RootBus: 总线 0 上的 function
+├── root_port.rs  # RootPort: Type 1 头, 总线号, 内存窗口, 及其后的一个设备
+└── root_bus.rs   # RootBus: 总线 0 上的 function 与根端口; 按总线号和地址路由
 
 crates/vmm/src/devices/
 ├── msi_routes.rs # MsiRoutes::plan (纯函数)
@@ -26,9 +28,9 @@ crates/vmm/src/devices/
 
 写配置寄存器只改字节, 不返回 "这次影响了什么". 需要知道结果的地方直接按当前寄存器计算:
 
-- `Function::decode_memory(window, addr)`: 地址落在哪个 BAR 的哪个偏移.
-- BAR 生效的条件是 `MSE` 为 1, 且整个区间落在主桥的 32 位 MMIO 窗口内. 这一个条件同时排除了探测大小 (全 1), 未分配 (0), 64 位地址只写了一半, 以及与 RAM 或 ECAM 重叠.
-- guest 把两个 BAR 设到重叠的地址时, 编号最小的 function 应答.
+- `RootBus::decode_memory(window, addr)`: 地址落在哪个 function 的哪个 BAR 的哪个偏移.
+- BAR 生效的条件是 `MSE` 为 1, 且整个区间落在主桥的 32 位 MMIO 窗口内; 在根端口之后时, 还要落在端口的一个窗口内 (§5.3). 这一个条件同时排除了探测大小 (全 1), 未分配 (0), 64 位地址只写了一半, 以及与 RAM 或 ECAM 重叠.
+- guest 把两个 BAR 设到重叠的地址时, 编号最小的应答. 根端口之后的设备按端口的编号算.
 
 **门铃** (`KVM_IOEVENTFD`) 用同样的做法. 每次写配置空间之后:
 
@@ -39,7 +41,7 @@ crates/vmm/src/devices/
 
 ## 3. MSI-X: 投影, 求差, 执行
 
-一个向量可以投递, 当且仅当 MSI-X 已启用, 功能屏蔽位与向量屏蔽位都为 0, 且 Bus Master Enable 为 1 (`Function::deliverable_msis`). 每次写配置空间或 MSI-X 表之后:
+一个向量可以投递, 当且仅当 MSI-X 已启用, 功能屏蔽位与向量屏蔽位都为 0, 且自己与上级端口的 Bus Master Enable 都为 1 (`RootBus::deliverable_msis`). 每次写配置空间或 MSI-X 表之后:
 
 ```text
 deliverable_msis (所有 function) -> 应有的 {GSI: 消息}
@@ -71,6 +73,9 @@ MsiRoutes::plan(应有的) -> MsiPlan { unbind, set_messages, bind }
 | `locate` 与 `decode_memory` 互逆, 包括 BAR 重叠与部分越界时 | 性质测试 (`root_bus.rs`) |
 | 门铃的 `plan` 恰好得到应有的集合, 过程中同一地址不会有两个 | 性质测试 (`doorbells.rs`) |
 | 门铃随 BAR 移动, 重叠时编号小的应答, 关闭 `MSE` 后回到慢路径 | KVM 测试 (`devices/pci.rs`) |
+| 每条总线归第一个声明它的端口, 总线 0 不归任何端口, 总线号重复, 倒置或为 0 时也成立 | Kani (`root_port.rs`) |
+| 关闭的窗口不放行任何地址 | Kani (`root_port.rs`) |
+| Linux 7.4 能使用端口之后的磁盘, 移除磁盘或整个端口再 `rescan` 后磁盘仍可用 | 真实启动 (`vmm_main.rs`) |
 | 屏蔽期间的多次信号在解除屏蔽后只投递一次 | KVM 测试 (`devices/pci.rs`) |
 | 设置 MSI 路由后 IOAPIC 的中断仍能送达 | KVM 测试 (`kvm/vm.rs`) |
 
@@ -111,7 +116,15 @@ BAR 生效需要同时满足:
 - 路径上每个桥的 `MSE` 为 1, 没有处于 Secondary Bus Reset;
 - 地址落在每个桥的内存窗口内. 桥有两个内存窗口: 32 位不可预取窗口, 以及可以是 64 位的可预取窗口.
 
-`Function::decode_memory` 只看设备自己和一个窗口, 有了根端口后需要再与每级桥的状态求交. 所以写桥的寄存器也可能改变下游设备的 ioeventfd 与 memslot. 同理, 设备能否发起 DMA 与 MSI 取决于自己和每个上级桥的 Bus Master Enable.
+所以写桥的寄存器也可能改变下游设备的门铃与中断, 每次写配置空间后都从整棵树重新投影. 同理, 设备能否发送 MSI 取决于自己和上级端口的 Bus Master Enable.
+
+### 5.4 已实现的根端口 (2026-12-22)
+
+- **每个端口之后恰好有一个设备**, 链路始终为 up. 空端口留到热插拔时再加.
+- **身份**: `primitive::FunctionPath`, 即 §5.2 的路径, 目前最多经过一个端口. Worker, 中断与门铃都以它为键.
+- **Secondary Bus Reset**: 该位从 0 变 1 时, 设备的配置寄存器与 MSI-X 表恢复初值, `RootBus::write_config` 返回该设备的路径, 外壳据此复位 virtio 设备 (与驱动写 0 走同一条异步流程). 该位保持为 1 期间, 设备不应答.
+- **PCIe 能力由位置决定**: 总线 0 上为 RCiEP, 端口之后为 Endpoint. 链路固定报告 2.5 GT/s x1, 直通时再按真实设备填写.
+- **未提供**: I/O 窗口, 插槽寄存器, AER, 电源管理能力 (设备始终处于 D0), FLR.
 
 ## 6. 配置访问只用 ECAM (2026-12-21)
 

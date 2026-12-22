@@ -274,9 +274,11 @@ mod tests {
     use std::collections::BTreeSet;
     use std::ops::ControlFlow;
     use std::time::{Duration, Instant};
+    use std::{env, fs, process};
 
     use api::ApiErrorKind;
     use api::boot::BootConfig;
+    use api::disk::DiskConfig;
     use api::instance_info::VmState;
     use tokio::sync::watch;
     use tokio::time;
@@ -291,32 +293,47 @@ mod tests {
     };
     use crate::machine::{self, MachineSpec, MachineSpecDraft, RunningMachine};
     use crate::pause_waiters::{PAUSE_TIMEOUT, PauseWaiters};
+    use crate::root_disk;
 
     const GUEST_MEMORY_MIB: u32 = 256;
 
-    /// Boots the guest kernel and drives it to exit through the real loop.
+    /// Boots the guest kernel without a disk, which ends in a panic and a reboot.
     fn run_kernel(
         cpus: u32,
         pre_stop: Option<HostSignal>,
     ) -> Option<(ExitFacts, Vec<u8>, Duration)> {
-        let kernel = pvh::tests::guest_kernel()?;
+        let spec = spec(cpus, "", vec![])?;
+        Some(run_machine(&spec, pre_stop))
+    }
 
-        let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
-        let host = HostCapabilities::probe();
+    /// Describes a machine with the guest kernel, if there is one. `params` are for the kernel.
+    fn spec(cpus: u32, params: &str, disks: Vec<DiskConfig>) -> Option<MachineSpec> {
         let draft = MachineSpecDraft {
             cpus: Some(cpus),
             memory_mib: Some(GUEST_MEMORY_MIB),
             boot: Some(BootConfig {
-                kernel,
-                cmdline: Some("console=ttyS0 reboot=k panic=-1".into()),
+                kernel: pvh::tests::guest_kernel()?,
+                cmdline: Some(format!("console=ttyS0 reboot=k panic=-1 {params}")),
                 initrd: None,
             }),
+            disks,
             ..Default::default()
         };
-        let spec = MachineSpec::from_draft(&draft, &host).unwrap();
+        let host = HostCapabilities::probe();
+        Some(MachineSpec::from_draft(&draft, &host).unwrap())
+    }
+
+    /// Builds the machine and drives it to exit through the real loop. Returns why it exited, its
+    /// console output and how long it ran.
+    fn run_machine(
+        spec: &MachineSpec,
+        pre_stop: Option<HostSignal>,
+    ) -> (ExitFacts, Vec<u8>, Duration) {
+        let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
+        let host = HostCapabilities::probe();
         let console = CaptureConsole::default();
         let machine =
-            machine::build_pvh_machine(&ctx, &host, &spec, Box::new(console.clone())).unwrap();
+            machine::build_pvh_machine(&ctx, &host, spec, Box::new(console.clone())).unwrap();
         let signal = KickSignal::install().unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -355,7 +372,7 @@ mod tests {
             .await
             .expect("machine did not converge within 30s")
         });
-        Some((facts, console.contents(), start.elapsed()))
+        (facts, console.contents(), start.elapsed())
     }
 
     /// With a vCPU that never parks, only the time limit gets the client an answer.
@@ -477,5 +494,45 @@ mod tests {
         );
         assert!(facts.faults.is_empty());
         assert_eq!(lifecycle::derive_exit_code(&facts), 0);
+    }
+
+    #[test]
+    fn disks_behind_ports_work_and_can_be_removed_and_found_again() {
+        const SECOND: &str = "this is the second disk";
+
+        let dir = env::temp_dir().join(format!("dbe-ports-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let content = root_disk::pattern(1 << 20);
+        let root = root_disk::create(&dir, &content, &["rescan"]);
+        let second = dir.join("second");
+        let mut text = format!("{SECOND}\n").into_bytes();
+        text.resize(1 << 20, 0);
+        fs::write(&second, text).unwrap();
+        let disk = |id: &str, path, root: bool| DiskConfig {
+            id: id.into(),
+            path,
+            read_only: !root,
+            root,
+        };
+        let disks = vec![disk("root", root, true), disk("second", second, false)];
+        let Some(spec) = spec(2, "quiet", disks) else {
+            return;
+        };
+        let (facts, output, _) = run_machine(&spec.with_disks_behind_ports(), None);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let console = String::from_utf8_lossy(&output);
+        for when in [
+            "at boot",
+            "after its function was removed",
+            "after its port was removed",
+        ] {
+            let line = format!("init: second disk {when}: {SECOND}");
+            assert!(console.contains(&line), "missing {line:?}:\n{console}");
+        }
+        let line = format!("init: read {0}, wrote {0}, fsync 0", content.len());
+        assert!(console.contains(&line), "missing {line:?}:\n{console}");
+        assert_eq!(facts.guest_events, BTreeSet::from([GuestExitEvent::Reset]));
+        assert!(facts.faults.is_empty(), "{:?}", facts.faults);
     }
 }

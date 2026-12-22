@@ -1,0 +1,70 @@
+/*
+ * The only program on the root disk of a test guest: copies /from-host to /from-guest, reports on
+ * the console how that went, and reboots.
+ *
+ * Empty files on the disk ask for more:
+ *   /rescan  first removes the second disk and finds it again
+ *   /spin    writes to the disk forever instead of rebooting
+ */
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <termios.h>
+#include <unistd.h>
+
+static char buffer[4 << 20];
+
+/* Writes "1" to a file of sysfs. */
+static void put(const char *path) {
+    int fd = open(path, O_WRONLY);
+    if (write(fd, "1", 1) != 1)
+        printf("init: cannot write to %s\n", path);
+    close(fd);
+}
+
+/* Prints the start of the second disk, which holds a line of text. */
+static void check_second_disk(const char *when) {
+    char line[32] = "";
+    int fd = open("/dev/vdb", O_RDONLY);
+    if (read(fd, line, sizeof(line) - 1) < 0)
+        strcpy(line, "nothing\n");
+    close(fd);
+    printf("init: second disk %s: %s", when, line);
+}
+
+int main(void) {
+    mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
+    int console = open("/dev/console", O_WRONLY);
+    dup2(console, 1);
+    if (access("/rescan", F_OK) == 0) {
+        mount("sysfs", "/sys", "sysfs", 0, 0);
+        check_second_disk("at boot");
+        put("/sys/block/vdb/device/../remove");
+        put("/sys/bus/pci/rescan");
+        check_second_disk("after its function was removed");
+        put("/sys/block/vdb/device/../../remove");
+        put("/sys/bus/pci/rescan");
+        check_second_disk("after its port was removed");
+    }
+    int in = open("/from-host", O_RDONLY);
+    ssize_t len = read(in, buffer, sizeof(buffer));
+    int out = open("/from-guest", O_WRONLY | O_CREAT, 0644);
+    ssize_t written = write(out, buffer, len);
+    int synced = fsync(out);
+    sync();
+    printf("init: read %zd, wrote %zd, fsync %d\n", len, written, synced);
+    fflush(stdout);
+    tcdrain(1);
+    if (access("/spin", F_OK) == 0) {
+        printf("init: writing until stopped\n");
+        fflush(stdout);
+        for (;;) {
+            pwrite(out, buffer, len, 0);
+            fsync(out);
+        }
+    }
+    reboot(RB_AUTOBOOT);
+    return 0;
+}

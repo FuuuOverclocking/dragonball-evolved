@@ -6,7 +6,8 @@ use crate::registers::Registers;
 /// Size of the configuration space of a PCI Express function.
 const CONFIG_SPACE_SIZE: usize = 4096;
 
-// Registers of the type 0 header (PCI Express Base Specification 7.5.1.1 and 7.5.1.2).
+// Registers that all functions have, and the BARs of those with a type 0 header (PCI Express Base
+// Specification 7.5.1.1 and 7.5.1.2).
 const VENDOR_ID: usize = 0x00;
 const DEVICE_ID: usize = 0x02;
 const COMMAND: usize = 0x04;
@@ -42,7 +43,7 @@ pub struct ClassCode {
     pub interface: u8,
 }
 
-/// Configuration registers of one function with a type 0 header.
+/// Configuration registers of one function. It has a type 0 header, unless more is defined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfigSpace {
     registers: Registers,
@@ -122,9 +123,24 @@ impl ConfigSpace {
         offset
     }
 
+    /// Defines another register, like [`Registers::define`].
+    pub(crate) fn define<const N: usize>(
+        &mut self,
+        offset: usize,
+        value: [u8; N],
+        writable: [u8; N],
+    ) {
+        self.registers.define(offset, value, writable);
+    }
+
+    /// Returns the register at `offset`.
+    pub(crate) fn get<const N: usize>(&self, offset: usize) -> [u8; N] {
+        self.registers.get(offset)
+    }
+
     /// Returns the 16-bit register at `offset`.
     pub(crate) fn get_u16(&self, offset: usize) -> u16 {
-        u16::from_le_bytes(self.registers.get(offset))
+        u16::from_le_bytes(self.get(offset))
     }
 
     /// Whether the function answers at the addresses in its BARs.

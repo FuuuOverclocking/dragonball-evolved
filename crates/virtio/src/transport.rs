@@ -364,7 +364,9 @@ impl Transport {
         chosen & !self.device.features == 0 && chosen & FEATURE_VERSION_1 != 0
     }
 
-    fn reset(&mut self) -> Option<Effect> {
+    /// Resets the device, as the driver does by writing 0 to its status. The driver can do
+    /// nothing with it before [`Self::finish_reset`], which is part of this if it was not in use.
+    pub fn reset(&mut self) -> Option<Effect> {
         match self.phase {
             Phase::Setup => {
                 self.finish_reset();

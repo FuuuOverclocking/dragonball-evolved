@@ -2,6 +2,7 @@ use primitive::{Gpa, GpaRange, MsiMessage};
 
 use crate::bar::{Bar, BarIndex};
 use crate::config::{ClassCode, ConfigSpace, DeviceId};
+use crate::express::{self, Role};
 use crate::msix::{self, Msix, MsixLayout, MsixRegister};
 
 /// Capability ID for what only a vendor defines.
@@ -10,8 +11,8 @@ const VENDOR_SPECIFIC_CAPABILITY: u8 = 0x09;
 /// A PCI function with a type 0 header: what every such device has in common.
 ///
 /// The guest configures it through [`Self::write_config`] and [`Self::write_msix`]. What follows
-/// from the configuration is not reported write by write, but can be asked for at any time:
-/// [`Self::decode_memory`] and [`Self::deliverable_msis`] are functions of the current registers.
+/// from the configuration is not reported write by write. It is a function of the current registers
+/// here and in the port above, so [`RootBus`](crate::RootBus) has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     config: ConfigSpace,
@@ -78,6 +79,14 @@ impl Function {
         self
     }
 
+    /// Tells the guest what the function is within the PCI Express topology.
+    pub(crate) fn with_role(mut self, role: Role) -> Self {
+        let (body, writable) = express::capability(role);
+        self.config
+            .add_capability(express::CAPABILITY_ID, body, writable);
+        self
+    }
+
     /// Returns the number of MSI-X vectors.
     pub fn msix_vectors(&self) -> u16 {
         self.msix
@@ -97,30 +106,39 @@ impl Function {
 
     /// Returns the BAR and the offset in it at which the function answers for `addr`, if it does.
     ///
-    /// A BAR counts only while it lies entirely in `window`, the addresses the bridge above passes
-    /// on. That leaves out a BAR which has no address yet, or which the guest is sizing.
-    pub fn decode_memory(&self, window: &GpaRange, addr: Gpa) -> Option<(BarIndex, u64)> {
+    /// A BAR counts only if `is_passed` on by the bridges above from its start to its end. That
+    /// leaves out a BAR which has no address yet, or which the guest is sizing.
+    pub(crate) fn decode_memory(
+        &self,
+        is_passed: impl Fn(&GpaRange) -> bool,
+        addr: Gpa,
+    ) -> Option<(BarIndex, u64)> {
         self.bars.iter().find_map(|&bar| {
-            let range = self.bar_range(window, bar)?;
+            let range = self.bar_range(&is_passed, bar)?;
             range
                 .contains(addr)
                 .then(|| (bar.index(), addr.raw() - range.start().raw()))
         })
     }
 
-    /// Returns the address of `offset` in the BAR at `index`, if the guest has put it in `window`.
-    /// Another BAR may be at the same address.
-    pub(crate) fn locate(&self, window: &GpaRange, index: BarIndex, offset: u64) -> Option<Gpa> {
+    /// Returns the address of `offset` in the BAR at `index`, if it counts, as for
+    /// [`Self::decode_memory`]. Another BAR may be at the same address.
+    pub(crate) fn locate(
+        &self,
+        is_passed: impl Fn(&GpaRange) -> bool,
+        index: BarIndex,
+        offset: u64,
+    ) -> Option<Gpa> {
         let bar = self.bars.iter().find(|bar| bar.index() == index)?;
-        let range = self.bar_range(window, *bar)?;
+        let range = self.bar_range(is_passed, *bar)?;
         let addr = range.start().raw().checked_add(offset)?.into();
         range.contains(addr).then_some(addr)
     }
 
     /// Returns the addresses at which `bar` answers, if it does.
-    fn bar_range(&self, window: &GpaRange, bar: Bar) -> Option<GpaRange> {
+    fn bar_range(&self, is_passed: impl Fn(&GpaRange) -> bool, bar: Bar) -> Option<GpaRange> {
         let range = GpaRange::from_start_len(self.config.bar_address(bar), bar.size().get())?;
-        (self.config.memory_enabled() && window.contains_range(&range)).then_some(range)
+        (self.config.memory_enabled() && is_passed(&range)).then_some(range)
     }
 
     /// Reads the MSI-X structures, if that is what is at `offset` of `bar`. Returns whether it is.
@@ -161,7 +179,7 @@ impl Function {
     /// Returns the vectors the function may send right now, with their messages.
     ///
     /// An MSI is a memory write, so without bus mastering there are none.
-    pub fn deliverable_msis(&self) -> impl Iterator<Item = (u16, MsiMessage)> {
+    pub(crate) fn deliverable_msis(&self) -> impl Iterator<Item = (u16, MsiMessage)> {
         self.msix
             .iter()
             .filter(|_| self.config.bus_master())
@@ -243,8 +261,9 @@ mod tests {
     #[test]
     fn a_bar_answers_only_when_enabled_and_inside_the_window() {
         let mut function = with_bar(BarWidth::Bits64, 0x4000);
-        let decode =
-            |function: &Function, addr: u64| function.decode_memory(&window(), addr.into());
+        let decode = |function: &Function, addr: u64| {
+            function.decode_memory(|range| window().contains_range(range), addr.into())
+        };
 
         function.write_config(BAR0, &0xc000_8000_u32.to_le_bytes());
         assert_eq!(decode(&function, 0xc000_8010), None);

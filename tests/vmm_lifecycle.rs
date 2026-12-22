@@ -12,10 +12,15 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal};
 use serde_json::{Value, json};
 
+mod root_disk;
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Command line that keeps a guest without a root disk running after its mount panic.
 const IDLE_CMDLINE: &str = "console=ttyS0 panic=0";
+
+/// Command line that keeps kernel messages out of what the program on the root disk prints.
+const QUIET_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 quiet";
 
 /// Reports that the calling test cannot run here, or fails it if `DBE_NO_SKIP` is set, as
 /// `make check` does.
@@ -311,94 +316,14 @@ fn linux_enumerates_the_pci_bus() {
     vmm.wait_for_console("pci 0000:00:00.0: [1b36:0008]");
 }
 
-/// Runs as the only program on the root disk: copies a file, and reports how that went on the
-/// console before it reboots.
-const INIT_SOURCE: &str = r#"
-#include <fcntl.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/mount.h>
-#include <sys/reboot.h>
-#include <termios.h>
-#include <unistd.h>
-
-static char buffer[4 << 20];
-
-int main(void) {
-    mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
-    int console = open("/dev/console", O_WRONLY);
-    dup2(console, 1);
-    int in = open("/from-host", O_RDONLY);
-    ssize_t len = read(in, buffer, sizeof(buffer));
-    int out = open("/from-guest", O_WRONLY | O_CREAT, 0644);
-    ssize_t written = write(out, buffer, len);
-    int synced = fsync(out);
-    sync();
-    printf("init: read %zd, wrote %zd, fsync %d\n", len, written, synced);
-    fflush(stdout);
-    tcdrain(1);
-    if (access("/spin", F_OK) == 0) {
-        printf("init: writing until stopped\n");
-        fflush(stdout);
-        for (;;) {
-            pwrite(out, buffer, len, 0);
-            fsync(out);
-        }
-    }
-    reboot(RB_AUTOBOOT);
-    return 0;
-}
-"#;
-
-/// Runs a host tool that the calling test cannot do without.
-fn run(command: &mut Command) -> Vec<u8> {
-    let output = command
-        .output()
-        .unwrap_or_else(|error| panic!("{command:?}: {error}"));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{command:?}: {stderr}");
-    output.stdout
-}
-
-/// Contents that show it when any sector ends up in the wrong place.
-fn pattern(len: usize) -> Vec<u8> {
-    (0..len / 8)
-        .flat_map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes())
-        .collect()
-}
-
-/// Creates an ext4 image in `dir` with [`INIT_SOURCE`], a file `/from-host`, and the empty `files`.
-fn root_disk(dir: &Path, from_host: &[u8], files: &[&str]) -> PathBuf {
-    let root = dir.join("root");
-    fs::create_dir_all(root.join("dev")).unwrap();
-    fs::create_dir_all(root.join("sbin")).unwrap();
-    fs::write(root.join("from-host"), from_host).unwrap();
-    for file in files {
-        fs::write(root.join(file), []).unwrap();
-    }
-    let source = dir.join("init.c");
-    fs::write(&source, INIT_SOURCE).unwrap();
-    run(Command::new("cc")
-        .args(["-static", "-O1", "-o"])
-        .arg(root.join("sbin/init"))
-        .arg(&source));
-    let image = dir.join("root.ext4");
-    run(Command::new("mkfs.ext4")
-        .args(["-q", "-d"])
-        .arg(&root)
-        .arg(&image)
-        .arg("32M"));
-    image
-}
-
-/// Starts a VM whose root disk is made by [`root_disk`].
+/// Starts a VM whose root disk is made by [`root_disk::create`].
 fn spawn_with_root_disk(test: &str, kernel: &Path, from_host: &[u8], files: &[&str]) -> Vmm {
     Vmm::spawn(test, |dir| {
-        let image = root_disk(dir, from_host, files);
+        let image = root_disk::create(dir, from_host, files);
         format!(
             "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nlogger.target = \"stderr\"\n\n\
              [machine]\ncpus = 2\n\n\
-             [machine.boot]\nkernel = \"{}\"\n\n\
+             [machine.boot]\nkernel = \"{}\"\ncmdline = \"{QUIET_CMDLINE}\"\n\n\
              [[machine.disks]]\nid = \"root\"\npath = \"{}\"\nroot = true\n",
             dir.join("api.sock").display(),
             kernel.display(),
@@ -413,7 +338,7 @@ fn a_guest_reads_and_writes_its_root_disk() {
         return;
     };
     let test = "a_guest_reads_and_writes_its_root_disk";
-    let content = pattern(3 << 20);
+    let content = root_disk::pattern(3 << 20);
     let mut vmm = spawn_with_root_disk(test, &kernel, &content, &[]);
     let done = format!("init: read {0}, wrote {0}, fsync 0", content.len());
     vmm.wait_for_console(&done);
@@ -421,9 +346,11 @@ fn a_guest_reads_and_writes_its_root_disk() {
     assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
 
     let image = vmm.dir.join("root.ext4");
-    let copied = run(Command::new("debugfs")
-        .args(["-R", "cat /from-guest"])
-        .arg(&image));
+    let copied = root_disk::run(
+        Command::new("debugfs")
+            .args(["-R", "cat /from-guest"])
+            .arg(&image),
+    );
     assert!(copied == content, "the guest wrote something else");
 }
 
@@ -433,7 +360,7 @@ fn a_vm_with_a_busy_disk_stops_in_time_but_does_not_pause() {
         return;
     };
     let test = "a_vm_with_a_busy_disk_stops_in_time_but_does_not_pause";
-    let mut vmm = spawn_with_root_disk(test, &kernel, &pattern(1 << 20), &["spin"]);
+    let mut vmm = spawn_with_root_disk(test, &kernel, &root_disk::pattern(1 << 20), &["spin"]);
     vmm.wait_for_console("init: writing until stopped");
     let sock = vmm.dir.join("api.sock");
     let (status, error) = api(&sock, "POST", "/v1/pause-vm", None);

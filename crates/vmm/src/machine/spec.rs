@@ -11,6 +11,7 @@ use api::{ApiError, ApiErrorKind};
 
 use crate::arch::x86_64::acpi::MAX_XAPIC_VCPUS;
 use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
+use crate::devices::pci::Placement;
 use crate::host::HostCapabilities;
 
 const MIB: u64 = 1 << 20;
@@ -53,6 +54,8 @@ pub(crate) struct MachineSpec {
     /// Includes the root device, if a disk is it.
     cmdline: String,
     disks: Vec<DiskConfig>,
+    /// Of all disks, because Linux names those on the root bus first.
+    disk_placement: Placement,
 }
 
 /// Why a draft does not describe a machine this VMM can build on this host.
@@ -125,6 +128,7 @@ impl MachineSpec {
             kernel: boot.kernel.clone(),
             cmdline,
             disks: draft.disks.clone(),
+            disk_placement: Placement::RootBus,
         };
         spec.check(host)?;
         Ok(spec)
@@ -172,6 +176,27 @@ impl MachineSpec {
 
     pub(crate) fn disks(&self) -> &[DiskConfig] {
         &self.disks
+    }
+
+    pub(crate) fn disk_placement(&self) -> Placement {
+        self.disk_placement
+    }
+
+    /// Returns how many root ports the machine has.
+    pub(crate) fn root_ports(&self) -> u8 {
+        match self.disk_placement {
+            Placement::RootBus => 0,
+            Placement::BehindPort => self.disks.len() as u8,
+        }
+    }
+
+    /// Puts each disk behind a root port of its own.
+    #[cfg(test)]
+    pub(crate) fn with_disks_behind_ports(self) -> Self {
+        Self {
+            disk_placement: Placement::BehindPort,
+            ..self
+        }
     }
 }
 

@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use primitive::{DevFn, VcpuId};
+use primitive::{FunctionPath, VcpuId};
 
 /// POSIX termination signals handled by the VMM control plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,8 +42,8 @@ pub(crate) enum GuestExitEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Executor {
     Vcpu(VcpuId),
-    /// Serves the device at this place on the PCI bus.
-    Worker(DevFn),
+    /// Serves the device at this place in the PCI topology.
+    Worker(FunctionPath),
 }
 
 /// Runtime or teardown faults recorded during VMM execution or stopping.
@@ -126,7 +126,7 @@ pub(crate) fn derive_exit_code(facts: &ExitFacts) -> u8 {
 mod tests {
     use std::collections::BTreeSet;
 
-    use primitive::{DevFn, VcpuId};
+    use primitive::{DevFn, FunctionPath, VcpuId};
     use proptest::prelude::*;
 
     use super::{
@@ -141,7 +141,8 @@ mod tests {
     fn executor_strategy() -> impl Strategy<Value = Executor> {
         prop_oneof![
             vcpu_id_strategy().prop_map(Executor::Vcpu),
-            (8..10_u8).prop_map(|raw| Executor::Worker(DevFn::from_raw(raw))),
+            (8..10_u8)
+                .prop_map(|raw| Executor::Worker(FunctionPath::on_root_bus(DevFn::from_raw(raw)))),
         ]
     }
 

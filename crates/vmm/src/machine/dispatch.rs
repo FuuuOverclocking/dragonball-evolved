@@ -112,7 +112,7 @@ pub(crate) fn handle_slow_access(
         }
         SlowAccess::MmioWrite { addr, data } => {
             let class = if let Some((bdf, offset)) = devices.pci.decode_config(*addr) {
-                devices.pci.write_config(vm, bdf, offset, data);
+                devices.write_config(vm, bdf, offset, data);
                 SlowExitClass::Ecam
             } else if devices.write_bar(vm, *addr, data) {
                 SlowExitClass::PciBar

@@ -47,6 +47,51 @@ impl Display for DevFn {
     }
 }
 
+/// Which PCI function it is: the way to it from the root bus.
+///
+/// The VMM decides on this, and it never changes. The guest numbers the buses behind ports as it
+/// likes, so where it finds the function is a [`Bdf`]. There are no switches, so there is at most
+/// one port on the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FunctionPath {
+    port: Option<DevFn>,
+    devfn: DevFn,
+}
+
+impl FunctionPath {
+    /// Returns the path of the function at `devfn` of the root bus.
+    pub const fn on_root_bus(devfn: DevFn) -> Self {
+        Self { port: None, devfn }
+    }
+
+    /// Returns the path of the function at `devfn` of the bus behind `port`.
+    pub const fn behind_port(port: DevFn, devfn: DevFn) -> Self {
+        Self {
+            port: Some(port),
+            devfn,
+        }
+    }
+
+    /// Returns where the port on the way is on the root bus, if there is one.
+    pub const fn port(self) -> Option<DevFn> {
+        self.port
+    }
+
+    /// Returns where the function is on its bus.
+    pub const fn devfn(self) -> DevFn {
+        self.devfn
+    }
+}
+
+impl Display for FunctionPath {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if let Some(port) = self.port {
+            write!(f, "{port}/")?;
+        }
+        write!(f, "{}", self.devfn)
+    }
+}
+
 /// Where the guest currently finds a PCI function within a segment.
 ///
 /// The guest assigns bus numbers, so this is not the identity of a function: it only serves to
@@ -65,7 +110,7 @@ impl Display for Bdf {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bdf, DevFn};
+    use super::{Bdf, DevFn, FunctionPath};
 
     #[test]
     fn devfn_rejects_numbers_that_do_not_fit_and_prints_like_lspci() {
@@ -75,6 +120,16 @@ mod tests {
         let devfn = DevFn::new(31, 7).unwrap();
         assert_eq!(devfn.raw(), 0xff);
         assert_eq!(Bdf { bus: 0x0a, devfn }.to_string(), "0a:1f.7");
+    }
+
+    #[test]
+    fn a_path_names_the_port_on_the_way() {
+        let [port, devfn] = [2, 0].map(|device| DevFn::new(device, 0).unwrap());
+        let path = FunctionPath::on_root_bus(port);
+        assert_eq!((path.port(), path.to_string()), (None, "02.0".into()));
+        let path = FunctionPath::behind_port(port, devfn);
+        assert_eq!((path.port(), path.devfn()), (Some(port), devfn));
+        assert_eq!(path.to_string(), "02.0/00.0");
     }
 }
 

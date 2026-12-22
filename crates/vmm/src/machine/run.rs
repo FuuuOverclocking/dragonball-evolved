@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use logger::info_unlimited;
 use memory::HostMemory;
-use primitive::{DevFn, VcpuId};
+use primitive::{FunctionPath, VcpuId};
 use tokio::sync::mpsc;
 
 use crate::devices::Devices;
@@ -65,7 +65,7 @@ pub(crate) struct RunningMachine {
     /// `None` once every vCPU thread has dropped its sender.
     vcpu_reports: Option<mpsc::Receiver<VcpuReport>>,
     /// The threads that have not been joined.
-    workers: BTreeMap<DevFn, JoinHandle<()>>,
+    workers: BTreeMap<FunctionPath, JoinHandle<()>>,
     /// `None` once every worker has dropped its sender.
     worker_reports: Option<mpsc::Receiver<WorkerReport>>,
     slow_exits: SlowExitStats,

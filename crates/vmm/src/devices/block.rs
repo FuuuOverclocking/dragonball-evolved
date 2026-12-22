@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use logger::{error, warn};
 use memory::ViewCell;
-use primitive::DevFn;
+use primitive::FunctionPath;
 use virtio::{Activation, BlockBackend, BlockCore, Effect, Transport};
 use vmm_sys_util::eventfd::EventFd;
 
@@ -12,7 +12,7 @@ use crate::worker::{WorkerHandle, WorkerReport};
 
 pub(crate) struct BlockDevice {
     /// Where the disk is, for messages.
-    devfn: DevFn,
+    path: FunctionPath,
     transport: Transport,
     backend: Backend,
     /// What to signal for each MSI-X vector.
@@ -32,7 +32,7 @@ enum Backend {
 
 impl BlockDevice {
     pub(crate) fn new(
-        devfn: DevFn,
+        path: FunctionPath,
         transport: Transport,
         backend: BlockBackend,
         interrupts: Vec<EventFd>,
@@ -40,7 +40,7 @@ impl BlockDevice {
         worker: WorkerHandle,
     ) -> Self {
         Self {
-            devfn,
+            path,
             transport,
             backend: Backend::Here(backend),
             interrupts,
@@ -59,6 +59,13 @@ impl BlockDevice {
         }
     }
 
+    /// Does what a reset of the PCI function does to the device behind it.
+    pub(crate) fn reset(&mut self) {
+        if let Some(effect) = self.transport.reset() {
+            self.apply(effect);
+        }
+    }
+
     /// Has the worker exit, whatever it is doing.
     pub(crate) fn exit_worker(&self) {
         self.worker.exit();
@@ -68,7 +75,7 @@ impl BlockDevice {
     pub(crate) fn on_report(&mut self, report: WorkerReport) {
         match report {
             WorkerReport::Failed { error, .. } => {
-                warn!("The disk at {} stops: {error}", self.devfn);
+                warn!("The disk at {} stops: {error}", self.path);
                 self.fail();
             }
             WorkerReport::Returned { backend, .. } => {
@@ -78,7 +85,7 @@ impl BlockDevice {
             WorkerReport::Exited { panicked, .. } => {
                 // Otherwise it was told to exit.
                 if panicked {
-                    error!("The disk at {} is lost: its worker panicked", self.devfn);
+                    error!("The disk at {} is lost: its worker panicked", self.path);
                 }
                 self.backend = Backend::Lost;
                 // Do not leave the driver waiting for a reset that nobody finishes.
@@ -124,7 +131,7 @@ impl BlockDevice {
         let interrupt = match interrupt {
             Ok(interrupt) => interrupt,
             Err(error) => {
-                warn!("The disk at {} cannot start: {error}", self.devfn);
+                warn!("The disk at {} cannot start: {error}", self.path);
                 self.backend = Backend::Here(backend);
                 self.fail();
                 return;
@@ -133,7 +140,7 @@ impl BlockDevice {
         match BlockCore::new(backend, activation, interrupt, Arc::clone(&self.memory)) {
             Ok(core) => self.worker.activate(core),
             Err((backend, error)) => {
-                warn!("The disk at {} cannot start: {error}", self.devfn);
+                warn!("The disk at {} cannot start: {error}", self.path);
                 self.backend = Backend::Here(backend);
                 self.fail();
             }
@@ -154,7 +161,7 @@ mod tests {
     use std::thread::JoinHandle;
 
     use memory::{HostMemory, LeaseTable, QsbrDomain, ViewSnapshot};
-    use primitive::Gpa;
+    use primitive::{DevFn, Gpa};
     use tokio::sync::mpsc;
 
     use super::*;
@@ -187,10 +194,10 @@ mod tests {
 
     impl Fixture {
         fn new(test: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("dbe-disk-{}-{test}", std::process::id()));
-            fs::write(&path, [7; 512]).unwrap();
-            let backend = BlockBackend::open(&path, false, "disk").unwrap();
-            fs::remove_file(&path).unwrap();
+            let file = std::env::temp_dir().join(format!("dbe-disk-{}-{test}", std::process::id()));
+            fs::write(&file, [7; 512]).unwrap();
+            let backend = BlockBackend::open(&file, false, "disk").unwrap();
+            fs::remove_file(&file).unwrap();
 
             let size = 128 << 20;
             let map = plan_guest_ram(size, HostCapabilities::probe().page_size).unwrap();
@@ -207,14 +214,14 @@ mod tests {
             );
             let memory = Arc::new(ViewCell::new(Box::new(snapshot.unwrap())));
 
-            let devfn = DevFn::new(1, 0).unwrap();
-            let (handle, worker) = worker::new_worker(devfn, Arc::new(QsbrDomain::new(1))).unwrap();
+            let path = FunctionPath::on_root_bus(DevFn::new(1, 0).unwrap());
+            let (handle, worker) = worker::new_worker(path, Arc::new(QsbrDomain::new(1))).unwrap();
             let interrupt = EventFd::new(0).unwrap();
             let interrupts = vec![interrupt.try_clone().unwrap()];
             let transport = Transport::new(backend.description());
             let (sender, reports) = mpsc::channel(worker::REPORTS_PER_WORKER);
             Self {
-                disk: BlockDevice::new(devfn, transport, backend, interrupts, memory, handle),
+                disk: BlockDevice::new(path, transport, backend, interrupts, memory, handle),
                 reports,
                 thread: worker.spawn(sender).unwrap(),
                 interrupt,
@@ -290,13 +297,18 @@ mod tests {
     #[test]
     fn a_disk_works_again_after_each_reset() {
         let mut fixture = Fixture::new("reset");
-        for _ in 0..3 {
+        for by_port in [false, true, false] {
             fixture.start();
             fixture.submit_flush(16);
             assert_eq!(fixture.interrupt.read().unwrap(), 1);
             assert_eq!(fixture.read_memory(STATUS_BYTE), 0);
 
-            fixture.disk.write(STATUS, &[0]);
+            // The driver does this, or a port resets the function.
+            if by_port {
+                fixture.disk.reset();
+            } else {
+                fixture.disk.write(STATUS, &[0]);
+            }
             assert_ne!(fixture.status(), 0);
             fixture.next_report();
             assert_eq!(fixture.status(), 0);
