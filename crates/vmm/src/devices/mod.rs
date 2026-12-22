@@ -1,19 +1,19 @@
 //! Devices emulated on `vmm-main`.
 
-pub(crate) mod block;
 mod doorbells;
 pub(crate) mod i8042;
 mod msi_routes;
 pub(crate) mod pci;
 pub(crate) mod serial;
+pub(crate) mod virtio;
 
 use std::collections::BTreeMap;
 
 use primitive::{Bdf, FunctionPath, Gpa};
 
-use self::block::BlockDevice;
 use self::pci::PciHost;
 use self::serial::SerialPort;
+use self::virtio::VirtioDevice;
 use crate::kvm::KvmVm;
 use crate::worker::WorkerReport;
 
@@ -21,16 +21,16 @@ use crate::worker::WorkerReport;
 pub(crate) struct Devices {
     pub serial: Option<SerialPort>,
     pub pci: PciHost,
-    pub disks: BTreeMap<FunctionPath, BlockDevice>,
+    pub virtio: BTreeMap<FunctionPath, VirtioDevice>,
 }
 
 impl Devices {
     /// Writes to the configuration registers at `offset` of the function at `bdf`.
     pub(crate) fn write_config(&mut self, vm: &KvmVm, bdf: Bdf, offset: u16, data: &[u8]) {
         if let Some(reset) = self.pci.write_config(vm, bdf, offset, data)
-            && let Some(disk) = self.disks.get_mut(&reset)
+            && let Some(device) = self.virtio.get_mut(&reset)
         {
-            disk.reset();
+            device.reset();
         }
     }
 
@@ -40,9 +40,9 @@ impl Devices {
             return false;
         };
         if !self.pci.read_msix(target, data)
-            && let Some(disk) = self.disks.get(&target.path)
+            && let Some(device) = self.virtio.get(&target.path)
         {
-            disk.read(target.offset, data);
+            device.read(target.offset, data);
         }
         true
     }
@@ -53,24 +53,24 @@ impl Devices {
             return false;
         };
         if !self.pci.write_msix(vm, target, data)
-            && let Some(disk) = self.disks.get_mut(&target.path)
+            && let Some(device) = self.virtio.get_mut(&target.path)
         {
-            disk.write(target.offset, data);
+            device.write(target.offset, data);
         }
         true
     }
 
     /// Has the worker of every device exit.
     pub(crate) fn exit_workers(&self) {
-        for disk in self.disks.values() {
-            disk.exit_worker();
+        for device in self.virtio.values() {
+            device.exit_worker();
         }
     }
 
     /// Passes on what a worker reports to its device.
     pub(crate) fn on_worker_report(&mut self, report: WorkerReport) {
-        if let Some(disk) = self.disks.get_mut(&report.device()) {
-            disk.on_report(report);
+        if let Some(device) = self.virtio.get_mut(&report.device()) {
+            device.on_report(report);
         }
     }
 }

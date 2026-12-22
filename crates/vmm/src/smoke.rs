@@ -11,7 +11,7 @@ use crate::devices::serial;
 use crate::devices::serial::testing::CaptureConsole;
 use crate::host::HostCapabilities;
 use crate::kvm::{KickSignal, KvmContext, VcpuExit};
-use crate::machine::{self, Machine, MachineSpec, MachineSpecDraft};
+use crate::machine::{self, Consoles, Machine, MachineSpec, MachineSpecDraft};
 
 const GUEST_MEMORY_MIB: u32 = 256;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -66,13 +66,17 @@ fn boots_pvh_kernel_to_serial_banner() {
     // Bind `host_mem` first, then `vm`, then `devices`/`vcpus` so teardown strictly drops
     // `bound` -> `devices` -> `vm` -> `host_mem`, even on panic unwind.
     let console = CaptureConsole::default();
+    let consoles = Consoles {
+        serial: Some(Box::new(console.clone())),
+        virtio: vec![],
+    };
     let Machine {
         host_mem,
         vm,
         mut devices,
         mut vcpus,
         workers: _,
-    } = machine::build_pvh_machine(&ctx, &host, &spec, Some(Box::new(console.clone()))).unwrap();
+    } = machine::build_pvh_machine(&ctx, &host, &spec, consoles).unwrap();
     let vcpu = vcpus.pop().unwrap();
     let serial_port = devices.serial.as_mut().unwrap();
 

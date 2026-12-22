@@ -11,7 +11,7 @@ use memory::{
 };
 use pci::Ecam;
 use primitive::{FunctionPath, GpaRange, MemslotId, VcpuId};
-use virtio::{BlockBackend, Transport};
+use virtio::{Backend, BlockBackend, ConsoleBackend, Transport};
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -21,9 +21,9 @@ use crate::arch::x86_64::layout::{PCI_ECAM_START, PCI_MMIO32_SIZE, PCI_MMIO32_ST
 use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
 use crate::arch::x86_64::pvh::{self, BootError};
 use crate::devices::Devices;
-use crate::devices::block::BlockDevice;
 use crate::devices::pci::{AddFunctionError, BarTarget, PciHost, Placement};
 use crate::devices::serial::{COM1_GSI, SerialPort};
+use crate::devices::virtio::VirtioDevice;
 use crate::endpoint::Output;
 use crate::host::HostCapabilities;
 use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};
@@ -74,7 +74,7 @@ pub(crate) enum BuildError {
     OpenDisk { id: String, source: io::Error },
     #[error("create the view of guest memory: {0}")]
     View(#[from] ViewError),
-    #[error("add a disk to the PCI bus: {0}")]
+    #[error("add a virtio device to the PCI bus: {0}")]
     AddFunction(#[from] AddFunctionError),
 }
 
@@ -97,8 +97,16 @@ fn pci_windows(ports: u8) -> PciHostWindows {
     }
 }
 
-/// Assembles a ready-to-run PVH guest machine described by `spec` on a host with `caps`. It has a
-/// serial port if there is a place for the output of one.
+/// Host side of the character devices of a machine.
+#[derive(Default)]
+pub(crate) struct Consoles {
+    /// Takes the output of the serial port, if the machine has one.
+    pub serial: Option<Output>,
+    pub virtio: Vec<ConsoleBackend>,
+}
+
+/// Assembles a ready-to-run PVH guest machine described by `spec` on a host with `caps`. Its
+/// character devices are those in `consoles`.
 ///
 /// vCPU 0 (the BSP) is created first and initialized for 32-bit protected-mode PVH entry;
 /// secondary vCPUs (APs) receive CPUID, boot MSRs, and LAPIC configuration while staying in KVM's
@@ -107,14 +115,14 @@ pub(crate) fn build_pvh_machine(
     ctx: &KvmContext,
     caps: &HostCapabilities,
     spec: &MachineSpec,
-    serial: Option<Output>,
+    consoles: Consoles,
 ) -> Result<Machine, BuildError> {
     // Validate RAM layout and ACPI/vCPU count before allocating host memory or opening a KVM VM.
     let map = plan_guest_ram(spec.mem_size(), caps.page_size)?;
     let pci = pci_windows(spec.root_ports());
     let tables = acpi::build_acpi_tables(spec.vcpu_count(), &pci)?;
 
-    let backends = spec
+    let disks = spec
         .disks()
         .iter()
         .map(|disk| {
@@ -196,7 +204,8 @@ pub(crate) fn build_pvh_machine(
         vcpus.push(vcpu);
     }
 
-    let serial = serial
+    let serial = consoles
+        .serial
         .map(|output| {
             let irq_evt = EventFd::new(EFD_NONBLOCK).map_err(BuildError::EventFd)?;
             vm.register_irqfd(&irq_evt, COM1_GSI)?;
@@ -204,17 +213,19 @@ pub(crate) fn build_pvh_machine(
         })
         .transpose()?;
     let mut pci_host = PciHost::new(pci.ecam, pci.mmio32);
-    let (disks, workers) = add_disks(
-        &mut pci_host,
-        backends,
-        spec.disk_placement(),
-        &map,
-        &host_mem,
-    )?;
+    let disks = disks
+        .into_iter()
+        .map(|disk| (Backend::Block(disk), spec.disk_placement()));
+    let virtio_consoles = consoles
+        .virtio
+        .into_iter()
+        .map(|console| (Backend::Console(console), Placement::RootBus));
+    let backends = disks.chain(virtio_consoles).collect();
+    let (virtio, workers) = add_virtio_devices(&mut pci_host, backends, &map, &host_mem)?;
     let devices = Devices {
         serial,
         pci: pci_host,
-        disks,
+        virtio,
     };
 
     Ok(Machine {
@@ -226,14 +237,13 @@ pub(crate) fn build_pvh_machine(
     })
 }
 
-/// Puts a disk on the PCI bus for each of `backends`, in this order.
-fn add_disks(
+/// Creates a PCI function for each of `backends`, in this order.
+fn add_virtio_devices(
     pci: &mut PciHost,
-    backends: Vec<BlockBackend>,
-    placement: Placement,
+    backends: Vec<(Backend, Placement)>,
     map: &MemoryMap,
     host_mem: &HostMemory,
-) -> Result<(BTreeMap<FunctionPath, BlockDevice>, Vec<Worker>), BuildError> {
+) -> Result<(BTreeMap<FunctionPath, VirtioDevice>, Vec<Worker>), BuildError> {
     if backends.is_empty() {
         return Ok(Default::default());
     }
@@ -250,22 +260,26 @@ fn add_disks(
     let memory = Arc::new(ViewCell::new(Box::new(snapshot)));
     let domain = Arc::new(QsbrDomain::new(backends.len()));
 
-    let mut disks = BTreeMap::new();
+    let mut devices = BTreeMap::new();
     let mut workers = Vec::new();
-    for backend in backends {
-        let transport = Transport::new(backend.description());
+    for (backend, placement) in backends {
+        let description = backend.description();
+        let queues = description.queue_sizes.len() as u16;
+        let transport = Transport::new(description);
         let (path, interrupts) = pci.add_function(transport.pci_function(), placement)?;
-        let (handle, worker) =
-            worker::new_worker(path, Arc::clone(&domain)).map_err(BuildError::EventFd)?;
-        let (bar, offset) = Transport::doorbell(0);
-        let doorbell = handle.doorbell().try_clone().map_err(BuildError::EventFd)?;
-        pci.add_doorbell(BarTarget { path, bar, offset }, doorbell);
+        let (handle, worker) = worker::new_worker(path, backend.kind(), Arc::clone(&domain))
+            .map_err(BuildError::EventFd)?;
+        for queue in 0..queues {
+            let (bar, offset) = Transport::doorbell(queue);
+            let doorbell = handle.doorbell().try_clone().map_err(BuildError::EventFd)?;
+            pci.add_doorbell(BarTarget { path, bar, offset }, doorbell);
+        }
         let memory = Arc::clone(&memory);
-        let disk = BlockDevice::new(path, transport, backend, interrupts, memory, handle);
-        disks.insert(path, disk);
+        let device = VirtioDevice::new(path, transport, backend, interrupts, memory, handle);
+        devices.insert(path, device);
         workers.push(worker);
     }
-    Ok((disks, workers))
+    Ok((devices, workers))
 }
 
 #[cfg(test)]

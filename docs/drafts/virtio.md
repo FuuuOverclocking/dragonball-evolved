@@ -22,29 +22,36 @@ crates/memory/src/short_view.rs   # ShortView: 供 virtio-queue 使用的 vm_mem
 - **没有实现 `VIRTIO_PCI_CAP_PCI_CFG`** (规范 4.1.4.9 要求提供). 它让不能映射 BAR 的固件通过配置空间访问设备; 我们没有固件, Linux 也不使用它. 需要引导固件时再补.
 - `DirtySlice` 使 `virtio-queue` 写 used 环时也标脏.
 
-## 2. 块设备与 Worker (已实现, 2026-12-21)
+## 2. 设备与 Worker (已实现, 2026-12-22)
 
 ```text
 crates/virtio/src/
-├── block.rs       # BlockBackend: 打开的磁盘; BlockCore: 后端 + 队列 + 内存视图, serve_next 处理一个请求
+├── device.rs      # Backend 与 Core: 各种设备的枚举, Worker 只认识它们
+├── queue.rs       # DeviceQueue: 取描述符链, 归还并发中断
+├── chain.rs       # 把描述符链拆成可读与可写的缓冲区
+├── block.rs       # BlockBackend: 打开的磁盘; BlockCore: 后端 + 队列 + 内存视图
+├── console.rs     # ConsoleBackend: 宿主的输入与输出; ConsoleCore
 └── file_io.rs     # preadv64 / pwritev64, 处理短传输
 crates/vmm/src/
-├── devices/block.rs   # vmm-main 一侧: 寄存器, 以及后端在谁手里
-└── worker.rs          # 每个磁盘一个线程
+├── devices/virtio.rs  # vmm-main 一侧: 寄存器, 以及后端在谁手里
+└── worker.rs          # 每个设备一个线程
 ```
 
-后端 (磁盘文件) 任一时刻只有一个所有者:
+后端 (磁盘文件, 或控制台的输入与输出) 任一时刻只有一个所有者:
 
-| `Backend` | 含义 | 离开的条件 |
+| `BackendOwner` | 含义 | 离开的条件 |
 | :--- | :--- | :--- |
-| `Here(BlockBackend)` | 没有启用, 或已复位 | 驱动写 `DRIVER_OK`, 组成 `BlockCore` 交给 Worker |
+| `Here(Backend)` | 没有启用, 或已复位 | 驱动写 `DRIVER_OK`, 组成 `Core` 交给 Worker |
 | `WithWorker` | Worker 正在服务, 或因驱动违规而停下 | 复位后 Worker 归还 |
 | `Lost` | Worker 已退出, 后端随之丢失 | 不再离开; 可以复位, 但再次启用会失败 |
 
-- `BlockCore` 是访问 guest 内存与发中断的全部权限. Worker 收到它之前和归还之后, 手上没有能接触 guest 的东西.
-- 队列游标只在 `BlockCore` 里, 不复制. 复位时丢弃, 只归还后端.
-- 提供的特性: `SEG_MAX`, `FLUSH`, `EVENT_IDX`, 只读磁盘加 `RO`. 不提供间接描述符.
-- Worker 每处理完一个请求就查看一次命令, 所以停机与复位最多等一个请求. 退出前 flush.
+- `Core` 是访问 guest 内存与发中断的全部权限. Worker 收到它之前和归还之后, 手上没有能接触 guest 的东西.
+- 队列游标只在 `Core` 里, 不复制. 复位时丢弃, 只归还后端.
+- 磁盘提供的特性: `SEG_MAX`, `FLUSH`, `EVENT_IDX`, 只读磁盘加 `RO`. 控制台只有 `EVENT_IDX`, 即一个端口, 收发各一个队列. 都不提供间接描述符.
+- Worker 反复调用 `Core::serve_next`, 每次之后查看一次命令. 对磁盘, 一次是一个请求; 对控制台, 一次最多 64 KiB 输出加 4 KiB 输入, 所以大量输出不会耽误输入 (输出刷屏时 Ctrl-C 实测 25 ms 生效).
+- 没有事做时, Worker 在 `poll` 中同时等门铃, 命令与 `Core::input()`. **等待输入因此总能被命令打断**, 步骤 6 的停靠可以直接利用.
+- 控制台最多预读一批输入 (4 KiB). guest 取走之前不再读, 由宿主的管道或终端形成反压. 预读的输入属于后端, 复位后仍在.
+- 退出前 flush.
 
 故障的影响范围:
 
@@ -52,13 +59,14 @@ crates/vmm/src/
 | :--- | :--- |
 | 请求本身无意义 (越界, 类型未知), 或宿主 I/O 出错 | 只有该请求失败 |
 | 描述符链违规 | 设备停下并置 `DEVICE_NEEDS_RESET`, 复位后可再用 |
-| Worker panic | 磁盘永久故障, VM 继续运行 |
+| 控制台的输入结束或出错 | 不再有输入, 输出照常 |
+| Worker panic | 该设备永久故障, VM 继续运行 |
 
 Linux 不处理 `DEVICE_NEEDS_RESET`, 所以后两种情况下 guest 会看到 I/O 一直不返回.
 
 ## 3. 激活与复位的流程
 
-- **写 `DRIVER_OK`**: `Transport::write` 返回 `Activate` -> `vmm-main` 组成 `BlockCore`, 发给 Worker, 应答 vCPU. 组成失败时后端留在 `vmm-main`, 置 `DEVICE_NEEDS_RESET`.
+- **写 `DRIVER_OK`**: `Transport::write` 返回 `Activate` -> `vmm-main` 组成 `Core`, 发给 Worker, 应答 vCPU. 组成失败时后端留在 `vmm-main`, 置 `DEVICE_NEEDS_RESET`.
 - **写 0 (复位)**: 返回 `Reset`, 寄存器中的状态保持非 0 -> `vmm-main` 向 Worker 发 `Reset` 并立即应答 vCPU -> Worker 做完手上的请求后归还后端 -> `vmm-main` 调用 `finish_reset()`, 驱动才读到 0.
 - Worker 已经不在时, `vmm-main` 自己完成复位, 驱动不会一直等待.
 
@@ -66,4 +74,4 @@ Linux 不处理 `DEVICE_NEEDS_RESET`, 所以后两种情况下 guest 会看到 I
 
 - vCPU 的 MMIO 路径不创建线程, 不 `join`, 也不等待 Worker. Cloud Hypervisor 中 `Barrier` 与 `Vm::pause` 的死锁因此不可能出现.
 - `vmm-main` 只在上一次启用的后端已归还之后, 才会再次启用设备.
-- 复位期间到来的暂停请求如何处理, 由步骤 6 的规约决定. 在那之前, 带磁盘的 VM 对 `PauseVm` 答复 `unsupported`.
+- 复位期间到来的暂停请求如何处理, 由步骤 6 的规约决定. 在那之前, 带 virtio 设备的 VM 对 `PauseVm` 答复 `unsupported`.

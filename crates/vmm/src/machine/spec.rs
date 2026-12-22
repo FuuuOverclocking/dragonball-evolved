@@ -18,8 +18,12 @@ use crate::host::HostCapabilities;
 
 const MIB: u64 = 1 << 20;
 
-/// Device numbers on PCI bus 0 besides the one of the host bridge.
-const MAX_DISKS: usize = 31;
+/// Device numbers on PCI bus 0 besides the one of the host bridge. Every disk and every virtio
+/// console takes one.
+const MAX_VIRTIO_DEVICES: usize = 31;
+
+/// Linux has only `hvc0` to `hvc7` (`HVC_ALLOC_TTY_ADAPTERS`).
+const MAX_VIRTIO_CONSOLES: usize = 8;
 
 /// vCPUs used when the draft does not set them.
 const DEFAULT_CPUS: u32 = 1;
@@ -66,6 +70,8 @@ pub(crate) struct MachineSpec {
     disk_placement: Placement,
     /// The host side of the serial port, if there is one.
     serial: Option<Endpoint>,
+    /// The host side of each virtio console.
+    virtio_consoles: Vec<Endpoint>,
 }
 
 /// Host side of a character device.
@@ -102,12 +108,18 @@ pub(crate) enum SpecError {
     Cpus { cpus: u32, max: u8 },
     #[error("memory_mib {mib}: {source}")]
     Memory { mib: u64, source: LayoutError },
-    #[error("at most {MAX_DISKS} disks are supported, got {0}")]
-    TooManyDisks(usize),
+    #[error("at most {MAX_VIRTIO_DEVICES} disks and virtio consoles are supported, got {0}")]
+    TooManyVirtioDevices(usize),
+    #[error("at most {MAX_VIRTIO_CONSOLES} virtio consoles are supported, got {0}")]
+    TooManyVirtioConsoles(usize),
     #[error("disk id {0:?} is used more than once")]
     DuplicateDisk(String),
     #[error("the serial port is described by both `serial` and `console`")]
     DuplicateSerial,
+    #[error("virtio console id {0:?} is used more than once")]
+    DuplicateVirtioConsole(String),
+    #[error("only one device can use stdio")]
+    SharedStdio,
 }
 
 impl From<SpecError> for ApiError {
@@ -117,9 +129,12 @@ impl From<SpecError> for ApiError {
             SpecError::Unsupported(_) => ApiErrorKind::Unsupported,
             SpecError::Cpus { .. }
             | SpecError::Memory { .. }
-            | SpecError::TooManyDisks(_)
+            | SpecError::TooManyVirtioDevices(_)
+            | SpecError::TooManyVirtioConsoles(_)
             | SpecError::DuplicateDisk(_)
-            | SpecError::DuplicateSerial => ApiErrorKind::InvalidArgument,
+            | SpecError::DuplicateSerial
+            | SpecError::DuplicateVirtioConsole(_)
+            | SpecError::SharedStdio => ApiErrorKind::InvalidArgument,
         };
         ApiError::new(kind, error)
     }
@@ -147,8 +162,11 @@ impl MachineSpec {
                 })?;
         let cmdline = boot.cmdline.as_deref().unwrap_or(DEFAULT_CMDLINE);
         let (serial, virtio_consoles) = consoles(draft)?;
-        if !virtio_consoles.is_empty() {
-            return Err(SpecError::Unsupported("a virtio console"));
+        let mut ids = BTreeSet::new();
+        for console in &virtio_consoles {
+            if !ids.insert(&console.id) {
+                return Err(SpecError::DuplicateVirtioConsole(console.id.clone()));
+            }
         }
         let spec = Self {
             vcpu_count,
@@ -158,6 +176,10 @@ impl MachineSpec {
             disks: draft.disks.clone(),
             disk_placement: Placement::RootBus,
             serial: serial.map(TryInto::try_into).transpose()?,
+            virtio_consoles: virtio_consoles
+                .iter()
+                .map(|console| Endpoint::try_from(&console.endpoint))
+                .collect::<Result<_, _>>()?,
         };
         spec.check(host)?;
         Ok(spec)
@@ -175,8 +197,20 @@ impl MachineSpec {
             mib: self.mem_size / MIB,
             source,
         })?;
-        if self.disks.len() > MAX_DISKS {
-            return Err(SpecError::TooManyDisks(self.disks.len()));
+        if self.virtio_consoles.len() > MAX_VIRTIO_CONSOLES {
+            return Err(SpecError::TooManyVirtioConsoles(self.virtio_consoles.len()));
+        }
+        let virtio_devices = self.disks.len() + self.virtio_consoles.len();
+        if virtio_devices > MAX_VIRTIO_DEVICES {
+            return Err(SpecError::TooManyVirtioDevices(virtio_devices));
+        }
+        let endpoints = self.serial.iter().chain(&self.virtio_consoles);
+        if endpoints
+            .filter(|&endpoint| *endpoint == Endpoint::Stdio)
+            .count()
+            > 1
+        {
+            return Err(SpecError::SharedStdio);
         }
         let mut ids = BTreeSet::new();
         for disk in &self.disks {
@@ -213,6 +247,10 @@ impl MachineSpec {
 
     pub(crate) fn serial(&self) -> Option<&Endpoint> {
         self.serial.as_ref()
+    }
+
+    pub(crate) fn virtio_consoles(&self) -> &[Endpoint] {
+        &self.virtio_consoles
     }
 
     /// Returns how many root ports the machine has.
@@ -396,14 +434,74 @@ mod tests {
     #[test]
     fn disks_need_distinct_ids_and_a_place_on_the_bus() {
         let mut draft = bootable();
-        draft.disks = (0..MAX_DISKS)
+        draft.disks = (0..MAX_VIRTIO_DEVICES)
             .map(|index| disk(&index.to_string()))
             .collect();
-        assert_eq!(spec(&draft).unwrap().disks().len(), MAX_DISKS);
+        assert_eq!(spec(&draft).unwrap().disks().len(), MAX_VIRTIO_DEVICES);
 
         draft.disks[1].id = "0".into();
         assert_eq!(spec(&draft), Err(SpecError::DuplicateDisk("0".into())));
-        draft.disks.push(disk("last"));
-        assert_eq!(spec(&draft), Err(SpecError::TooManyDisks(MAX_DISKS + 1)));
+        draft.disks[1].id = "1".into();
+        draft
+            .virtio_consoles
+            .push(virtio_console("1", EndpointConfig::Null {}));
+        let error = SpecError::TooManyVirtioDevices(MAX_VIRTIO_DEVICES + 1);
+        assert_eq!(spec(&draft), Err(error));
+        draft.disks.pop();
+        assert!(spec(&draft).is_ok());
+    }
+
+    fn virtio_console(id: &str, endpoint: EndpointConfig) -> VirtioConsoleConfig {
+        VirtioConsoleConfig {
+            id: id.into(),
+            endpoint,
+        }
+    }
+
+    #[test]
+    fn virtio_consoles_keep_their_order_after_the_short_form() {
+        let mut draft = bootable();
+        draft.virtio_consoles = vec![
+            virtio_console("a", EndpointConfig::Null {}),
+            virtio_console("b", EndpointConfig::File { path: "/b".into() }),
+        ];
+        let expected = [Endpoint::Null, Endpoint::File("/b".into())];
+        assert_eq!(spec(&draft).unwrap().virtio_consoles(), expected);
+
+        draft.console = Some(ConsoleConfig {
+            device: ConsoleDevice::Virtio,
+            endpoint: EndpointConfig::Stdio {},
+        });
+        let expected = [Endpoint::Stdio, Endpoint::Null, Endpoint::File("/b".into())];
+        assert_eq!(spec(&draft).unwrap().virtio_consoles(), expected);
+
+        draft.virtio_consoles[1].id = SHORT_FORM_ID.into();
+        let error = SpecError::DuplicateVirtioConsole(SHORT_FORM_ID.into());
+        assert_eq!(spec(&draft), Err(error));
+    }
+
+    #[test]
+    fn linux_has_no_more_than_eight_virtio_consoles() {
+        let mut draft = bootable();
+        draft.virtio_consoles = (0..=MAX_VIRTIO_CONSOLES)
+            .map(|index| virtio_console(&index.to_string(), EndpointConfig::Null {}))
+            .collect();
+        let error = SpecError::TooManyVirtioConsoles(MAX_VIRTIO_CONSOLES + 1);
+        assert_eq!(spec(&draft), Err(error));
+        draft.virtio_consoles.pop();
+        assert!(spec(&draft).is_ok());
+    }
+
+    #[test]
+    fn stdio_belongs_to_one_device() {
+        let mut draft = bootable();
+        draft.serial = Some(SerialConfig {
+            endpoint: EndpointConfig::Stdio {},
+        });
+        assert!(spec(&draft).is_ok());
+        draft
+            .virtio_consoles
+            .push(virtio_console("a", EndpointConfig::Stdio {}));
+        assert_eq!(spec(&draft), Err(SpecError::SharedStdio));
     }
 }

@@ -26,7 +26,7 @@
 
 - virtio 设备的 `Inactive` / `Running` / `Resetting` 分离, 见 `virtio.md`.
 - `Busy(Pausing) -> Paused` 两阶段收敛, 见 `snapshot.md`.
-- 宿主 `Stdio` 独占的 `StdioClaim` 令牌, 见 `console.md`.
+- 宿主 stdio 最多归一个设备, 由 `MachineSpec` 检查, 见 `console.md` §1.
 
 ## 3. 不变量
 

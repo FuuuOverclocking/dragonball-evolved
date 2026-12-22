@@ -180,12 +180,12 @@ impl Vmm {
                 request @ VmmOp::StartVm(..),
             ) => vmm.not_now(request, "the VM has already started"),
 
-            // Workers cannot park yet, and a disk that goes on changes the memory of the guest.
+            // Workers cannot park yet, and a device that goes on changes the memory of the guest.
             (Self::Running(state), request @ VmmOp::PauseVm(..)) if state.has_workers() => {
                 Self::Running(state).reject(
                     request,
                     ApiErrorKind::Unsupported,
-                    "pausing a VM with disks is not supported yet",
+                    "pausing a VM with virtio devices is not supported yet",
                 )
             }
             // Asking for the state the VM is in already succeeds, so that clients can retry.

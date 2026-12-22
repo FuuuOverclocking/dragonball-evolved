@@ -158,7 +158,7 @@ mod tests {
                 Ecam::new(0xe000_0000.into(), 0).unwrap(),
                 GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap(),
             ),
-            disks: BTreeMap::new(),
+            virtio: BTreeMap::new(),
         };
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let vm = KvmVm::create(&ctx).unwrap().create_irqchip().unwrap();

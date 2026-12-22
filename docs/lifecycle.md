@@ -276,13 +276,13 @@ pub struct GracefulShutdown {
 | 部分 | 状态 | 位置 |
 | :--- | :--- | :--- |
 | `Configuring`, `Running`, `Pausing`, `Paused`, `Stopping` | 已实现 | `lifecycle/` |
-| 暂停的静止条件 | 只有 vCPU 一项; Worker 与内存 retire 尚未接入, 所以有磁盘的 VM 对 `PauseVm` 答复 `unsupported` | `lifecycle/pausing.rs` |
+| 暂停的静止条件 | 只有 vCPU 一项; Worker 与内存 retire 尚未接入, 所以有 virtio 设备的 VM 对 `PauseVm` 答复 `unsupported` | `lifecycle/pausing.rs` |
 | 暂停的时间锚点与停表 | 未实现: PIT 与时钟在暂停期间继续走, 恢复后 guest 预计会看到时间跳变 (未实测). 归时钟专题, 做快照前必须解决 | - |
 | `PauseVm` 的超时, 中止与抢占 | 已实现 | `pause_waiters.rs`, `lifecycle/vmm.rs` |
 | `StartVm`, `PauseVm`, `ResumeVm`, `PowerOffVm`, `ShutdownVmm` | 已实现 | `lifecycle/vmm.rs` `Vmm::on_request` |
 | `BuildVm` (构建但不运行), `HandoverState` | 有 API, 目前答复 `unsupported` | - |
-| `ExitFacts`, `AllExited`, 停机超时 | 已实现, 执行体是 vCPU 与磁盘 Worker; Worker 退出前刷盘 | `lifecycle/{facts,stopping}.rs` |
-| 设备故障隔离 | 已实现: Worker 在 `Running` 时 panic 只损失该磁盘; 线程创建失败则启动失败 | `lifecycle/vmm.rs`, `devices/block.rs` |
+| `ExitFacts`, `AllExited`, 停机超时 | 已实现, 执行体是 vCPU 与设备 Worker; Worker 退出前刷盘 | `lifecycle/{facts,stopping}.rs` |
+| 设备故障隔离 | 已实现: Worker 在 `Running` 时 panic 只损失该设备; 线程创建失败则启动失败 | `lifecycle/vmm.rs`, `devices/virtio.rs` |
 | guest 复位后退出 | 已实现; 还没有 `RebootPolicy` 配置项 | `lifecycle/facts.rs` |
 | `Importing`, `ErrorHeld`, `PressPowerButton`, `ResetVm`, `ShutdownWithStrategy` | 未实现 | - |
 

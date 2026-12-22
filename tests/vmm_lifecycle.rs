@@ -1,15 +1,17 @@
 //! End-to-end lifecycle tests that run the `dragonball-evolved` binary against `/dev/kvm`.
 
-use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use std::{fs, ptr};
 
 use rustix::process::{Pid, Signal};
+use rustix::termios::{self, LocalModes};
 use serde_json::{Value, json};
 
 mod root_disk;
@@ -52,7 +54,7 @@ fn guest_kernel() -> Option<PathBuf> {
     Some(path)
 }
 
-/// A VMM process whose serial console is collected from its stdout.
+/// A VMM process whose stdout, where a console of the guest goes, is collected.
 struct Vmm {
     child: Child,
     console: Arc<Mutex<Vec<u8>>>,
@@ -64,15 +66,19 @@ impl Vmm {
     /// Its stderr goes to a file there, which [`Self::log`] reads.
     fn spawn(test: &str, config: impl FnOnce(&Path) -> String) -> Self {
         let mut vmm = Self::spawn_unread(test, config);
-        let mut stdout = vmm.child.stdout.take().unwrap();
-        let sink = vmm.console.clone();
+        vmm.collect_stdout();
+        vmm
+    }
+
+    fn collect_stdout(&mut self) {
+        let mut stdout = self.child.stdout.take().unwrap();
+        let sink = self.console.clone();
         thread::spawn(move || {
             let mut buf = [0; 4096];
             while let Ok(n @ 1..) = stdout.read(&mut buf) {
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        vmm
     }
 
     /// Like [`Self::spawn`], but leaves reading `child.stdout` to the caller.
@@ -88,6 +94,15 @@ impl Vmm {
         config: impl FnOnce(&Path) -> String,
         stderr: impl FnOnce(&Path) -> Stdio,
     ) -> Self {
+        Self::spawn_with_stdio(test, config, Stdio::null(), stderr)
+    }
+
+    fn spawn_with_stdio(
+        test: &str,
+        config: impl FnOnce(&Path) -> String,
+        stdin: Stdio,
+        stderr: impl FnOnce(&Path) -> Stdio,
+    ) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -97,7 +112,7 @@ impl Vmm {
         let child = Command::new(env!("CARGO_BIN_EXE_dragonball-evolved"))
             .arg("--config")
             .arg(&config_path)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(stderr(&dir))
             .spawn()
@@ -501,15 +516,27 @@ fn sigterm_preempts_a_pause_in_progress() {
 
 /// A guest whose console nobody reads must not take the control plane down with it.
 #[test]
-fn an_unread_console_does_not_block_shutdown() {
+fn an_unread_serial_port_does_not_block_shutdown() {
+    let test = "an_unread_serial_port_does_not_block_shutdown";
+    shut_down_with_unread_console(test, "serial,stdio", IDLE_CMDLINE);
+}
+
+/// Linux prints all it has so far as soon as it finds the console.
+#[test]
+fn an_unread_virtio_console_does_not_block_shutdown() {
+    let test = "an_unread_virtio_console_does_not_block_shutdown";
+    shut_down_with_unread_console(test, "virtio,stdio", "console=hvc0 panic=0");
+}
+
+fn shut_down_with_unread_console(test: &str, console: &str, cmdline: &str) {
     let Some(kernel) = guest_kernel() else {
         return;
     };
-    let mut vmm = Vmm::spawn_unread("an_unread_console_does_not_block_shutdown", |_| {
+    let mut vmm = Vmm::spawn_unread(test, |_| {
         format!(
             "[dragonball]\nkvm_dev = \"/dev/kvm\"\nlogger.target = \"stderr\"\n\n\
-             [machine]\nconsole = \"serial,stdio\"\n\n\
-             [machine.boot]\nkernel = \"{}\"\ncmdline = \"{IDLE_CMDLINE}\"\n",
+             [machine]\nconsole = \"{console}\"\n\n\
+             [machine.boot]\nkernel = \"{}\"\ncmdline = \"{cmdline}\"\n",
             kernel.display()
         )
     });
@@ -526,6 +553,70 @@ fn an_unread_console_does_not_block_shutdown() {
     let status = vmm.wait();
     assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
     assert!(vmm.log().contains("Signal(Term)"), "log:\n{}", vmm.log());
+}
+
+/// Opens a new terminal. Returns its two ends: the one a terminal emulator has, and the other.
+fn open_terminal() -> (fs::File, fs::File) {
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: Both descriptors are valid for writes, and the other arguments may be null.
+    let result = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    // SAFETY: `openpty` has just opened them for its caller.
+    unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) }
+}
+
+#[test]
+fn a_virtio_console_connects_the_guest_to_a_terminal() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let (mut keyboard, terminal) = open_terminal();
+    let config = |dir: &Path| {
+        let image = root_disk::create(dir, b"", &["echo"]);
+        format!(
+            "[dragonball]\nkvm_dev = \"/dev/kvm\"\nlogger.target = \"stderr\"\n\n\
+             [machine.boot]\nkernel = \"{}\"\n\
+             cmdline = \"console=hvc0 root=/dev/vda rw reboot=k panic=1\"\n\n\
+             [machine.serial]\nendpoint = {{ type = \"file\", path = \"{}\" }}\n\n\
+             [[machine.virtio_consoles]]\nid = \"main\"\nendpoint = {{ type = \"stdio\" }}\n\n\
+             [[machine.virtio_consoles]]\nid = \"other\"\nendpoint = {{ type = \"null\" }}\n\n\
+             [[machine.disks]]\nid = \"root\"\npath = \"{}\"\n",
+            kernel.display(),
+            dir.join("serial.log").display(),
+            image.display()
+        )
+    };
+    let mut vmm = Vmm::spawn_with_stdio(
+        "a_virtio_console_connects_the_guest_to_a_terminal",
+        config,
+        terminal.try_clone().unwrap().into(),
+        |dir| fs::File::create(dir.join("stderr.txt")).unwrap().into(),
+    );
+    vmm.collect_stdout();
+    vmm.wait_for_console("init: listening");
+    // Ctrl-U is for the terminal of the guest, not for that of the host.
+    keyboard.write_all(b"wrong\x15hello\n").unwrap();
+    vmm.wait_for_console("init: heard hello");
+    assert!(!vmm.console().contains("heard wrong"), "{}", vmm.console());
+    let modes = termios::tcgetattr(&terminal).unwrap().local_modes;
+    assert!(!modes.intersects(LocalModes::ICANON | LocalModes::ISIG));
+
+    keyboard.write_all(b"exit\n").unwrap();
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+    let modes = termios::tcgetattr(&terminal).unwrap().local_modes;
+    assert!(modes.contains(LocalModes::ICANON | LocalModes::ISIG));
+    // Linux resets the console before its very last message, so this is the end.
+    vmm.wait_for_console("init: read 0, wrote 0, fsync 0");
+    assert!(vmm.dir.join("serial.log").exists());
 }
 
 #[test]

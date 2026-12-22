@@ -1,7 +1,7 @@
 //! Threads that serve devices, one for each.
 //!
 //! A worker holds nothing that lets it touch the guest until `vmm-main` sends it the
-//! [`BlockCore`] of its device, and gives the backend back when the guest resets the device.
+//! [`Core`] of its device, and gives the backend back when the guest resets the device.
 //! `vmm-main` never waits for a worker: it sends commands, and learns from reports what came of
 //! them.
 
@@ -18,7 +18,7 @@ use primitive::FunctionPath;
 use rustix::event::{self, PollFd, PollFlags};
 use rustix::io::Errno;
 use tokio::sync::mpsc as reports;
-use virtio::{BlockBackend, BlockCore, DeviceError, Progress};
+use virtio::{Backend, Core, DeviceError, DeviceKind, Progress};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 /// Unread reports the `vmm-main` channel has room for per worker: `Failed`, `Returned` and
@@ -27,7 +27,7 @@ pub(crate) const REPORTS_PER_WORKER: usize = 3;
 
 enum Command {
     /// Serve the device. Follows a [`WorkerReport::Returned`], if there was an activation before.
-    Activate(Box<BlockCore>),
+    Activate(Box<Core>),
     /// Give the backend back. Only sent to a worker that serves the device.
     Reset,
     Exit,
@@ -43,7 +43,7 @@ pub(crate) enum WorkerReport {
     /// The worker no longer uses guest memory, as the reset asked for.
     Returned {
         device: FunctionPath,
-        backend: BlockBackend,
+        backend: Backend,
     },
     Exited {
         device: FunctionPath,
@@ -71,7 +71,7 @@ pub(crate) struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    pub(crate) fn activate(&self, core: BlockCore) {
+    pub(crate) fn activate(&self, core: Core) {
         self.send(Command::Activate(Box::new(core)));
     }
 
@@ -83,12 +83,12 @@ impl WorkerHandle {
         self.send(Command::Exit);
     }
 
-    /// Signals on this have the worker look at the queue, like [`Self::ring_doorbell`].
+    /// Signals on this have the worker look at the queues, like [`Self::ring_doorbell`].
     pub(crate) fn doorbell(&self) -> &EventFd {
         &self.doorbell
     }
 
-    /// Has the worker look at the queue.
+    /// Has the worker look at the queues.
     pub(crate) fn ring_doorbell(&self) {
         // Fails only if the worker has 2^64 notifications to look at already.
         let _ = self.doorbell.write(1);
@@ -104,6 +104,7 @@ impl WorkerHandle {
 /// A worker whose thread has not been spawned yet.
 pub(crate) struct Worker {
     device: FunctionPath,
+    kind: DeviceKind,
     commands: mpsc::Receiver<Command>,
     wake: EventFd,
     doorbell: EventFd,
@@ -113,6 +114,7 @@ pub(crate) struct Worker {
 /// Creates the worker for `device`, which needs one of the reader slots of `domain`.
 pub(crate) fn new_worker(
     device: FunctionPath,
+    kind: DeviceKind,
     domain: Arc<QsbrDomain>,
 ) -> io::Result<(WorkerHandle, Worker)> {
     let (sender, receiver) = mpsc::channel();
@@ -125,6 +127,7 @@ pub(crate) fn new_worker(
     };
     let worker = Worker {
         device,
+        kind,
         commands: receiver,
         wake,
         doorbell,
@@ -158,7 +161,7 @@ impl Worker {
         reports: reports::Sender<WorkerReport>,
     ) -> io::Result<JoinHandle<()>> {
         thread::Builder::new()
-            .name(format!("disk-{}", self.device))
+            .name(format!("{}-{}", self.kind, self.device))
             .spawn(move || {
                 // Dropped last, when nothing here refers to guest memory anymore.
                 let _exited = ExitedGuard {
@@ -185,11 +188,11 @@ impl Worker {
     /// Serves the device until it is reset, or breaks if the worker has to exit.
     fn serve(
         &self,
-        mut core: BlockCore,
+        mut core: Core,
         mut reader: QsbrReader,
         reports: &reports::Sender<WorkerReport>,
     ) -> ControlFlow<(), QsbrReader> {
-        // Every request is complete when the loop gets here, so the queue can be given up.
+        // Nothing uses guest memory when the loop gets here, so the device can be given up.
         loop {
             match self.commands.try_recv() {
                 Ok(command) => return self.finish(command, core, reader, reports),
@@ -200,7 +203,7 @@ impl Worker {
             (reader, result) = core.serve_next(reader);
             match result {
                 Ok(Progress::Served) => {}
-                Ok(Progress::Idle) => self.wait(),
+                Ok(Progress::Idle) => self.wait(core.input()),
                 Err(error) => {
                     let device = self.device;
                     let _ = reports.blocking_send(WorkerReport::Failed { device, error });
@@ -217,7 +220,7 @@ impl Worker {
     fn finish(
         &self,
         command: Command,
-        core: BlockCore,
+        core: Core,
         reader: QsbrReader,
         reports: &reports::Sender<WorkerReport>,
     ) -> ControlFlow<(), QsbrReader> {
@@ -231,25 +234,30 @@ impl Worker {
             }
             Command::Exit => {
                 if let Err(error) = backend.flush() {
-                    warn!("Failed to flush the disk at {}: {error}", self.device);
+                    warn!(
+                        "Failed to flush the {} at {}: {error}",
+                        self.kind, self.device
+                    );
                 }
                 ControlFlow::Break(())
             }
         }
     }
 
-    /// Waits for the doorbell or a command.
-    fn wait(&self) {
+    /// Waits for the doorbell, a command or `input`.
+    fn wait(&self, input: Option<BorrowedFd<'_>>) {
         // SAFETY: `self` keeps both descriptors open for as long as it is borrowed.
         let [doorbell, wake] = [&self.doorbell, &self.wake]
             .map(|eventfd| unsafe { BorrowedFd::borrow_raw(eventfd.as_raw_fd()) });
-        let mut fds = [doorbell, wake].map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN));
+        // If there is no input, the doorbell takes its place.
+        let mut fds = [doorbell, wake, input.unwrap_or(doorbell)]
+            .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN));
         match event::poll(&mut fds, None) {
             Ok(_) | Err(Errno::INTR) => {}
-            Err(error) => panic!("poll two open eventfds: {error}"),
+            Err(error) => panic!("poll open file descriptors: {error}"),
         }
         // Whatever arrives from here on is seen by the next poll, and what arrived before by the
-        // caller, who looks at the commands and the queue again.
+        // caller, who looks at the commands and the device again.
         let _ = self.doorbell.read();
         let _ = self.wake.read();
     }

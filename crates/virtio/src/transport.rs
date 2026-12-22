@@ -1,3 +1,5 @@
+use std::fmt::{self, Display, Formatter};
+
 use pci::{BarIndex, Function};
 use primitive::Gpa;
 
@@ -6,6 +8,9 @@ use crate::queue::QueueConfig;
 
 /// `VIRTIO_F_VERSION_1`, without which a driver expects the legacy interface.
 const FEATURE_VERSION_1: u64 = 1 << 32;
+
+/// `VIRTIO_F_EVENT_IDX`. It is for the device to offer, because it takes care of its queues.
+pub(crate) const FEATURE_EVENT_IDX: u64 = 1 << 29;
 
 /// Vector number that stands for no interrupt.
 const NO_VECTOR: u16 = 0xffff;
@@ -42,6 +47,15 @@ const HALF: usize = 4;
 pub enum DeviceKind {
     Block = 2,
     Console = 3,
+}
+
+impl Display for DeviceKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Block => "disk",
+            Self::Console => "console",
+        })
+    }
 }
 
 /// What a device tells the driver about itself.

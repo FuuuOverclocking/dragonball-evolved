@@ -297,7 +297,6 @@ impl RunningMachine {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::io;
     use std::time::Duration;
 
     use api::boot::BootConfig;
@@ -309,7 +308,7 @@ mod tests {
     use crate::host::HostCapabilities;
     use crate::kvm::{KickSignal, KvmContext};
     use crate::lifecycle::MachineInput;
-    use crate::machine::{self, MachineSpec, MachineSpecDraft};
+    use crate::machine::{self, Consoles, MachineSpec, MachineSpecDraft};
     use crate::vcpu::{ParkEpoch, RunTarget, VcpuReport};
 
     const VCPUS: u32 = 3;
@@ -351,8 +350,7 @@ mod tests {
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let host = HostCapabilities::probe();
         let spec = MachineSpec::from_draft(&draft, &host).unwrap();
-        let machine =
-            machine::build_pvh_machine(&ctx, &host, &spec, Some(Box::new(io::sink()))).unwrap();
+        let machine = machine::build_pvh_machine(&ctx, &host, &spec, Consoles::default()).unwrap();
         let (mut machine, _) = RunningMachine::start(machine, KickSignal::install().unwrap());
 
         let scenario = async {

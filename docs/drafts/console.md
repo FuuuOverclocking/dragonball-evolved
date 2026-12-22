@@ -1,28 +1,52 @@
-# 双控制台与宿主字符端点 (草案)
+# 控制台与宿主字符端点 (草案)
 
-> 状态: 草案. 拆分自原 `docs/drafts/crates.md` (切面 5.2), 参考 QEMU (`chardev`, `mux`), Cloud Hypervisor (`--serial` / `--console`), Firecracker (`Serial`), 结论未经原型验证.
+> 状态: 草案, §1-§4 中标明的部分除外, 均已实现 (2026-12-22). 拆分自原 `docs/drafts/crates.md` (切面 5.2), 参考 QEMU (`chardev`, `mux`), Cloud Hypervisor (`--serial` / `--console`), Firecracker (`Serial`).
 
-## 1. 目标
+## 1. 配置形态
 
-同时支持:
-- 传统 `ttyS0` (`0x3f8`, 承载内核早期 `earlycon` / `console=ttyS0` 日志及调试).
-- `virtio-console` (`hvc0`, 半虚拟化控制台).
+设备与它的宿主端点是两件事, 分开描述. 设备写了才有, 不写就没有:
 
-**不实现 QEMU `mux`**, 避免劫持 `Ctrl-a` 与写阻塞.
+```toml
+[machine.boot]
+kernel  = "/path/to/vmlinux"
+cmdline = "console=hvc0 root=/dev/vda rw reboot=k panic=1"
 
-## 2. 纯状态与宿主端点 `Owner` 分离
+[machine.serial]                # ttyS0
+endpoint = { type = "file", path = "/run/vm/serial.log" }
 
-- `ttyS0` (`vmm/src/arch/x86_64/serial.rs`): 仅保存 16550 UART 寄存器 + RX FIFO (`SerialSnapshot`), 分配记录 (PIO `0x3f8..0x400`, GSI 4); 宿主 I/O 委托 chardev 端点.
-- `virtio-console` (`crates/virtio/src/devices/console.rs`): 仅保存特性位, 队列游标, 窗口尺寸与未消费 RX 缓冲 (`ConsoleSnapshot`).
-- `vmm/src/chardev/`: 独占管理不可序列化的宿主端点 `Owner`:
-  - `StdioClaim`: 进程级唯一线性令牌, 不可 `Clone`; 消耗它才可构建 `StdioEndpoint` 与绑定具体 tty fd 的 `RawTerminalGuard` (精确保存原 `termios` 并在 `Drop` / 退出时还原).
-  - `UnixEndpoint`: `UnixListener` + 当前单客户端流 + 1 MiB 断连环形输出缓冲 `SerialBuffer`.
+[[machine.virtio_consoles]]     # hvc0, 下一项是 hvc1
+id = "main"
+endpoint = { type = "stdio" }
+```
+
+| `endpoint` | 输出 | 输入 |
+| :--- | :--- | :--- |
+| `stdio` | VMM 的 stdout | VMM 的 stdin (仅 virtio-console; 串口暂无输入) |
+| `null` | 丢弃 | 无 |
+| `file` | 追加到普通文件, 不存在则创建 | 无 |
+| `unix` | 尚未实现, 启动时答复 `unsupported` | 同左 |
+
+- **短写法**: `machine.console = "<设备>,<端点>"`, 例如 `"serial,stdio"`, `"virtio,file=/run/vm/console.log"`. 它只是另一种写法: `serial,...` 等于 `serial` 小节, `virtio,...` 等于排在最前面的一个 virtio-console, ID 是 `console`. 可以与完整写法同时使用, 但串口描述两次会报错, 不会悄悄覆盖.
+- **不推导内核参数**. 用哪个控制台, 从哪个磁盘启动, 都由 `cmdline` 说明; 不写 `cmdline` 时固定为 `reboot=k panic=1`. TUI / GUI 与配置生成器负责替用户填写.
+- 跨字段的约束只有: 最多一个设备使用 `stdio`; virtio-console 最多 8 个 (Linux 的 `HVC_ALLOC_TTY_ADAPTERS`); 磁盘与 virtio-console 合计最多 31 个 (总线 0 的设备号).
+- 没有命名端点, 也不实现 QEMU 的 `mux`, 避免劫持 `Ctrl-a` 与写阻塞.
+- API 与配置一一对应: `SetSerial`, `AddVirtioConsole`, `SetConsole`.
+
+以后可以加而不影响现有写法的字段: `on_full = "drop" | "block"` (数据通道, §2.1); 一个 virtio-console 设备带多个端口的 `ports` (需要 `F_MULTIPORT`).
+
+## 2. 设备与端点
 
 ```text
-crates/vmm/src/chardev/
-├── terminal.rs   # RawTerminalGuard (精准保存/还原 termios)
-└── endpoint.rs   # ChardevEndpoint (Stdio/Unix/Null) + SerialBuffer
+crates/vmm/src/
+├── endpoint.rs        # 打开端点; RawTerminal: 保存与还原终端设置
+├── console.rs         # 有界输出队列与 `console` 线程
+└── devices/serial.rs  # ttyS0
+crates/virtio/src/console.rs   # ConsoleBackend (宿主一侧), ConsoleCore (加上队列与内存视图)
 ```
+
+- 每个 `stdio` / `file` 端点有自己的 `console` 线程负责写; 每个 virtio-console 有自己的 Worker, 负责队列与读输入 (`virtio.md` §2).
+- **终端**: virtio-console 使用 `stdio` 且 stdin 是终端时, 从启动到退出期间终端处于 raw 模式, 按键 (包括 Ctrl-C) 都交给 guest. 要停止 VMM, 就在 guest 内关机, 用 API, 或从别处发信号. VMM 被 `SIGKILL` 或崩溃时来不及还原, 需要 `stty sane`. `serial,stdio` 没有输入, 不改终端设置, Ctrl-C 仍然停止 VMM.
+- 尚未提供窗口大小 (`VIRTIO_CONSOLE_F_SIZE`), 所以 guest 中 `stty size` 是 `0 0`.
 
 ### 2.1 输出不阻塞 `vmm-main` (已实现, 2026-12-20)
 
@@ -43,11 +67,10 @@ stdout 可能一直没人读 (管道写满, 终端被 Ctrl-S 暂停), 因此只�
 
 `ttyS0` 每输出一个字节都要退出到用户态, 完整内核日志约产生 3.7 万次退出 (`slow-exit.md` §3.5). 保留它用于早期启动日志与调试, 以后在用户文档中推荐减少使用: 启动时加 `quiet`, 有了 `virtio-console` 后改用它.
 
-## 3. `Stdio` 独占: 双层保证
+### 2.3 `hvc0` 会丢失什么 (2026-12-22, 实测与源码)
 
-1. 决策层 `VmSpec::validate()` 纯函数检查, 拒绝 `serial` 与 `virtio-console` 同时配置 `Stdio`.
-2. 外壳层线性不可克隆的 `StdioClaim` 能力令牌.
+- **驱动启用之前的内核日志**. `hvc_console` 带 `CON_PRINTBUFFER`, 本应补发, 但 `virtio_console` 先注册控制台, 之后才登记端口, 补发时 `put_chars` 找不到端口而返回 `-EPIPE`, 内容被丢弃 (`drivers/char/virtio_console.c` 的 `init_port_console`). 实测从约 0.3 s 处开始有输出.
+- **最后一行 `reboot: Restarting system`**. 内核在打印它之前已经复位了 virtio 设备.
+- **过早到达的输入**. 端口登记完成之前, guest 驱动会丢弃收到的数据 (同一文件的 `in_intr`). 实测启动时就已在管道里的输入丢失, 延后 1.2 s 再写则正常 [原因由源码推断]. 单端口设备无从得知 guest 是否就绪, 所以脚本应先等到提示符再输入.
 
-## 4. 与 `crates/api` 的演进衔接
-
-当前 `crates/api/src/machine.rs` 仅含单一 `SetConsole(ConsoleConfig)`. 领域层 `VmSpec` 先行拆为 `serial: ConsoleEndpointSpec` 与 `virtio_console: ConsoleEndpointSpec` 双槽位; 后续落地基线 API 时再扩充 `SetSerial` / `SetConsole` (暂不破坏当前 `api` schema 契约与测试).
+需要完整日志时, 再配一个写文件的串口, 并在 `cmdline` 中同时写 `console=ttyS0 console=hvc0`; 登录用的 `/dev/console` 是写在最后的那个.

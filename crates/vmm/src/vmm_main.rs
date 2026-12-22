@@ -17,19 +17,23 @@ use api::{ApiError, ApiErrorKind, ApiResult, VmmRequest};
 use logger::{error_unlimited, info_unlimited, warn_unlimited};
 use tokio::sync::{mpsc, watch};
 use tokio::time;
+use virtio::ConsoleBackend;
 
+use crate::ProcessContext;
 use crate::console::ConsoleThread;
+use crate::endpoint::{self, RawTerminal};
 use crate::host::HostCapabilities;
 use crate::kvm::{KickSignal, KvmContext};
 use crate::lifecycle::{
     Effect, ExitFacts, HostSignal, Input, MachineInput, Next, Spawned, Step, Vmm, VmmExit,
 };
-use crate::machine::{self, BuildError, MachineSpec, MachineSpecDraft, RunningMachine};
+use crate::machine::{
+    self, BuildError, Consoles, Endpoint, MachineSpec, MachineSpecDraft, RunningMachine,
+};
 use crate::pause_waiters::PauseWaiters;
 use crate::process_ctx::UpdateLoggerFn;
 use crate::vcpu::RunTarget;
 use crate::vmm_server::VmmServer;
-use crate::{ProcessContext, endpoint};
 
 /// How long an exiting VMM waits for the guest's last console output to be read.
 const CONSOLE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -52,8 +56,16 @@ struct Shell {
     /// The state [`Self::observe`] saw last.
     state: VmState,
     pause_waiters: PauseWaiters,
-    /// Writes out the console of the launched machine, and outlives it.
-    console: Option<ConsoleThread>,
+    console_output: ConsoleOutput,
+}
+
+/// What is left of the consoles of the launched machine once it is gone.
+#[derive(Default)]
+struct ConsoleOutput {
+    /// Write out what the guest printed.
+    threads: Vec<ConsoleThread>,
+    /// Restores the terminal when dropped.
+    terminal: Option<RawTerminal>,
 }
 
 /// Runs the VMM until it exits, then winds down what outlives the machine.
@@ -71,11 +83,11 @@ pub(crate) async fn run(server: VmmServer, ctx: ProcessContext) -> VmmExit {
         machine: None,
         state: VmState::default(),
         pause_waiters: PauseWaiters::default(),
-        console: None,
+        console_output: ConsoleOutput::default(),
     };
     let facts = drive(Vmm::default(), &mut shell, &mut sources).await;
 
-    wind_down(sources.requests, shell.pause_waiters, shell.console).await;
+    wind_down(sources.requests, shell.pause_waiters, shell.console_output).await;
 
     let exit = VmmExit::new(facts);
     if exit.code() == 0 {
@@ -86,12 +98,12 @@ pub(crate) async fn run(server: VmmServer, ctx: ProcessContext) -> VmmExit {
     exit
 }
 
-/// Answers the requests still waiting or queued, then gives the `console` thread time to write out
+/// Answers the requests still waiting or queued, then gives the `console` threads time to write out
 /// the guest's last output.
 async fn wind_down(
     requests: Option<mpsc::Receiver<VmmRequest>>,
     mut pause_waiters: PauseWaiters,
-    console: Option<ConsoleThread>,
+    console_output: ConsoleOutput,
 ) {
     pause_waiters.preempt();
     if let Some(mut requests) = requests {
@@ -100,11 +112,14 @@ async fn wind_down(
             request.reject(ApiError::new(ApiErrorKind::ShuttingDown, "VMM is exiting"));
         }
     }
-    if let Some(console) = console
-        && !console.wait(CONSOLE_DRAIN_TIMEOUT)
-    {
-        warn_unlimited!("Nobody reads the guest console; its last output is lost");
+    let ConsoleOutput { threads, terminal } = console_output;
+    let deadline = Instant::now() + CONSOLE_DRAIN_TIMEOUT;
+    for thread in threads {
+        if !thread.wait(deadline.saturating_duration_since(Instant::now())) {
+            warn_unlimited!("Nobody reads a guest console; its last output is lost");
+        }
     }
+    drop(terminal);
 }
 
 /// Feeds inputs to `vmm` until it decides to exit.
@@ -241,20 +256,12 @@ impl Shell {
             KickSignal::install().map_err(|error| ApiError::new(ApiErrorKind::Internal, error))?;
         let host = HostCapabilities::probe();
         let spec = MachineSpec::from_draft(draft, &host)?;
-        let (serial, console_thread) = spec
-            .serial()
-            .map(endpoint::open_output)
-            .transpose()
-            .map_err(|error| {
-                let message = format_args!("open the endpoint of the serial port: {error}");
-                ApiError::new(ApiErrorKind::InvalidArgument, message)
-            })?
-            .unzip();
-        if serial.is_none() {
+        let (consoles, threads) = open_consoles(&spec)?;
+        if spec.serial().is_none() && spec.virtio_consoles().is_empty() {
             warn_unlimited!("The VM has no console, so nobody sees what it prints");
         }
         let machine =
-            machine::build_pvh_machine(&self.kvm_ctx, &host, &spec, serial).map_err(|error| {
+            machine::build_pvh_machine(&self.kvm_ctx, &host, &spec, consoles).map_err(|error| {
                 let kind = match error {
                     BuildError::BootKernel(_) | BuildError::OpenDisk { .. } => {
                         ApiErrorKind::InvalidArgument
@@ -268,11 +275,45 @@ impl Shell {
             spec.vcpu_count(),
             spec.mem_size() >> 20
         );
+        // Only a virtio console has input.
+        let terminal = if spec.virtio_consoles().contains(&Endpoint::Stdio) {
+            RawTerminal::enter().unwrap_or_else(|error| {
+                warn_unlimited!("Failed to set up the terminal for the guest: {error}");
+                None
+            })
+        } else {
+            None
+        };
         let (machine, spawned) = RunningMachine::start(machine, kick);
         self.machine = Some(machine);
-        self.console = console_thread.flatten();
+        self.console_output = ConsoleOutput { threads, terminal };
         Ok(spawned)
     }
+}
+
+/// Opens the host side of the character devices `spec` describes. Also returns the threads that
+/// write out what they print.
+fn open_consoles(spec: &MachineSpec) -> ApiResult<(Consoles, Vec<ConsoleThread>)> {
+    let open = |endpoint: &Endpoint| {
+        endpoint::open(endpoint).map_err(|error| {
+            let message = format_args!("open the console endpoint {endpoint:?}: {error}");
+            ApiError::new(ApiErrorKind::InvalidArgument, message)
+        })
+    };
+    let mut consoles = Consoles::default();
+    let mut threads = Vec::new();
+    if let Some(endpoint) = spec.serial() {
+        let streams = open(endpoint)?;
+        consoles.serial = Some(streams.output);
+        threads.extend(streams.thread);
+    }
+    for endpoint in spec.virtio_consoles() {
+        let streams = open(endpoint)?;
+        let console = ConsoleBackend::new(streams.input, streams.output);
+        consoles.virtio.push(console);
+        threads.extend(streams.thread);
+    }
+    Ok((consoles, threads))
 }
 
 #[cfg(test)]
@@ -289,7 +330,7 @@ mod tests {
     use tokio::sync::watch;
     use tokio::time;
 
-    use super::{Shell, Sources, drive, wind_down};
+    use super::{ConsoleOutput, Shell, Sources, drive, wind_down};
     use crate::arch::x86_64::pvh;
     use crate::devices::serial::testing::CaptureConsole;
     use crate::host::HostCapabilities;
@@ -297,7 +338,7 @@ mod tests {
     use crate::lifecycle::{
         self, ExitFacts, GuestExitEvent, HostSignal, HostStopTrigger, Running, testing,
     };
-    use crate::machine::{self, MachineSpec, MachineSpecDraft, RunningMachine};
+    use crate::machine::{self, Consoles, MachineSpec, MachineSpecDraft, RunningMachine};
     use crate::pause_waiters::{PAUSE_TIMEOUT, PauseWaiters};
     use crate::root_disk;
 
@@ -338,8 +379,11 @@ mod tests {
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let host = HostCapabilities::probe();
         let console = CaptureConsole::default();
-        let machine =
-            machine::build_pvh_machine(&ctx, &host, spec, Some(Box::new(console.clone()))).unwrap();
+        let consoles = Consoles {
+            serial: Some(Box::new(console.clone())),
+            virtio: vec![],
+        };
+        let machine = machine::build_pvh_machine(&ctx, &host, spec, consoles).unwrap();
         let signal = KickSignal::install().unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -357,7 +401,7 @@ mod tests {
                 machine: Some(machine),
                 state: VmState::default(),
                 pause_waiters: PauseWaiters::default(),
-                console: None,
+                console_output: ConsoleOutput::default(),
             };
             let (signals_tx, signals) = watch::channel(BTreeSet::new());
             let mut sources = Sources {
@@ -392,7 +436,7 @@ mod tests {
             machine: None,
             state: VmState::default(),
             pause_waiters: PauseWaiters::default(),
-            console: None,
+            console_output: ConsoleOutput::default(),
         };
         let mut sources = Sources {
             requests: None,
@@ -416,7 +460,7 @@ mod tests {
         let mut pause_waiters = PauseWaiters::default();
         let (sender, receiver) = oneshot::channel();
         pause_waiters.add(Instant::now(), sender.into());
-        wind_down(None, pause_waiters, None).await;
+        wind_down(None, pause_waiters, ConsoleOutput::default()).await;
         let answer = receiver.try_recv().unwrap();
         assert_eq!(answer.unwrap_err().kind(), ApiErrorKind::ShuttingDown);
     }

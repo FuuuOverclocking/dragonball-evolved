@@ -1,5 +1,11 @@
+use memory::ViewGuard;
 use primitive::Gpa;
-use virtio_queue::{Error, Queue, QueueT};
+use virtio_queue::{Error, Queue, QueueOwnedT, QueueT};
+use vmm_sys_util::eventfd::EventFd;
+
+use crate::chain::{Buffers, Chain};
+use crate::device::{DeviceError, Progress};
+use crate::transport::{Activation, FEATURE_EVENT_IDX};
 
 /// Where the driver placed a split virtqueue (Virtio 1.4, 2.7), checked as far as that is possible
 /// without looking at guest memory.
@@ -71,6 +77,74 @@ impl QueueConfig {
         queue.set_event_idx(event_idx);
         queue.set_ready(true);
         Ok(queue)
+    }
+}
+
+/// A queue in use, from the side of the device.
+///
+/// After an error it must not be used again until the driver has reset the device.
+#[derive(Debug)]
+pub(crate) struct DeviceQueue {
+    queue: Queue,
+    /// What to signal after using buffers. `None` if the driver polls.
+    interrupt: Option<EventFd>,
+}
+
+impl DeviceQueue {
+    /// Takes over the queue at `index` as the driver set it up.
+    pub(crate) fn new(
+        activation: &Activation,
+        index: u16,
+        interrupt: Option<EventFd>,
+    ) -> Result<Self, DeviceError> {
+        let setup = activation.queues.get(usize::from(index)).copied().flatten();
+        let setup = setup.ok_or(DeviceError::NoQueue(index))?;
+        let event_idx = activation.features & FEATURE_EVENT_IDX != 0;
+        Ok(Self {
+            queue: setup.config.to_queue(event_idx)?,
+            interrupt,
+        })
+    }
+
+    /// Takes the next chain of buffers. If there is none, [`Progress::Idle`] means that the driver
+    /// sends a notification with the next one.
+    pub(crate) fn take(
+        &mut self,
+        view: &ViewGuard<'_>,
+    ) -> Result<Result<Chain, Progress>, DeviceError> {
+        let memory = view.short_view();
+        if !self.queue.is_valid(&memory) {
+            return Err(DeviceError::QueueOutsideMemory);
+        }
+        let Some(chain) = self.queue.iter(&memory)?.next() else {
+            let more = self.queue.enable_notification(&memory)?;
+            return Ok(Err(if more {
+                Progress::Served
+            } else {
+                Progress::Idle
+            }));
+        };
+        let head = chain.head_index();
+        let buffers = Buffers::collect(chain).ok_or(DeviceError::Chain { head })?;
+        Ok(Ok(Chain { head, buffers }))
+    }
+
+    /// Gives the chain at `head` back to the driver, with `written` bytes in its writable buffers.
+    pub(crate) fn complete(
+        &mut self,
+        view: &ViewGuard<'_>,
+        head: u16,
+        written: u32,
+    ) -> Result<(), DeviceError> {
+        let memory = view.short_view();
+        self.queue.add_used(&memory, head, written)?;
+        if self.queue.needs_notification(&memory)?
+            && let Some(interrupt) = &self.interrupt
+        {
+            // Fails only if 2^64 interrupts are pending, and then this one makes no difference.
+            let _ = interrupt.write(1);
+        }
+        Ok(())
     }
 }
 

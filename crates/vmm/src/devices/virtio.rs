@@ -1,48 +1,51 @@
-//! `vmm-main`'s side of a disk: its registers, and who has its backend.
+//! `vmm-main`'s side of a virtio device: its registers, and who has its backend.
 
+use std::io;
 use std::sync::Arc;
 
 use logger::{error, warn};
 use memory::ViewCell;
 use primitive::FunctionPath;
-use virtio::{Activation, BlockBackend, BlockCore, Effect, Transport};
+use virtio::{Activation, Backend, Core, DeviceKind, Effect, Transport};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::worker::{WorkerHandle, WorkerReport};
 
-pub(crate) struct BlockDevice {
-    /// Where the disk is, for messages.
+pub(crate) struct VirtioDevice {
+    /// What the device is and where, for messages.
+    kind: DeviceKind,
     path: FunctionPath,
     transport: Transport,
-    backend: Backend,
+    backend: BackendOwner,
     /// What to signal for each MSI-X vector.
     interrupts: Vec<EventFd>,
     memory: Arc<ViewCell>,
     worker: WorkerHandle,
 }
 
-/// Who has the backend of a disk.
-enum Backend {
-    /// Nobody serves the disk.
-    Here(BlockBackend),
+/// Who has the backend of a device.
+enum BackendOwner {
+    /// Nobody serves the device.
+    Here(Backend),
     WithWorker,
-    /// The worker is gone and took it along, so the disk is broken for good.
+    /// The worker is gone and took it along, so the device is broken for good.
     Lost,
 }
 
-impl BlockDevice {
+impl VirtioDevice {
     pub(crate) fn new(
         path: FunctionPath,
         transport: Transport,
-        backend: BlockBackend,
+        backend: Backend,
         interrupts: Vec<EventFd>,
         memory: Arc<ViewCell>,
         worker: WorkerHandle,
     ) -> Self {
         Self {
+            kind: backend.kind(),
             path,
             transport,
-            backend: Backend::Here(backend),
+            backend: BackendOwner::Here(backend),
             interrupts,
             memory,
             worker,
@@ -71,23 +74,26 @@ impl BlockDevice {
         self.worker.exit();
     }
 
-    /// Takes note of what the worker of this disk reports.
+    /// Takes note of what the worker of this device reports.
     pub(crate) fn on_report(&mut self, report: WorkerReport) {
         match report {
             WorkerReport::Failed { error, .. } => {
-                warn!("The disk at {} stops: {error}", self.path);
+                warn!("The {} at {} stops: {error}", self.kind, self.path);
                 self.fail();
             }
             WorkerReport::Returned { backend, .. } => {
-                self.backend = Backend::Here(backend);
+                self.backend = BackendOwner::Here(backend);
                 self.transport.finish_reset();
             }
             WorkerReport::Exited { panicked, .. } => {
                 // Otherwise it was told to exit.
                 if panicked {
-                    error!("The disk at {} is lost: its worker panicked", self.path);
+                    error!(
+                        "The {} at {} is lost: its worker panicked",
+                        self.kind, self.path
+                    );
                 }
-                self.backend = Backend::Lost;
+                self.backend = BackendOwner::Lost;
                 // Do not leave the driver waiting for a reset that nobody finishes.
                 if self.transport.is_resetting() {
                     self.transport.finish_reset();
@@ -102,8 +108,8 @@ impl BlockDevice {
         match effect {
             Effect::Activate(activation) => self.activate(&activation),
             Effect::Reset => match self.backend {
-                Backend::WithWorker => self.worker.reset(),
-                Backend::Here(_) | Backend::Lost => self.transport.finish_reset(),
+                BackendOwner::WithWorker => self.worker.reset(),
+                BackendOwner::Here(_) | BackendOwner::Lost => self.transport.finish_reset(),
             },
             Effect::Notify(_) => self.worker.ring_doorbell(),
             Effect::ConfigChanged { vector } => {
@@ -115,33 +121,35 @@ impl BlockDevice {
     }
 
     fn activate(&mut self, activation: &Activation) {
-        let backend = match std::mem::replace(&mut self.backend, Backend::WithWorker) {
-            Backend::Here(backend) => backend,
-            other @ (Backend::WithWorker | Backend::Lost) => {
+        let backend = match std::mem::replace(&mut self.backend, BackendOwner::WithWorker) {
+            BackendOwner::Here(backend) => backend,
+            other @ (BackendOwner::WithWorker | BackendOwner::Lost) => {
                 self.backend = other;
                 self.fail();
                 return;
             }
         };
-        let vector = activation.queues.first().copied().flatten();
-        let interrupt = vector
-            .and_then(|queue| self.interrupts.get(usize::from(queue.vector?)))
-            .map(EventFd::try_clone)
-            .transpose();
-        let interrupt = match interrupt {
-            Ok(interrupt) => interrupt,
-            Err(error) => {
-                warn!("The disk at {} cannot start: {error}", self.path);
-                self.backend = Backend::Here(backend);
+        let interrupts = activation.queues.iter().map(|queue| {
+            let vector = queue.as_ref()?.vector?;
+            self.interrupts.get(usize::from(vector))
+        });
+        let interrupts = interrupts
+            .map(|interrupt| interrupt.map(EventFd::try_clone).transpose())
+            .collect();
+        let interrupts = match interrupts {
+            Ok(interrupts) => interrupts,
+            Err::<_, io::Error>(error) => {
+                warn!("The {} at {} cannot start: {error}", self.kind, self.path);
+                self.backend = BackendOwner::Here(backend);
                 self.fail();
                 return;
             }
         };
-        match BlockCore::new(backend, activation, interrupt, Arc::clone(&self.memory)) {
+        match Core::new(backend, activation, interrupts, Arc::clone(&self.memory)) {
             Ok(core) => self.worker.activate(core),
             Err((backend, error)) => {
-                warn!("The disk at {} cannot start: {error}", self.path);
-                self.backend = Backend::Here(backend);
+                warn!("The {} at {} cannot start: {error}", self.kind, self.path);
+                self.backend = BackendOwner::Here(backend);
                 self.fail();
             }
         }
@@ -163,6 +171,7 @@ mod tests {
     use memory::{HostMemory, LeaseTable, QsbrDomain, ViewSnapshot};
     use primitive::{DevFn, Gpa};
     use tokio::sync::mpsc;
+    use virtio::BlockBackend;
 
     use super::*;
     use crate::arch::x86_64::memory::plan_guest_ram;
@@ -184,7 +193,7 @@ mod tests {
 
     /// A disk whose worker runs, and the driver's side of it.
     struct Fixture {
-        disk: BlockDevice,
+        disk: VirtioDevice,
         reports: mpsc::Receiver<WorkerReport>,
         thread: JoinHandle<()>,
         /// Blocks when read until the disk interrupts.
@@ -196,7 +205,7 @@ mod tests {
         fn new(test: &str) -> Self {
             let file = std::env::temp_dir().join(format!("dbe-disk-{}-{test}", std::process::id()));
             fs::write(&file, [7; 512]).unwrap();
-            let backend = BlockBackend::open(&file, false, "disk").unwrap();
+            let backend = Backend::Block(BlockBackend::open(&file, false, "disk").unwrap());
             fs::remove_file(&file).unwrap();
 
             let size = 128 << 20;
@@ -215,13 +224,14 @@ mod tests {
             let memory = Arc::new(ViewCell::new(Box::new(snapshot.unwrap())));
 
             let path = FunctionPath::on_root_bus(DevFn::new(1, 0).unwrap());
-            let (handle, worker) = worker::new_worker(path, Arc::new(QsbrDomain::new(1))).unwrap();
+            let (handle, worker) =
+                worker::new_worker(path, DeviceKind::Block, Arc::new(QsbrDomain::new(1))).unwrap();
             let interrupt = EventFd::new(0).unwrap();
-            let interrupts = vec![interrupt.try_clone().unwrap()];
             let transport = Transport::new(backend.description());
+            let interrupts = vec![interrupt.try_clone().unwrap()];
             let (sender, reports) = mpsc::channel(worker::REPORTS_PER_WORKER);
             Self {
-                disk: BlockDevice::new(path, transport, backend, interrupts, memory, handle),
+                disk: VirtioDevice::new(path, transport, backend, interrupts, memory, handle),
                 reports,
                 thread: worker.spawn(sender).unwrap(),
                 interrupt,

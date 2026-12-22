@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use memory::{AccessError, GuestReadLease, GuestWriteLease, QsbrReader, ViewCell, ViewGuard};
 use primitive::Gpa;
-use virtio_queue::desc::split::Descriptor;
-use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vmm_sys_util::eventfd::EventFd;
 
+use crate::chain::{Buffers, Chain, split_at, total_len};
+use crate::device::{DeviceError, Progress};
 use crate::file_io;
-use crate::transport::{Activation, DeviceDescription, DeviceKind};
+use crate::queue::DeviceQueue;
+use crate::transport::{Activation, DeviceDescription, DeviceKind, FEATURE_EVENT_IDX};
 
 const SECTOR_SIZE: u64 = 512;
 const QUEUE_SIZE: u16 = 256;
@@ -23,7 +24,6 @@ const MAX_SEGMENTS: u32 = QUEUE_SIZE as u32 - 2;
 const FEATURE_SEG_MAX: u64 = 1 << 2;
 const FEATURE_READ_ONLY: u64 = 1 << 5;
 const FEATURE_FLUSH: u64 = 1 << 9;
-const FEATURE_EVENT_IDX: u64 = 1 << 29;
 
 // Request types (5.2.6).
 const TYPE_IN: u32 = 0;
@@ -114,10 +114,12 @@ impl BlockBackend {
 
     /// Returns `None` if there is no room for the header or the status, so that the driver cannot
     /// even be told what is wrong.
-    fn parse(&self, view: &ViewGuard<'_>, head: u16, buffers: Buffers) -> Option<Request> {
-        let (header_buffers, output) = split_at(buffers.readable, HEADER_SIZE)?;
-        let data_len = total_len(&buffers.writable).checked_sub(1)?;
-        let (input, status) = split_at(buffers.writable, data_len)?;
+    fn parse(&self, view: &ViewGuard<'_>, chain: Chain) -> Option<Request> {
+        let Chain { head, buffers } = chain;
+        let Buffers { readable, writable } = buffers;
+        let (header_buffers, output) = split_at(readable, HEADER_SIZE)?;
+        let data_len = total_len(&writable).checked_sub(1)?;
+        let (input, status) = split_at(writable, data_len)?;
         let &[(status_addr, _)] = status.as_slice() else {
             return None;
         };
@@ -194,37 +196,11 @@ impl BlockBackend {
     }
 }
 
-/// The driver broke the rules of the queue. The device stops until it is reset.
-#[derive(Debug, thiserror::Error)]
-pub enum DeviceError {
-    #[error("the driver does not use the request queue")]
-    NoQueue,
-    #[error("virtqueue: {0}")]
-    Queue(#[from] virtio_queue::Error),
-    #[error("the areas of the virtqueue are not in guest memory")]
-    QueueOutsideMemory,
-    #[error("malformed descriptor chain {head}")]
-    Chain { head: u16 },
-    #[error("status byte: {0}")]
-    Status(#[source] AccessError),
-}
-
-/// What [`BlockCore::serve_next`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Progress {
-    /// There may be more requests.
-    Served,
-    /// There are none, and the driver sends a notification with the next one.
-    Idle,
-}
-
 /// Everything it takes to serve a disk, and so the permission to access guest memory for it.
 #[derive(Debug)]
 pub struct BlockCore {
     backend: BlockBackend,
-    queue: Queue,
-    /// `None` if the driver polls.
-    interrupt: Option<EventFd>,
+    queue: DeviceQueue,
     memory: Arc<ViewCell>,
 }
 
@@ -252,31 +228,26 @@ struct Request {
 }
 
 impl BlockCore {
-    /// Combines `backend` with what the driver set up. `interrupt` is what to signal after using
-    /// buffers. Gives `backend` back if the driver set up no queue.
-    pub fn new(
+    /// Combines `backend` with what the driver set up, unless there is something wrong with that.
+    /// `interrupt` is what to signal after using buffers.
+    pub(crate) fn new(
         backend: BlockBackend,
         activation: &Activation,
         interrupt: Option<EventFd>,
         memory: Arc<ViewCell>,
     ) -> Result<Self, (BlockBackend, DeviceError)> {
-        let Some(setup) = activation.queues.first().copied().flatten() else {
-            return Err((backend, DeviceError::NoQueue));
-        };
-        let event_idx = activation.features & FEATURE_EVENT_IDX != 0;
-        match setup.config.to_queue(event_idx) {
+        match DeviceQueue::new(activation, 0, interrupt) {
             Ok(queue) => Ok(Self {
                 backend,
                 queue,
-                interrupt,
                 memory,
             }),
-            Err(error) => Err((backend, error.into())),
+            Err(error) => Err((backend, error)),
         }
     }
 
     /// Gives up serving the disk.
-    pub fn into_backend(self) -> BlockBackend {
+    pub(crate) fn into_backend(self) -> BlockBackend {
         self.backend
     }
 
@@ -284,7 +255,7 @@ impl BlockCore {
     /// `reader` is offline.
     ///
     /// After an error the device must not be used again until the driver resets it.
-    pub fn serve_next(
+    pub(crate) fn serve_next(
         &mut self,
         reader: QsbrReader,
     ) -> (QsbrReader, Result<Progress, DeviceError>) {
@@ -313,66 +284,30 @@ impl BlockCore {
         };
 
         let mut online = reader.online();
-        let completed = complete(
-            &mut self.queue,
-            self.interrupt.as_ref(),
-            &online.view(&self.memory),
-            request.head,
-            request.status_addr,
-            status,
-            written as u32,
-        );
+        let view = online.view(&self.memory);
+        let completed = view
+            .write(request.status_addr, &[status as u8])
+            .map_err(DeviceError::Buffer)
+            .and_then(|()| self.queue.complete(&view, request.head, written as u32));
         (online.offline(), completed.map(|()| Progress::Served))
     }
 }
 
 /// Takes a request from the queue, or finds out what else there is to do.
 fn take(
-    queue: &mut Queue,
+    queue: &mut DeviceQueue,
     backend: &BlockBackend,
     view: &ViewGuard<'_>,
 ) -> Result<Result<Request, Progress>, DeviceError> {
-    let memory = view.short_view();
-    if !queue.is_valid(&memory) {
-        return Err(DeviceError::QueueOutsideMemory);
-    }
-    let Some(chain) = queue.iter(&memory)?.next() else {
-        let more = queue.enable_notification(&memory)?;
-        return Ok(Err(if more {
-            Progress::Served
-        } else {
-            Progress::Idle
-        }));
+    let chain = match queue.take(view)? {
+        Ok(chain) => chain,
+        Err(progress) => return Ok(Err(progress)),
     };
-    let head = chain.head_index();
-    let buffers = Buffers::collect(chain).ok_or(DeviceError::Chain { head })?;
+    let head = chain.head;
     backend
-        .parse(view, head, buffers)
+        .parse(view, chain)
         .map(Ok)
         .ok_or(DeviceError::Chain { head })
-}
-
-/// Tells the driver about the outcome of a request.
-fn complete(
-    queue: &mut Queue,
-    interrupt: Option<&EventFd>,
-    view: &ViewGuard<'_>,
-    head: u16,
-    status_addr: Gpa,
-    status: Status,
-    written: u32,
-) -> Result<(), DeviceError> {
-    view.write(status_addr, &[status as u8])
-        .map_err(DeviceError::Status)?;
-    let memory = view.short_view();
-    queue.add_used(&memory, head, written)?;
-    if queue.needs_notification(&memory)?
-        && let Some(interrupt) = interrupt
-    {
-        // Fails only if 2^64 interrupts are pending, and then this one makes no difference.
-        let _ = interrupt.write(1);
-    }
-    Ok(())
 }
 
 /// Returns the byte at which `len` bytes at `sector` start, if they are whole sectors of a disk
@@ -385,66 +320,6 @@ const fn byte_offset(sector: u64, len: u64, sectors: u64) -> Option<u64> {
         Some(end) if end <= sectors => sector.checked_mul(SECTOR_SIZE),
         _ => None,
     }
-}
-
-/// The non-empty buffers of a descriptor chain, by who may write to them.
-struct Buffers {
-    readable: Vec<(Gpa, usize)>,
-    writable: Vec<(Gpa, usize)>,
-}
-
-impl Buffers {
-    /// Returns `None` if the chain is broken. It ends early where a descriptor does not exist or
-    /// where it runs in a circle, which shows in a last descriptor that is not the last.
-    fn collect(chain: impl Iterator<Item = Descriptor>) -> Option<Self> {
-        let mut buffers = Self {
-            readable: Vec::new(),
-            writable: Vec::new(),
-        };
-        let mut complete = false;
-        for descriptor in chain {
-            complete = !descriptor.has_next();
-            let writable = descriptor.is_write_only();
-            if !writable && !buffers.writable.is_empty() {
-                return None;
-            }
-            let side = if writable {
-                &mut buffers.writable
-            } else {
-                &mut buffers.readable
-            };
-            if descriptor.len() > 0 {
-                side.push((descriptor.addr().0.into(), descriptor.len() as usize));
-            }
-        }
-        complete.then_some(buffers)
-    }
-}
-
-fn total_len(buffers: &[(Gpa, usize)]) -> usize {
-    buffers.iter().map(|(_, len)| len).sum()
-}
-
-/// Splits `buffers` after `at` bytes. Returns `None` if they are shorter, or leave the address
-/// space.
-#[expect(clippy::type_complexity, reason = "two lists of buffers")]
-fn split_at(
-    buffers: Vec<(Gpa, usize)>,
-    at: usize,
-) -> Option<(Vec<(Gpa, usize)>, Vec<(Gpa, usize)>)> {
-    let (mut before, mut after) = (Vec::new(), Vec::new());
-    let mut left = at;
-    for (addr, len) in buffers {
-        let taken = left.min(len);
-        left -= taken;
-        if taken > 0 {
-            before.push((addr, taken));
-        }
-        if taken < len {
-            after.push((addr.checked_add(taken as u64)?, len - taken));
-        }
-    }
-    (left == 0).then_some((before, after))
 }
 
 #[cfg(test)]

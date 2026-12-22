@@ -3,6 +3,7 @@
  * the console how that went, and reboots.
  *
  * Empty files on the disk ask for more:
+ *   /echo    first repeats what is typed on the console, up to a line that says "exit"
  *   /rescan  first removes the second disk and finds it again
  *   /spin    writes to the disk forever instead of rebooting
  */
@@ -34,10 +35,23 @@ static void check_second_disk(const char *when) {
     printf("init: second disk %s: %s", when, line);
 }
 
+static void echo(void) {
+    char line[256];
+    printf("init: listening\n");
+    fflush(stdout);
+    while (fgets(line, sizeof(line), stdin) && strcmp(line, "exit\n") != 0) {
+        printf("init: heard %s", line);
+        fflush(stdout);
+    }
+}
+
 int main(void) {
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
-    int console = open("/dev/console", O_WRONLY);
+    int console = open("/dev/console", O_RDWR);
+    dup2(console, 0);
     dup2(console, 1);
+    if (access("/echo", F_OK) == 0)
+        echo();
     if (access("/rescan", F_OK) == 0) {
         mount("sysfs", "/sys", "sysfs", 0, 0);
         check_second_disk("at boot");
