@@ -46,26 +46,31 @@ unpack() {
     return $status
 }
 
-# 把 specs/ 下每个 PDF 抽成同名 .txt，逐行前缀 p<页号>：grep 命中即得页码，
-# 再用 pdftotext -layout -f N -l N 读该页原文。页号即 PDF 物理页。
-# 只有 intel-sdm、intel-mp、PCIe Base 非 PDF 不可；ACPI、UEFI、virtio 请直接查
-# specs/ 下的 .rst/.tex 源码，章节结构和交叉引用都在，比转出来的文本更准。
-pdf_to_txt() {
-    local dest=$1 pdf count=0
+# 把单个 PDF 抽成同名 .txt, 逐行前缀 p<页号>: grep 命中即得页码,
+# 再用 pdftotext -layout -f N -l N 读该页原文. 页号即 PDF 物理页.
+# ACPI、UEFI、virtio 请优先查 specs/ 下的 .rst/.tex 源码, 章节结构和交叉引用都在,
+# 比转出来的文本更准.
+extract_pdf_txt() {
+    local dest=$1 pdf=$2
+    pdftotext -layout "$pdf" - |
+        awk -v RS='\f' '{n=split($0,L,"\n"); for(i=1;i<=n;i++) print "p" NR "\t" L[i]}' \
+        >"$dest"
+}
+
+sync_pdf_to_txt() {
     if ! command -v pdftotext >/dev/null; then
         echo "pdftotext not found: install poppler-utils" >&2
-        return 1
+        failed+=("specs-pdf-to-txt")
+        return
     fi
-    mkdir -p "$dest" || return
+    local pdf count=0
     while IFS= read -r pdf; do
-        echo "    $pdf"
-        pdftotext -layout "$pdf" - |
-            awk -v RS='\f' '{n=split($0,L,"\n"); for(i=1;i<=n;i++) print "p" NR "\t" L[i]}' \
-            >"$dest/$(basename "$pdf" .pdf).txt" || return
+        run extract_pdf_txt "specs-pdf-to-txt/$(basename "$pdf" .pdf).txt" "$pdf"
         count=$((count + 1))
-    done < <(find "$refs/specs" -name '*.pdf')
-    # 规范下载失败时不要留下空目录，否则重跑会被当作已完成而跳过。
-    ((count))
+    done < <(find "$refs/specs" -name '*.pdf' | sort)
+    if ((!count)); then
+        failed+=("specs-pdf-to-txt")
+    fi
 }
 
 run clone firecracker https://github.com/firecracker-microvm/firecracker.git
@@ -90,8 +95,39 @@ run download specs/intel-mp-1.4.pdf https://pdos.csail.mit.edu/6.828/2018/readin
 # POST https://docs.amd.com/api/khub/documents/search '{"query":"24593"}' 查到。
 run download specs/amd-apm-vol2.pdf https://docs.amd.com/api/khub/documents/LNBl5evreogi0r25VIFF2g/content
 
-# 依赖上面的 PDF，必须最后执行。
-run pdf_to_txt specs-pdf-to-txt
+# ARM64 规范: documentation-service.arm.com 的 static ID 绑定具体修订版;
+# 新版可查 https://documentation-service.arm.com/documentation/<doc_id>/latest 的 _links.resources.
+# Arm Architecture Reference Manual for A-profile (DDI 0487 N.a, EAC).
+run download specs/arm-arm-a-profile.pdf https://documentation-service.arm.com/static/6b23e30a104f53664ed8b38b
+# Arm GICv3 and GICv4 Architecture Specification (IHI 0069 H.c, EAC).
+run download specs/arm-gic-v3-v4.pdf https://documentation-service.arm.com/static/6b21a2f9a1e90e2fe4c5472a
+# Arm SMMUv3 Architecture Specification (IHI 0070 H.a, EAC).
+run download specs/arm-smmu-v3.pdf https://documentation-service.arm.com/static/6af19af08dd1453dd1a3c5d2
+# Arm IO Remapping Table (IORT) Platform Design Document (DEN 0049 E.f, REL).
+run download specs/arm-iort.pdf https://documentation-service.arm.com/static/664381bb38084307512b9c43
+# Arm Base System Architecture 1.3 (DEN 0094 F, EAC).
+run download specs/arm-bsa.pdf https://documentation-service.arm.com/static/6b17dbe23c59a124795fbce0
+# Arm Server Base System Architecture 8.0 (DEN 0029 J, EAC).
+run download specs/arm-sbsa.pdf https://documentation-service.arm.com/static/68c934bd8a337a2bc66460b3
+# Arm Base Boot Requirements 2.2 (DEN 0044 I, REL).
+run download specs/arm-bbr.pdf https://documentation-service.arm.com/static/68512137d12d1a1df64f239d
+# Arm Power State Coordination Interface (DEN 0022 F.b, REL).
+run download specs/arm-psci.pdf https://documentation-service.arm.com/static/6703a8b8d7e4b739d817e10d
+# Arm SMC Calling Convention 1.7 (DEN 0028 H, EAC1).
+run download specs/arm-smccc.pdf https://documentation-service.arm.com/static/6afac7a1fc9a171e629eba1f
+# Arm Paravirtualized Time for Arm-based Systems 1.0 (DEN 0057 A.b, REL).
+run download specs/arm-pv-time.pdf https://documentation-service.arm.com/static/62a71a4cb334256d9ea8b4fd
+# Arm PrimeCell UART (PL011) TRM (DDI 0183 G, r1p5).
+run download specs/arm-pl011-uart.pdf https://documentation-service.arm.com/static/5e8e36c2fd977155116a90b5
+# Arm PrimeCell Real Time Clock (PL031) TRM (DDI 0224 C, r1p3).
+run download specs/arm-pl031-rtc.pdf https://documentation-service.arm.com/static/5fa13c81b1a7c5445f29021e
+# Arm PrimeCell GPIO (PL061) TRM (DDI 0190, r1p0).
+run download specs/arm-pl061-gpio.pdf https://documentation-service.arm.com/static/5e8e38e9fd977155116a9267
+# Devicetree Specification v0.4 (direct Linux kernel boot FDT).
+run download specs/devicetree-0.4.pdf https://github.com/devicetree-org/devicetree-specification/releases/download/v0.4/devicetree-specification-v0.4.pdf
+
+# 依赖上面的 PDF (以及手动放入 specs/ 的 PCIe 规范), 必须最后执行.
+sync_pdf_to_txt
 
 if ((${#failed[@]})); then
     echo "failed: ${failed[*]}" >&2
