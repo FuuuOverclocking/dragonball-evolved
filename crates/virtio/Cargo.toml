@@ -5,11 +5,13 @@ authors.workspace = true
 edition.workspace = true
 
 [dependencies]
+libc.workspace = true
 memory.workspace = true
 pci.workspace = true
 primitive.workspace = true
 thiserror.workspace = true
 virtio-queue.workspace = true
+vmm-sys-util.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

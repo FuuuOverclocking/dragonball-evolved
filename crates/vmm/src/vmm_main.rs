@@ -219,7 +219,7 @@ impl Shell {
             }
             Effect::ParkAll(epoch) => self.machine().set_target(RunTarget::Park(epoch)),
             Effect::RunAll => self.machine().set_target(RunTarget::Run),
-            Effect::ExitAll => self.machine().set_target(RunTarget::Exit),
+            Effect::ExitAll => self.machine().exit_all(),
             Effect::CompleteSlowExit(reply) => reply.send(),
             Effect::Teardown(proof) => self
                 .machine
@@ -250,7 +250,9 @@ impl Shell {
         let machine = machine::build_pvh_machine(&self.kvm_ctx, &host, &spec, Box::new(console))
             .map_err(|error| {
                 let kind = match error {
-                    BuildError::BootKernel(_) => ApiErrorKind::InvalidArgument,
+                    BuildError::BootKernel(_) | BuildError::OpenDisk { .. } => {
+                        ApiErrorKind::InvalidArgument
+                    }
                     _ => ApiErrorKind::Internal,
                 };
                 ApiError::new(kind, format_args!("build the VM: {error}"))

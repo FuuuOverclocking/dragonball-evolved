@@ -1,11 +1,17 @@
 //! PVH guest machine assembly from pure layout/CPU builders and KVM/memory shells.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use kvm_bindings::Msrs;
-use memory::{AdapterError, HostMemory, MemoryMap, ShellError};
+use memory::{
+    AdapterError, HostMemory, LeaseTable, MemoryMap, QsbrDomain, ShellError, ViewCell, ViewError,
+    ViewSnapshot,
+};
 use pci::Ecam;
-use primitive::{GpaRange, MemslotId, VcpuId};
+use primitive::{DevFn, GpaRange, MemslotId, VcpuId};
+use virtio::{BlockBackend, Transport};
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -15,11 +21,13 @@ use crate::arch::x86_64::layout::{PCI_ECAM_START, PCI_MMIO32_SIZE, PCI_MMIO32_ST
 use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
 use crate::arch::x86_64::pvh::{self, BootError};
 use crate::devices::Devices;
-use crate::devices::pci::PciHost;
+use crate::devices::block::BlockDevice;
+use crate::devices::pci::{AddFunctionError, PciHost};
 use crate::devices::serial::{COM1_GSI, SerialPort};
 use crate::host::HostCapabilities;
 use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};
 use crate::machine::MachineSpec;
+use crate::worker::{self, Worker};
 
 /// Assembled guest machine owning its vCPUs, devices, KVM VM, and host backing memory.
 ///
@@ -28,6 +36,7 @@ use crate::machine::MachineSpec;
 /// device owners have been released.
 pub(crate) struct Machine {
     pub vcpus: Vec<KvmVcpu>,
+    pub workers: Vec<Worker>,
     pub devices: Devices,
     pub vm: KvmVm,
     pub host_mem: HostMemory,
@@ -60,6 +69,12 @@ pub(crate) enum BuildError {
     MsrsFam(#[from] vmm_sys_util::fam::Error),
     #[error("KVM_SET_MSRS wrote {written} of {expected} boot MSRs")]
     MsrsIncomplete { expected: usize, written: usize },
+    #[error("open disk {id:?}: {source}")]
+    OpenDisk { id: String, source: io::Error },
+    #[error("create the view of guest memory: {0}")]
+    View(#[from] ViewError),
+    #[error("add a disk to the PCI bus: {0}")]
+    AddFunction(#[from] AddFunctionError),
 }
 
 /// Returns the GPA just past the highest region of `map`, which the host reservation must reach.
@@ -96,6 +111,19 @@ pub(crate) fn build_pvh_machine(
     let map = plan_guest_ram(spec.mem_size(), caps.page_size)?;
     let pci = pci_windows();
     let tables = acpi::build_acpi_tables(spec.vcpu_count(), &pci)?;
+
+    let backends = spec
+        .disks()
+        .iter()
+        .map(|disk| {
+            BlockBackend::open(&disk.path, disk.read_only, &disk.id).map_err(|source| {
+                BuildError::OpenDisk {
+                    id: disk.id.clone(),
+                    source,
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Declare `host_mem` before `vm` so an early error return still drops `vm` before `host_mem`.
     let mut host_mem = HostMemory::new(gpa_limit(&map))?;
@@ -168,17 +196,59 @@ pub(crate) fn build_pvh_machine(
 
     let irq_evt = EventFd::new(EFD_NONBLOCK).map_err(BuildError::EventFd)?;
     vm.register_irqfd(&irq_evt, COM1_GSI)?;
+    let mut pci_host = PciHost::new(pci.ecam, pci.mmio32);
+    let (disks, workers) = add_disks(&mut pci_host, backends, &map, &host_mem)?;
     let devices = Devices {
         serial: SerialPort::new(irq_evt, console),
-        pci: PciHost::new(pci.ecam, pci.mmio32),
+        pci: pci_host,
+        disks,
     };
 
     Ok(Machine {
         vcpus,
+        workers,
         devices,
         vm,
         host_mem,
     })
+}
+
+/// Puts a disk on the PCI bus for each of `backends`, in this order.
+fn add_disks(
+    pci: &mut PciHost,
+    backends: Vec<BlockBackend>,
+    map: &MemoryMap,
+    host_mem: &HostMemory,
+) -> Result<(BTreeMap<DevFn, BlockDevice>, Vec<Worker>), BuildError> {
+    if backends.is_empty() {
+        return Ok(Default::default());
+    }
+    // Guest memory never changes yet, so this first snapshot is also the last.
+    let snapshot = ViewSnapshot::build(
+        0,
+        map,
+        host_mem,
+        &[],
+        &BTreeSet::new(),
+        &mut LeaseTable::new(),
+        &BTreeMap::new(),
+    )?;
+    let memory = Arc::new(ViewCell::new(Box::new(snapshot)));
+    let domain = Arc::new(QsbrDomain::new(backends.len()));
+
+    let mut disks = BTreeMap::new();
+    let mut workers = Vec::new();
+    for backend in backends {
+        let transport = Transport::new(backend.description());
+        let (devfn, interrupts) = pci.add_function(transport.pci_function())?;
+        let (handle, worker) =
+            worker::new_worker(devfn, Arc::clone(&domain)).map_err(BuildError::EventFd)?;
+        let memory = Arc::clone(&memory);
+        let disk = BlockDevice::new(devfn, transport, backend, interrupts, memory, handle);
+        disks.insert(devfn, disk);
+        workers.push(worker);
+    }
+    Ok((disks, workers))
 }
 
 #[cfg(test)]

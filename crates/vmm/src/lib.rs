@@ -20,6 +20,7 @@ mod smoke;
 mod vcpu;
 mod vmm_main;
 mod vmm_server;
+mod worker;
 
 use std::sync::{Arc, Mutex};
 use std::thread;

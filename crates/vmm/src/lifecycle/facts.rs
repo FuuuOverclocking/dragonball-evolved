@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use primitive::VcpuId;
+use primitive::{DevFn, VcpuId};
 
 /// POSIX termination signals handled by the VMM control plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,18 +38,18 @@ pub(crate) enum GuestExitEvent {
     Crash,
 }
 
-/// Identifier of an executor thread tracked during VMM teardown.
-///
-/// Device worker executors will be added alongside vCPUs as devices are wired in.
+/// A thread that may use guest memory, so that the memory stays mapped until it has exited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Executor {
     Vcpu(VcpuId),
+    /// Serves the device at this place on the PCI bus.
+    Worker(DevFn),
 }
 
 /// Runtime or teardown faults recorded during VMM execution or stopping.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FaultFact {
-    VcpuSpawnFailed { vcpu: VcpuId },
+    SpawnFailed(Executor),
     VcpuBindFailed { vcpu: VcpuId },
     VcpuRunFailed { vcpu: VcpuId, errno: i32 },
     VcpuFailEntry { vcpu: VcpuId, reason: u64 },
@@ -126,7 +126,7 @@ pub(crate) fn derive_exit_code(facts: &ExitFacts) -> u8 {
 mod tests {
     use std::collections::BTreeSet;
 
-    use primitive::VcpuId;
+    use primitive::{DevFn, VcpuId};
     use proptest::prelude::*;
 
     use super::{
@@ -139,7 +139,10 @@ mod tests {
     }
 
     fn executor_strategy() -> impl Strategy<Value = Executor> {
-        vcpu_id_strategy().prop_map(Executor::Vcpu)
+        prop_oneof![
+            vcpu_id_strategy().prop_map(Executor::Vcpu),
+            (8..10_u8).prop_map(|raw| Executor::Worker(DevFn::from_raw(raw))),
+        ]
     }
 
     fn stop_cause_strategy() -> impl Strategy<Value = StopCause> {

@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 
 use logger::warn;
-use pci::{BusFullError, Ecam, Function, RootBus};
+use pci::{BarIndex, BusFullError, Ecam, Function, RootBus};
 use primitive::{Bdf, DevFn, Gpa, GpaRange, Gsi, IdLedger, IdLedgerError, MsiMessage};
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -16,6 +16,14 @@ use crate::kvm::{FIRST_MSI_GSI, KvmVm, LAST_MSI_GSI};
 
 /// MSI-X vector of a function on bus 0.
 type Vector = (DevFn, u16);
+
+/// Part of a BAR of a function on bus 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BarTarget {
+    pub devfn: DevFn,
+    pub bar: BarIndex,
+    pub offset: u64,
+}
 
 /// Error returned when a function cannot be added.
 #[derive(Debug, thiserror::Error)]
@@ -53,7 +61,6 @@ impl PciHost {
 
     /// Adds `function` to the bus. Returns where it is, and an eventfd for each MSI-X vector on
     /// which its device signals interrupts.
-    #[allow(dead_code, reason = "virtio devices will be the first to use it")]
     pub(crate) fn add_function(
         &mut self,
         function: Function,
@@ -94,29 +101,32 @@ impl PciHost {
         self.update_routes(vm);
     }
 
-    /// Reads from the BAR at `addr`. Returns whether there is one.
-    pub(crate) fn read_memory(&self, addr: Gpa, data: &mut [u8]) -> bool {
-        let Some((devfn, bar, offset)) = self.bus.decode_memory(&self.mmio32, addr) else {
-            return false;
-        };
-        if let Some(function) = self.bus.function(devfn) {
-            function.read_msix(bar, offset, data, |vector| self.is_pending((devfn, vector)));
-        }
-        true
+    /// Returns what the bridge passes an access to `addr` on to, if anything.
+    pub(crate) fn decode_memory(&self, addr: Gpa) -> Option<BarTarget> {
+        let (devfn, bar, offset) = self.bus.decode_memory(&self.mmio32, addr)?;
+        Some(BarTarget { devfn, bar, offset })
     }
 
-    /// Writes to the BAR at `addr`. Returns whether there is one. `vm` follows the change by the
-    /// time this returns.
-    pub(crate) fn write_memory(&mut self, vm: &KvmVm, addr: Gpa, data: &[u8]) -> bool {
-        let Some((devfn, bar, offset)) = self.bus.decode_memory(&self.mmio32, addr) else {
-            return false;
-        };
-        if let Some(function) = self.bus.function_mut(devfn)
-            && function.write_msix(bar, offset, data)
-        {
+    /// Reads the MSI-X structures, if `target` is part of them. Returns whether it is.
+    pub(crate) fn read_msix(&self, target: BarTarget, data: &mut [u8]) -> bool {
+        let BarTarget { devfn, bar, offset } = target;
+        self.bus.function(devfn).is_some_and(|function| {
+            function.read_msix(bar, offset, data, |vector| self.is_pending((devfn, vector)))
+        })
+    }
+
+    /// Writes the MSI-X structures, if `target` is part of them. Returns whether it is. `vm`
+    /// follows the change by the time this returns.
+    pub(crate) fn write_msix(&mut self, vm: &KvmVm, target: BarTarget, data: &[u8]) -> bool {
+        let BarTarget { devfn, bar, offset } = target;
+        let written = self
+            .bus
+            .function_mut(devfn)
+            .is_some_and(|function| function.write_msix(bar, offset, data));
+        if written {
             self.update_routes(vm);
         }
-        true
+        written
     }
 
     /// Whether a device raised `vector` and KVM has not been able to deliver it.
@@ -268,7 +278,8 @@ mod tests {
 
         fn write_memory(&mut self, offset: u64, data: u32) {
             let addr = (BAR + offset).into();
-            assert!(self.host.write_memory(&self.vm, addr, &data.to_le_bytes()));
+            let target = self.host.decode_memory(addr).unwrap();
+            assert!(self.host.write_msix(&self.vm, target, &data.to_le_bytes()));
         }
 
         /// Has `vector` interrupt the vCPU with `cpu_vector`, but leaves the mask alone.
@@ -283,7 +294,8 @@ mod tests {
 
         fn pending(&self) -> u8 {
             let mut data = [0; 8];
-            assert!(self.host.read_memory((BAR + PENDING).into(), &mut data));
+            let target = self.host.decode_memory((BAR + PENDING).into()).unwrap();
+            assert!(self.host.read_msix(target, &mut data));
             data[0]
         }
 

@@ -66,6 +66,8 @@ pub enum Effect {
     Reset,
     /// There may be new buffers in this queue.
     Notify(u16),
+    /// Raise this MSI-X vector, because the device status has changed.
+    ConfigChanged { vector: u16 },
 }
 
 /// Everything about a device that the driver has decided when it starts using it.
@@ -201,9 +203,18 @@ impl Transport {
         self.phase = Phase::Setup;
     }
 
+    /// Whether the driver waits for [`Self::finish_reset`].
+    pub fn is_resetting(&self) -> bool {
+        self.phase == Phase::Resetting
+    }
+
     /// Tells the driver that the device has failed and works again only after a reset.
-    pub fn fail(&mut self) {
+    pub fn fail(&mut self) -> Option<Effect> {
         self.registers.status |= NEEDS_RESET;
+        // Drivers do not expect interrupts before `DRIVER_OK`.
+        let vector = self.registers.config_vector;
+        (self.registers.status & DRIVER_OK != 0 && vector != NO_VECTOR)
+            .then_some(Effect::ConfigChanged { vector })
     }
 
     fn selected_queue(&mut self) -> Option<&mut QueueRegisters> {
@@ -383,8 +394,7 @@ impl Transport {
             })
             .collect::<Result<_, crate::QueueConfigError>>();
         let Ok(queues) = queues else {
-            self.fail();
-            return None;
+            return self.fail();
         };
         self.phase = Phase::Active;
         Some(Effect::Activate(Activation {
@@ -546,13 +556,16 @@ mod tests {
     fn a_queue_that_cannot_exist_fails_the_device_until_it_is_reset() {
         let mut transport = transport();
         set_up(&mut transport, 0x1001);
-        assert_eq!(driver_ok(&mut transport), None);
+        write(&mut transport, CONFIG_VECTOR, [0, 0]);
+        let interrupt = Effect::ConfigChanged { vector: 0 };
+        assert_eq!(driver_ok(&mut transport), Some(interrupt));
         assert_ne!(status(&transport) & NEEDS_RESET, 0);
 
         assert_eq!(write(&mut transport, DEVICE_STATUS, [0]), None);
         assert_eq!(status(&transport), 0);
         set_up(&mut transport, 0x1000);
-        assert!(driver_ok(&mut transport).is_some());
+        let effect = driver_ok(&mut transport);
+        assert!(matches!(effect, Some(Effect::Activate(_))));
     }
 
     #[test]
@@ -676,6 +689,7 @@ mod tests {
                         }
                     }
                     Some(Effect::Notify(_)) => prop_assert!(active),
+                    Some(Effect::ConfigChanged { .. }) => prop_assert!(!active),
                     None => {}
                 }
                 transport.read(offset, &mut vec![0; data.len()]);

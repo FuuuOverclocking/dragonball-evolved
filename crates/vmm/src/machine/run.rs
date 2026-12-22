@@ -1,4 +1,4 @@
-//! Resources of a launched machine: its vCPU threads, devices, KVM VM and guest memory.
+//! Resources of a launched machine: its vCPU and worker threads, devices, KVM VM and guest memory.
 //!
 //! [`RunningMachine`] decides nothing. It does the shell's part of what the machine reports, and
 //! executes what the decision layer (`crate::lifecycle`) asks for.
@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use logger::info_unlimited;
 use memory::HostMemory;
-use primitive::VcpuId;
+use primitive::{DevFn, VcpuId};
 use tokio::sync::mpsc;
 
 use crate::devices::Devices;
@@ -20,6 +20,7 @@ use crate::lifecycle::{AllExited, Executor, FaultFact, MachineInput, Spawned, St
 use crate::machine::slow_exit_stats::SlowExitStats;
 use crate::machine::{Machine, dispatch};
 use crate::vcpu::{self, REPORTS_PER_VCPU, RunTarget, RunTargetWriter, SlowReply, VcpuReport};
+use crate::worker::{REPORTS_PER_WORKER, WorkerReport};
 
 struct VcpuHandle {
     writer: RunTargetWriter,
@@ -63,6 +64,10 @@ pub(crate) struct RunningMachine {
     vcpu_handles: BTreeMap<VcpuId, VcpuHandle>,
     /// `None` once every vCPU thread has dropped its sender.
     vcpu_reports: Option<mpsc::Receiver<VcpuReport>>,
+    /// The threads that have not been joined.
+    workers: BTreeMap<DevFn, JoinHandle<()>>,
+    /// `None` once every worker has dropped its sender.
+    worker_reports: Option<mpsc::Receiver<WorkerReport>>,
     slow_exits: SlowExitStats,
     devices: Devices,
     vm: KvmVm,
@@ -77,11 +82,25 @@ fn release_host_memory(host_mem: HostMemory, _proof: AllExited) {
     drop(host_mem);
 }
 
+/// Waits for the next report from `source`, which becomes `None` when it closes. Never returns if it
+/// already is.
+async fn next_report<T>(source: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    let Some(reports) = source else {
+        return future::pending().await;
+    };
+    let report = reports.recv().await;
+    if report.is_none() {
+        *source = None;
+    }
+    report
+}
+
 impl RunningMachine {
-    /// Spawns one thread per vCPU of `machine`.
+    /// Spawns one thread per vCPU and per worker of `machine`.
     pub(crate) fn start(machine: Machine, signal: KickSignal) -> (Self, Spawned) {
         let Machine {
             vcpus,
+            workers: unspawned,
             devices,
             vm,
             host_mem,
@@ -107,7 +126,24 @@ impl RunningMachine {
                     spawned.executors.insert(Executor::Vcpu(id));
                 }
                 Err(_) => {
-                    let fault = FaultFact::VcpuSpawnFailed { vcpu: id };
+                    let fault = FaultFact::SpawnFailed(Executor::Vcpu(id));
+                    spawned.faults = spawned.faults.with(StopCause::Fault(fault));
+                }
+            }
+        }
+
+        let report_cap = (REPORTS_PER_WORKER * unspawned.len()).max(1);
+        let (report_tx, worker_reports) = mpsc::channel(report_cap);
+        let mut workers = BTreeMap::new();
+        for worker in unspawned {
+            let device = worker.device();
+            match worker.spawn(report_tx.clone()) {
+                Ok(join) => {
+                    workers.insert(device, join);
+                    spawned.executors.insert(Executor::Worker(device));
+                }
+                Err(_) => {
+                    let fault = FaultFact::SpawnFailed(Executor::Worker(device));
                     spawned.faults = spawned.faults.with(StopCause::Fault(fault));
                 }
             }
@@ -116,6 +152,8 @@ impl RunningMachine {
         let machine = Self {
             vcpu_handles,
             vcpu_reports: Some(vcpu_reports),
+            workers,
+            worker_reports: Some(worker_reports),
             slow_exits: SlowExitStats::default(),
             devices,
             vm,
@@ -130,17 +168,46 @@ impl RunningMachine {
     /// loses none.
     pub(crate) async fn next_input(&mut self) -> MachineInput {
         loop {
-            let Some(reports) = &mut self.vcpu_reports else {
-                return future::pending().await;
+            let input = tokio::select! {
+                report = next_report(&mut self.vcpu_reports) => match report {
+                    Some(report) => self.on_report(report),
+                    None => self.reports_closed(),
+                },
+                report = next_report(&mut self.worker_reports) => match report {
+                    Some(report) => self.on_worker_report(report),
+                    None => self.reports_closed(),
+                },
             };
-            let Some(report) = reports.recv().await else {
-                self.vcpu_reports = None;
-                return MachineInput::ReportsClosed;
-            };
-            if let Some(input) = self.on_report(report) {
+            if let Some(input) = input {
                 return input;
             }
         }
+    }
+
+    /// Returns the input that follows from a source of reports having closed, if it was the last.
+    fn reports_closed(&self) -> Option<MachineInput> {
+        (self.vcpu_reports.is_none() && self.worker_reports.is_none())
+            .then_some(MachineInput::ReportsClosed)
+    }
+
+    /// Returns what there is to decide about the report of a worker, if anything.
+    fn on_worker_report(&mut self, report: WorkerReport) -> Option<MachineInput> {
+        let device = report.device();
+        let input = match report {
+            WorkerReport::Failed { .. } | WorkerReport::Returned { .. } => None,
+            WorkerReport::Exited { panicked, .. } => {
+                if let Some(join) = self.workers.remove(&device) {
+                    // Returns promptly, like the join of a vCPU thread.
+                    let _ = join.join();
+                }
+                Some(MachineInput::Exited {
+                    executor: Executor::Worker(device),
+                    panicked,
+                })
+            }
+        };
+        self.devices.on_worker_report(report);
+        input
     }
 
     /// Returns what there is to decide about `report`, if anything.
@@ -196,11 +263,19 @@ impl RunningMachine {
         }
     }
 
+    /// Has every vCPU and every worker exit.
+    pub(crate) fn exit_all(&self) {
+        self.set_target(RunTarget::Exit);
+        self.devices.exit_workers();
+    }
+
     /// Releases the machine, unmapping guest memory only with a proof that no thread can use it.
     pub(crate) fn teardown(self, proof: Option<AllExited>) {
         let Self {
             vcpu_handles,
             vcpu_reports,
+            workers,
+            worker_reports,
             slow_exits,
             devices,
             vm,
@@ -209,6 +284,8 @@ impl RunningMachine {
         info_unlimited!("Slow exits: {slow_exits}");
         drop(vcpu_handles);
         drop(vcpu_reports);
+        drop(workers);
+        drop(worker_reports);
         drop(devices);
         drop(vm);
         if let Some(proof) = proof {

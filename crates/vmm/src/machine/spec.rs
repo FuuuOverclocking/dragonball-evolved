@@ -1,5 +1,6 @@
 //! Machine description: edited as a draft while `Configuring`, checked into a spec to build.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,9 @@ use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
 use crate::host::HostCapabilities;
 
 const MIB: u64 = 1 << 20;
+
+/// Device numbers on PCI bus 0 besides the one of the host bridge.
+const MAX_DISKS: usize = 31;
 
 /// vCPUs used when the draft does not set them.
 const DEFAULT_CPUS: u32 = 1;
@@ -46,7 +50,9 @@ pub(crate) struct MachineSpec {
     vcpu_count: NonZeroU8,
     mem_size: u64,
     kernel: PathBuf,
+    /// Includes the root device, if a disk is it.
     cmdline: String,
+    disks: Vec<DiskConfig>,
 }
 
 /// Why a draft does not describe a machine this VMM can build on this host.
@@ -60,6 +66,12 @@ pub(crate) enum SpecError {
     Cpus { cpus: u32, max: u8 },
     #[error("memory_mib {mib}: {source}")]
     Memory { mib: u64, source: LayoutError },
+    #[error("at most {MAX_DISKS} disks are supported, got {0}")]
+    TooManyDisks(usize),
+    #[error("disk id {0:?} is used more than once")]
+    DuplicateDisk(String),
+    #[error("only one disk can be the root device")]
+    MultipleRoots,
 }
 
 impl From<SpecError> for ApiError {
@@ -67,7 +79,11 @@ impl From<SpecError> for ApiError {
         let kind = match error {
             SpecError::MissingBoot => ApiErrorKind::InvalidState,
             SpecError::Unsupported(_) => ApiErrorKind::Unsupported,
-            SpecError::Cpus { .. } | SpecError::Memory { .. } => ApiErrorKind::InvalidArgument,
+            SpecError::Cpus { .. }
+            | SpecError::Memory { .. }
+            | SpecError::TooManyDisks(_)
+            | SpecError::DuplicateDisk(_)
+            | SpecError::MultipleRoots => ApiErrorKind::InvalidArgument,
         };
         ApiError::new(kind, error)
     }
@@ -81,9 +97,6 @@ impl MachineSpec {
     ) -> Result<Self, SpecError> {
         if let Some(ConsoleConfig::Unix(_)) = draft.console {
             return Err(SpecError::Unsupported("unix socket console"));
-        }
-        if !draft.disks.is_empty() {
-            return Err(SpecError::Unsupported("disks"));
         }
         let boot = draft.boot.as_ref().ok_or(SpecError::MissingBoot)?;
         if boot.initrd.is_some() {
@@ -99,14 +112,19 @@ impl MachineSpec {
                     cpus,
                     max: MAX_XAPIC_VCPUS,
                 })?;
+        let mut cmdline = boot
+            .cmdline
+            .clone()
+            .unwrap_or_else(|| DEFAULT_CMDLINE.to_owned());
+        if let Some(root) = root_params(&draft.disks)? {
+            cmdline = format!("{cmdline} {root}");
+        }
         let spec = Self {
             vcpu_count,
             mem_size: u64::from(draft.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB)) * MIB,
             kernel: boot.kernel.clone(),
-            cmdline: boot
-                .cmdline
-                .clone()
-                .unwrap_or_else(|| DEFAULT_CMDLINE.to_owned()),
+            cmdline,
+            disks: draft.disks.clone(),
         };
         spec.check(host)?;
         Ok(spec)
@@ -124,6 +142,15 @@ impl MachineSpec {
             mib: self.mem_size / MIB,
             source,
         })?;
+        if self.disks.len() > MAX_DISKS {
+            return Err(SpecError::TooManyDisks(self.disks.len()));
+        }
+        let mut ids = BTreeSet::new();
+        for disk in &self.disks {
+            if !ids.insert(&disk.id) {
+                return Err(SpecError::DuplicateDisk(disk.id.clone()));
+            }
+        }
         Ok(())
     }
 
@@ -141,6 +168,32 @@ impl MachineSpec {
 
     pub(crate) fn cmdline(&self) -> &str {
         &self.cmdline
+    }
+
+    pub(crate) fn disks(&self) -> &[DiskConfig] {
+        &self.disks
+    }
+}
+
+/// Returns the kernel parameters that choose the root device, if one of `disks` is it.
+fn root_params(disks: &[DiskConfig]) -> Result<Option<String>, SpecError> {
+    let mut roots = disks.iter().enumerate().filter(|(_, disk)| disk.root);
+    let Some((index, disk)) = roots.next() else {
+        return Ok(None);
+    };
+    if roots.next().is_some() {
+        return Err(SpecError::MultipleRoots);
+    }
+    let mode = if disk.read_only { "ro" } else { "rw" };
+    Ok(Some(format!("root=/dev/{} {mode}", disk_name(index))))
+}
+
+/// Returns the name Linux gives the disk it finds at position `index`: `vda` to `vdz`, then `vdaa`.
+fn disk_name(index: usize) -> String {
+    let letter = |n: usize| char::from(b'a' + (n % 26) as u8);
+    match index.checked_sub(26) {
+        None => format!("vd{}", letter(index)),
+        Some(rest) => format!("vd{}{}", letter(rest / 26), letter(rest)),
     }
 }
 
@@ -233,18 +286,9 @@ mod tests {
             console: Some(ConsoleConfig::Unix("/run/console.sock".into())),
             ..bootable()
         };
-        let disk = MachineSpecDraft {
-            disks: vec![DiskConfig {
-                id: "rootfs".into(),
-                path: "/rootfs.ext4".into(),
-                read_only: false,
-                root: true,
-            }],
-            ..bootable()
-        };
         let mut initrd = bootable();
         initrd.boot.as_mut().unwrap().initrd = Some("/initrd.img".into());
-        for draft in [unix, disk, initrd] {
+        for draft in [unix, initrd] {
             assert!(matches!(spec(&draft), Err(SpecError::Unsupported(_))));
         }
         let stdio = MachineSpecDraft {
@@ -252,5 +296,49 @@ mod tests {
             ..bootable()
         };
         assert!(spec(&stdio).is_ok());
+    }
+
+    fn disk(id: &str, read_only: bool, root: bool) -> DiskConfig {
+        DiskConfig {
+            id: id.into(),
+            path: "/disk".into(),
+            read_only,
+            root,
+        }
+    }
+
+    #[test]
+    fn the_root_disk_is_named_on_the_command_line() {
+        let mut draft = bootable();
+        draft.disks = vec![disk("data", false, false)];
+        assert_eq!(spec(&draft).unwrap().cmdline(), DEFAULT_CMDLINE);
+
+        draft.disks.push(disk("root", true, true));
+        let expected = format!("{DEFAULT_CMDLINE} root=/dev/vdb ro");
+        assert_eq!(spec(&draft).unwrap().cmdline(), expected);
+
+        draft.disks.push(disk("other-root", false, true));
+        assert_eq!(spec(&draft), Err(SpecError::MultipleRoots));
+    }
+
+    #[test]
+    fn disks_are_named_like_linux_does() {
+        for (index, name) in [(0, "vda"), (25, "vdz"), (26, "vdaa"), (30, "vdae")] {
+            assert_eq!(disk_name(index), name);
+        }
+    }
+
+    #[test]
+    fn disks_need_distinct_ids_and_a_place_on_the_bus() {
+        let mut draft = bootable();
+        draft.disks = (0..MAX_DISKS)
+            .map(|index| disk(&index.to_string(), false, false))
+            .collect();
+        assert_eq!(spec(&draft).unwrap().disks().len(), MAX_DISKS);
+
+        draft.disks[1].id = "0".into();
+        assert_eq!(spec(&draft), Err(SpecError::DuplicateDisk("0".into())));
+        draft.disks.push(disk("last", false, false));
+        assert_eq!(spec(&draft), Err(SpecError::TooManyDisks(MAX_DISKS + 1)));
     }
 }

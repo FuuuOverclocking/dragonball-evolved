@@ -172,6 +172,14 @@ impl Vmm {
                 request @ VmmOp::StartVm(..),
             ) => vmm.not_now(request, "the VM has already started"),
 
+            // Workers cannot park yet, and a disk that goes on changes the memory of the guest.
+            (Self::Running(state), request @ VmmOp::PauseVm(..)) if state.has_workers() => {
+                Self::Running(state).reject(
+                    request,
+                    ApiErrorKind::Unsupported,
+                    "pausing a VM with disks is not supported yet",
+                )
+            }
             // Asking for the state the VM is in already succeeds, so that clients can retry.
             (Self::Running(state), VmmOp::PauseVm(_, reply)) => {
                 state.pause().then(Effect::AwaitPause(reply))
@@ -247,6 +255,15 @@ impl Vmm {
                 MachineInput::Parked { .. },
             ) => Step::to(vmm),
             (vmm, MachineInput::Stop(cause)) => vmm.stop(now, ExitFacts::from(cause)),
+            // A device that fails takes only itself down. There are none with a worker in the
+            // other states, except stopping.
+            (
+                Self::Running(state),
+                MachineInput::Exited {
+                    executor: executor @ Executor::Worker(_),
+                    ..
+                },
+            ) => state.lose_worker(executor),
             (Self::Running(state), MachineInput::Exited { executor, panicked }) => {
                 state.into_live().exited(now, executor, panicked)
             }

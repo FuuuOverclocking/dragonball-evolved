@@ -12,13 +12,13 @@ use api::live_upgrade::HandoverState;
 use api::logger::{LoggerConfig, UpdateLogger};
 use api::machine::{ConsoleConfig, SetConsole, SetCpus, SetMemoryMib};
 use api::{ApiError, ApiErrorKind, ApiResult, RawVmmOp, VmmRequest};
-use primitive::VcpuId;
+use primitive::{DevFn, VcpuId};
 use proptest::prelude::*;
 
 use crate::lifecycle::facts::{
-    ExitFacts, FaultFact, GuestExitEvent, HostSignal, HostStopTrigger, StopCause,
+    Executor, ExitFacts, FaultFact, GuestExitEvent, HostSignal, HostStopTrigger, StopCause,
 };
-use crate::lifecycle::running::Spawned;
+use crate::lifecycle::running::{Running, Spawned};
 use crate::lifecycle::step::{Effect, Next, Step};
 use crate::lifecycle::stopping::STOPPING_TIMEOUT;
 use crate::lifecycle::testing::{RESET, paused, pausing, running, spawned, stopping, vcpu};
@@ -327,6 +327,34 @@ fn a_stop_preempts_a_pause() {
 }
 
 #[test]
+fn a_worker_may_be_lost_but_not_paused() {
+    let now = Instant::now();
+    let worker = Executor::Worker(DevFn::from_raw(8));
+    let mut machine = spawned(1);
+    machine.executors.insert(worker);
+    let step = Running::start(now, machine);
+    let with_worker = execute(step, now, Ok(spawned(1))).0.state();
+
+    let (pause, answer) = request(PauseVm);
+    let (outcome, _) = feed(with_worker.clone(), now, Input::Request(pause));
+    assert_eq!(answer.take(), Err(ApiErrorKind::Unsupported));
+    assert_eq!(outcome, Outcome::Continue(with_worker.clone()));
+
+    // Stopping waits for the worker, which may use guest memory.
+    let exited = |executor, panicked| MachineInput::Exited { executor, panicked };
+    let (outcome, done) = feed_machine(with_worker.clone(), now, MachineInput::Stop(RESET));
+    assert_eq!(done, [Done::ExitAll]);
+    let (outcome, done) = feed_machine(outcome.state(), now, exited(vcpu(0), false));
+    assert_eq!(done, []);
+    let (outcome, done) = feed_machine(outcome.state(), now, exited(worker, false));
+    assert_eq!(done, [Done::TornDown { unmapped: true }]);
+    assert_eq!(outcome, Outcome::Exit(RESET.into()));
+
+    let (outcome, done) = feed_machine(with_worker, now, exited(worker, true));
+    assert_eq!((outcome, done), (Outcome::Continue(running(1)), vec![]));
+}
+
+#[test]
 fn failed_start_keeps_every_edit() {
     let now = Instant::now();
     let edits = [
@@ -365,10 +393,7 @@ fn failed_start_keeps_every_edit() {
 #[test]
 fn spawn_faults_stop_a_machine_that_started_only_in_part() {
     let now = Instant::now();
-    let fault = |id| {
-        let vcpu = VcpuId::new(id);
-        StopCause::Fault(FaultFact::VcpuSpawnFailed { vcpu })
-    };
+    let fault = |id| StopCause::Fault(FaultFact::SpawnFailed(vcpu(id)));
     let start = |executors, faults| {
         let (request, answer) = request(StartVm);
         let step = Vmm::default().on_input(now, Input::Request(request));

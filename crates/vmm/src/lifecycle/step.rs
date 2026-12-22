@@ -31,7 +31,7 @@ pub(crate) enum Effect {
     ParkAll(ParkEpoch),
     /// Have every vCPU run, including the ones that have parked.
     RunAll,
-    /// Have every vCPU leave the guest and exit.
+    /// Have every vCPU leave the guest and exit, and every worker finish its request and exit.
     ExitAll,
     /// Answer a vCPU waiting on a slow-path access.
     CompleteSlowExit(SlowReply),

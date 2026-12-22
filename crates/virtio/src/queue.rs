@@ -81,17 +81,11 @@ const fn area_fits(start: u64, align: u64, len: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
-
-    use memory::{
-        BackingKind, BackingSpec, DirtyBitmap, HostMemory, LeaseTable, MemoryAccess, MemoryMap,
-        QsbrDomain, RegionKind, RegionRecord, ViewCell, ViewSnapshot, host_page_size,
-    };
-    use primitive::{BackingId, GpaRange, RegionId};
+    use memory::host_page_size;
     use virtio_queue::QueueT;
 
     use super::{QueueConfig, QueueConfigError};
+    use crate::testing::GuestRam;
 
     const DESCRIPTORS: u64 = 0x1000;
     const AVAILABLE: u64 = 0x2000;
@@ -123,38 +117,10 @@ mod tests {
 
     #[test]
     fn serves_a_buffer_from_guest_memory_and_tracks_what_it_dirties() {
-        let page = host_page_size();
-        let range = GpaRange::from_start_len(0.into(), 16 * page.get()).unwrap();
-        let (backing, region) = (BackingId::new(0), RegionId::new(0));
-        let spec = BackingSpec {
-            size: range.len(),
-            page_size: page,
-            kind: BackingKind::SealedMemfd,
-        };
-        let record = RegionRecord {
-            id: region,
-            kind: RegionKind::Ram,
-            backing,
-            backing_offset: 0,
-            access: MemoryAccess::ReadWrite,
-        };
-        let map = MemoryMap::new().add_backing(backing, spec).unwrap();
-        let map = map.add_region(range, record).unwrap();
-        let mut host = HostMemory::new(range.len()).unwrap();
-        host.realize(&map).unwrap();
-        let dirty = Arc::new(DirtyBitmap::new(range.len(), page));
-        let snapshot = ViewSnapshot::build(
-            0,
-            &map,
-            &host,
-            &[],
-            &BTreeSet::new(),
-            &mut LeaseTable::new(),
-            &BTreeMap::from([(region, Arc::clone(&dirty))]),
-        );
-        let cell = ViewCell::new(Box::new(snapshot.unwrap()));
-        let mut reader = Arc::new(QsbrDomain::new(1)).register().unwrap().online();
-        let view = reader.view(&cell);
+        let ram = GuestRam::new();
+        let dirty = &ram.dirty;
+        let mut reader = ram.domain.register().unwrap().online();
+        let view = reader.view(&ram.cell);
 
         // One descriptor for the device to write to, made available at index 0.
         let mut descriptor = [0; 16];
@@ -181,7 +147,7 @@ mod tests {
         let mut used = [0; 12];
         view.read(USED.into(), &mut used).unwrap();
         assert_eq!(used, [0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, 0]);
-        assert_eq!(dirty.take(), [1 << (USED / page.get())]);
+        assert_eq!(dirty.take(), [1 << (USED / host_page_size().get())]);
     }
 }
 

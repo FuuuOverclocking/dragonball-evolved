@@ -27,7 +27,7 @@
 | `acpi` | 规划, 暂留在 `vmm::arch::x86_64::acpi`, 有第二个使用者时再拆 | 由纯拓扑描述生成 RSDP, XSDT, FACP, MADT, MCFG 与 DSDT AML 字节 | `primitive` | `acpi_tables` (仅 `aml`), `thiserror` |
 | `pci` | 已有 (ECAM, 配置空间, BAR, MSI-X, 总线 0) | 配置空间, BAR 编址与有效地址投影, ECAM 解码, MSI-X 表/PBA 纯状态机 (后续被 virtio-pci, vfio-pci 共用) | `primitive` | `serde`, `thiserror` |
 | `memory` | 已有 | 纯数据 `MemoryPlan` 及其 diff; 宿主 `mmap` 后备与无锁 guest 内存视图 | `primitive`, `api` (可选, 无 feature) | `rustix`, `vm-memory` |
-| `virtio` | 已有 (传输层, 队列) | Virtio 1.4 队列与特性协商, virtio-pci 现代传输层, 基线设备 `blk` / `console` (控制态与 Worker 分离) | `primitive`, `pci`, `memory`, `logger`, `api` (可选, 无 feature) | `virtio-queue`, `vmm-sys-util` (仅 `EventFd`) |
+| `virtio` | 已有 (传输层, 队列, `blk`) | Virtio 1.4 队列与特性协商, virtio-pci 现代传输层, 基线设备 `blk` / `console` (控制态与 Worker 分离) | `primitive`, `pci`, `memory`, `logger`, `api` (可选, 无 feature) | `virtio-queue`, `libc`, `vmm-sys-util` (仅 `EventFd`) |
 | `seccomp` | 规划 | 按线程角色 (vmm-main, vCPU, 设备 Worker, API server) 编译并安装 BPF 规则 | - | `rustix` / `libc` |
 | `vmm` | 已有骨架 | 生命周期状态机 (`docs/lifecycle.md`), 纯决策层, KVM `Owner`, x86_64 引导与传统设备 (`ttyS0`, ACPI PM), 宿主字符端点, vCPU 线程, 快照编排 | `api` (`request`), `primitive`, `acpi`, `pci`, `memory`, `virtio`, `seccomp`, `logger` | `kvm-ioctls`, `kvm-bindings`, `linux-loader`, `vm-superio`, `tokio` |
 

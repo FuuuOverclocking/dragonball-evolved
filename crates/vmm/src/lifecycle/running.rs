@@ -72,6 +72,17 @@ impl Running {
         self.0
     }
 
+    pub(crate) fn has_workers(&self) -> bool {
+        let mut executors = self.0.executors.iter();
+        executors.any(|executor| matches!(executor, Executor::Worker(_)))
+    }
+
+    /// Goes on without a worker that has exited.
+    pub(crate) fn lose_worker(mut self, worker: Executor) -> Step {
+        self.0.executors.remove(&worker);
+        Step::to(Vmm::Running(self))
+    }
+
     /// Starts a new round of parking.
     pub(crate) fn pause(self) -> Step {
         Pausing::enter(self.0)

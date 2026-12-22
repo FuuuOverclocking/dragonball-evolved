@@ -99,7 +99,7 @@ pub(crate) fn handle_slow_access(
             let class = if let Some((bdf, offset)) = devices.pci.decode_config(*addr) {
                 devices.pci.read_config(bdf, offset, &mut reply);
                 SlowExitClass::Ecam
-            } else if devices.pci.read_memory(*addr, &mut reply) {
+            } else if devices.read_bar(*addr, &mut reply) {
                 SlowExitClass::PciBar
             } else {
                 SlowExitClass::UnclaimedMmio
@@ -114,7 +114,7 @@ pub(crate) fn handle_slow_access(
             let class = if let Some((bdf, offset)) = devices.pci.decode_config(*addr) {
                 devices.pci.write_config(vm, bdf, offset, data);
                 SlowExitClass::Ecam
-            } else if devices.pci.write_memory(vm, *addr, data) {
+            } else if devices.write_bar(vm, *addr, data) {
                 SlowExitClass::PciBar
             } else {
                 SlowExitClass::UnclaimedMmio
@@ -130,6 +130,8 @@ pub(crate) fn handle_slow_access(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use pci::Ecam;
     use primitive::{GpaRange, PioPort};
     use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -153,6 +155,7 @@ mod tests {
                 Ecam::new(0xe000_0000.into(), 0).unwrap(),
                 GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap(),
             ),
+            disks: BTreeMap::new(),
         };
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let vm = KvmVm::create(&ctx).unwrap().create_irqchip().unwrap();
