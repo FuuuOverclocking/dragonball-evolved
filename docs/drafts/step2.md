@@ -207,6 +207,7 @@ E1 与 E2 可以并行由后台 sub-agent 推进; E2 的两个变体也可以各
 - 2026-12-21: T3 第 3 步审过并合入 `main`: `tests/vmm_lifecycle.rs` 新增 4 个端到端测试 (运行中暂停与恢复并在暂停后收到 SIGTERM、`ResumeVm` 中止、暂停中拒绝 `PowerOffVm`、SIGTERM 抢占暂停). 后三个用 `ptrace` 停住一个 vCPU 线程, 使暂停停在半途; 不允许 `ptrace` 的环境中跳过.
 - 2026-12-21: 新增 `make check`: 汇总快速检查, 并让缺少内核、KVM 或 `ptrace` 权限的测试失败而不是跳过.
 - 2026-12-21: T4 审过并合入 `main`: `docs/lifecycle.md` 按 LC §8 修订, 新增执行体 (§2.3)、何时答复 (§3.5)、`Owner::drop` 的边界 (§4.4) 与实现状态 (§5); LC 中已并入的部分改为引用, 章节编号不变.
+- 2026-12-21: 修复 `StartVm` 的答复, 审过并合入 `main`: 只有部分 vCPU 线程创建成功时答复 `internal`, 不再答复成功.
 
 ## 10. 旁支问题
 

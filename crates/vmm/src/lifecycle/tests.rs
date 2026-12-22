@@ -376,15 +376,16 @@ fn spawn_faults_stop_a_machine_that_started_only_in_part() {
         (outcome, done, answer.take())
     };
 
+    let failed = Err(ApiErrorKind::Internal);
+
     let (outcome, done, answer) = start(BTreeSet::from([vcpu(0)]), fault(1).into());
     assert_eq!(outcome.state().vm_state(), VmState::Stopping);
-    assert_eq!(done, [Done::ExitAll, Done::Answered(Ok(()))]);
-    assert_eq!(answer, Ok(()));
+    assert_eq!(done, [Done::ExitAll, Done::Answered(failed)]);
+    assert_eq!(answer, failed);
 
     let faults: ExitFacts = [fault(0), fault(1)].into_iter().collect();
     let (outcome, done, answer) = start(BTreeSet::new(), faults.clone());
     assert_eq!(outcome, Outcome::Exit(faults));
-    let failed = Err(ApiErrorKind::Internal);
     assert_eq!(
         done,
         [Done::TornDown { unmapped: true }, Done::Answered(failed)]

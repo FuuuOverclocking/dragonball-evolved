@@ -175,7 +175,7 @@ guest 可能永远不响应, 不阻塞 `Pause`/快照等. 例如: `PressPowerBut
 
 | 请求 | 答复成功时 |
 | :--- | :--- |
-| `StartVm`, `ResumeVm` | 已经是 `Running` |
+| `StartVm`, `ResumeVm` | 已经是 `Running`; 只要有 vCPU 线程创建失败, `StartVm` 就答复 `internal`, 并停机 |
 | `PauseVm` | 已经是 `Paused`; 不能提前答复, 因为 `Pausing` 还可能被中止或抢占 |
 | `PowerOffVm`, `ShutdownVmm` | 已经是 `Stopping` (没有机器时 VMM 直接退出); 停机是否完成以进程退出为准, 有无故障看退出码 |
 
@@ -274,7 +274,7 @@ pub struct GracefulShutdown {
 | 暂停的静止条件 | 只有 vCPU 一项; Worker 与内存 retire 尚未接入 | `lifecycle/pausing.rs` |
 | 暂停的时间锚点与停表 | 未实现: PIT 与时钟在暂停期间继续走, 恢复后 guest 预计会看到时间跳变 (未实测). 归时钟专题, 做快照前必须解决 | - |
 | `PauseVm` 的超时, 中止与抢占 | 已实现 | `pause_waiters.rs`, `lifecycle/vmm.rs` |
-| `StartVm`, `PauseVm`, `ResumeVm`, `PowerOffVm`, `ShutdownVmm` | 已实现. 例外: 部分 vCPU 线程创建失败时, `StartVm` 仍答复成功, 随后立即停机, 不符合 §3.5 | `lifecycle/vmm.rs` `Vmm::on_request` |
+| `StartVm`, `PauseVm`, `ResumeVm`, `PowerOffVm`, `ShutdownVmm` | 已实现 | `lifecycle/vmm.rs` `Vmm::on_request` |
 | `BuildVm` (构建但不运行), `HandoverState` | 有 API, 目前答复 `unsupported` | - |
 | `ExitFacts`, `AllExited`, 停机超时 | 已实现, 执行体只有 vCPU; 还没有需要刷盘的后端 | `lifecycle/{facts,stopping}.rs` |
 | guest 复位后退出 | 已实现; 还没有 `RebootPolicy` 配置项 | `lifecycle/facts.rs` |

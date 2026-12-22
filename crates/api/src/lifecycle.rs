@@ -4,6 +4,9 @@
 pub struct BuildVm;
 
 /// Builds the VM from the current configuration (if not yet), then boots it.
+///
+/// Answered once the VM runs. If the VM cannot be built, the request fails and the configuration
+/// stays editable. If not every vCPU can be started, it fails with `internal` and the VMM shuts down.
 #[api_macros::api_type]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartVm;

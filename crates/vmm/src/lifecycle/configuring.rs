@@ -62,8 +62,8 @@ impl Launch {
         &self.draft
     }
 
-    /// Takes the result of the build and answers `StartVm`. After a failed build the draft stays
-    /// editable.
+    /// Takes the result of the build and answers `StartVm`, which succeeds only if the VM runs.
+    /// After a failed build the draft stays editable.
     pub(crate) fn finish(self, now: Instant, built: ApiResult<Spawned>) -> Step {
         let Self { draft, reply } = self;
         let (step, result) = match built {
@@ -73,12 +73,17 @@ impl Launch {
             ),
             Ok(spawned) => {
                 let step = Running::start(now, spawned);
-                let result = match &step.next {
-                    Next::Exit(facts) => Err(ApiError::new(
+                let stopped = match &step.next {
+                    Next::Exit(facts) => Some(facts),
+                    Next::Continue(Vmm::Stopping(state)) => Some(state.facts()),
+                    Next::Continue(_) | Next::Launch(_) => None,
+                };
+                let result = match stopped {
+                    Some(facts) => Err(ApiError::new(
                         ApiErrorKind::Internal,
                         format_args!("the VM stopped while starting: {facts:?}"),
                     )),
-                    Next::Continue(_) | Next::Launch(_) => Ok(()),
+                    None => Ok(()),
                 };
                 (step, result)
             }
