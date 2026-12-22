@@ -22,7 +22,7 @@ use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
 use crate::arch::x86_64::pvh::{self, BootError};
 use crate::devices::Devices;
 use crate::devices::block::BlockDevice;
-use crate::devices::pci::{AddFunctionError, PciHost};
+use crate::devices::pci::{AddFunctionError, BarTarget, PciHost};
 use crate::devices::serial::{COM1_GSI, SerialPort};
 use crate::host::HostCapabilities;
 use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};
@@ -243,6 +243,9 @@ fn add_disks(
         let (devfn, interrupts) = pci.add_function(transport.pci_function())?;
         let (handle, worker) =
             worker::new_worker(devfn, Arc::clone(&domain)).map_err(BuildError::EventFd)?;
+        let (bar, offset) = Transport::doorbell(0);
+        let doorbell = handle.doorbell().try_clone().map_err(BuildError::EventFd)?;
+        pci.add_doorbell(BarTarget { devfn, bar, offset }, doorbell);
         let memory = Arc::clone(&memory);
         let disk = BlockDevice::new(devfn, transport, backend, interrupts, memory, handle);
         disks.insert(devfn, disk);

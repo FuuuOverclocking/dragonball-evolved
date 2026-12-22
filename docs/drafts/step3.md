@@ -33,7 +33,7 @@ guest 可以改 BAR, `MSE`, 桥窗口, 总线号, MSI-X 表项. 逐个推断每�
 门铃落到 `vmm-main` 时, 由它写同一个队列 eventfd. 因此:
 
 - 可以先只做慢路径, 跑通后再加 ioeventfd.
-- `KVM_IOEVENTFD` 注册失败不是设备故障. guest 可以把两个设备的 BAR 设到同一地址, 内核会对第二次注册返回 `EEXIST`; 这时记一条日志, 该门铃继续走慢路径.
+- `KVM_IOEVENTFD` 注册失败不是设备故障. 这时记一条日志, 该门铃继续走慢路径. guest 把两个设备的 BAR 设到同一地址时, 投影只保留应答的那一个, 不会触发内核的 `EEXIST`.
 
 ### 2.3 BAR 地址由 guest 分配, 不是分配记录
 
@@ -77,7 +77,12 @@ guest 可以改 BAR, `MSE`, 桥窗口, 总线号, MSI-X 表项. 逐个推断每�
 
 1. **传输层与队列** (已完成, 见 `virtio.md` §1): 新 crate `virtio`: 寄存器布局, 特性协商, 复位; `memory` 补上供 `virtio-queue` 使用的短视图 `ShortView`.
 2. **块设备与 Worker** (已完成, 见 `virtio.md` §2-§3): 每个设备一个常驻线程, 建机时创建. 读, 写, flush, 取序列号; 门铃先走慢路径. `AddDisk` 从此可用, `root` 磁盘自动加上 `root=/dev/vd<字母>`, 字母由它在列表中的位置决定.
-3. **ioeventfd**.
+3. **ioeventfd** (已完成, 见 `pci.md` §2).
+
+结果 (Linux 7.4-rc5, 2 vCPU):
+
+- guest 反复写盘并 `fsync` 约 8 秒, BAR 访问的 slow exit 从 52556 次降到 86 次, 与 I/O 量无关.
+- 安静启动, 读写 3 MiB 后重启, 共约 400 ms, 其中 slow exit 等待 8.5 ms (约 2%), 低于 `slow-exit.md` §6.3 的 5%.
 
 本步必须同时处理的生命周期问题:
 

@@ -83,6 +83,11 @@ impl WorkerHandle {
         self.send(Command::Exit);
     }
 
+    /// Signals on this have the worker look at the queue, like [`Self::ring_doorbell`].
+    pub(crate) fn doorbell(&self) -> &EventFd {
+        &self.doorbell
+    }
+
     /// Has the worker look at the queue.
     pub(crate) fn ring_doorbell(&self) {
         // Fails only if the worker has 2^64 notifications to look at already.

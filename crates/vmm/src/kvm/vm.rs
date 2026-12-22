@@ -8,7 +8,7 @@ use kvm_bindings::{
     KVM_PIT_SPEAKER_DUMMY, KVM_X86_QUIRK_SLOT_ZAP_ALL, KvmIrqRouting, kvm_enable_cap,
     kvm_irq_routing_entry, kvm_pit_config, kvm_userspace_memory_region,
 };
-use kvm_ioctls::VmFd;
+use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
 use primitive::{Gpa, GpaRange, Gsi, MemslotId, MsiMessage, VcpuId};
 use vmm_sys_util::eventfd::EventFd;
 
@@ -168,6 +168,21 @@ impl KvmVm<IrqchipReady> {
         self.fd
             .unregister_irqfd(evt, gsi.raw())
             .map_err(kvm_op(KvmOp::UnregisterIrqfd))
+    }
+
+    /// Has writes that start at `addr` signal `evt` instead of causing an exit, whatever their
+    /// length and value. Fails if they already signal another one.
+    pub(crate) fn register_ioeventfd(&self, evt: &EventFd, addr: Gpa) -> Result<(), KvmError> {
+        self.fd
+            .register_ioevent(evt, &IoEventAddress::Mmio(addr.raw()), NoDatamatch)
+            .map_err(kvm_op(KvmOp::RegisterIoeventfd))
+    }
+
+    /// Undoes [`Self::register_ioeventfd`].
+    pub(crate) fn unregister_ioeventfd(&self, evt: &EventFd, addr: Gpa) -> Result<(), KvmError> {
+        self.fd
+            .unregister_ioevent(evt, &IoEventAddress::Mmio(addr.raw()), NoDatamatch)
+            .map_err(kvm_op(KvmOp::UnregisterIoeventfd))
     }
 
     /// Has each GSI in `messages` send its MSI, and no other GSI from [`FIRST_MSI_GSI`] on send

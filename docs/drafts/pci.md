@@ -18,7 +18,8 @@ crates/pci/src/                      # 纯状态, 不碰 KVM
 
 crates/vmm/src/devices/
 ├── msi_routes.rs # MsiRoutes::plan (纯函数)
-└── pci.rs        # PciHost: 执行 plan, 持有 GSI 账本与中断 eventfd
+├── doorbells.rs  # 门铃的 plan (纯函数)
+└── pci.rs        # PciHost: 执行 plan, 持有 GSI 账本, 中断与门铃的 eventfd
 ```
 
 ## 2. BAR: 由当前寄存器算出, 不逐次上报变化
@@ -29,7 +30,12 @@ crates/vmm/src/devices/
 - BAR 生效的条件是 `MSE` 为 1, 且整个区间落在主桥的 32 位 MMIO 窗口内. 这一个条件同时排除了探测大小 (全 1), 未分配 (0), 64 位地址只写了一半, 以及与 RAM 或 ECAM 重叠.
 - guest 把两个 BAR 设到重叠的地址时, 编号最小的 function 应答.
 
-ioeventfd (`step3.md` 步骤 3 第 3 次提交) 用同样的做法: 由当前状态投影出应有的集合, 与已注册的求差, 先 `DEASSIGN` 后 `ASSIGN`. `DEASSIGN` 使用注册时记录的参数, 不重新计算.
+**门铃** (`KVM_IOEVENTFD`) 用同样的做法. 每次写配置空间之后:
+
+- `RootBus::locate` 是 `decode_memory` 的逆: 某个 BAR 中的偏移现在位于哪个地址. 被编号更小的 BAR 盖住时返回 `None`, 所以同一地址最多有一个门铃, 不会因重叠而得到 `EEXIST`.
+- `doorbells::plan` 与已注册的求差, 先注销, 后注册. 注销使用注册时的地址.
+- 注册失败只打警告. 该门铃继续走慢路径, 由设备自己写同一个 eventfd, guest 下一次写配置空间时重试.
+- 门铃只取决于 PCI 状态, 不取决于设备是否启用. 设备未启用时的信号无害: Worker 启用后本来就会先看一遍队列.
 
 ## 3. MSI-X: 投影, 求差, 执行
 
@@ -62,6 +68,9 @@ MsiRoutes::plan(应有的) -> MsiPlan { unbind, set_messages, bind }
 | 任意历史之后执行 `plan`, KVM 发送的恰好是应有的消息, 且再次 `plan` 为空 | 性质测试 (`msi_routes.rs`) |
 | 只解绑已绑定的 GSI, 只绑定未绑定且已有消息的 GSI | 同上 |
 | 屏蔽与解除屏蔽不提交路由表 | 同上 |
+| `locate` 与 `decode_memory` 互逆, 包括 BAR 重叠与部分越界时 | 性质测试 (`root_bus.rs`) |
+| 门铃的 `plan` 恰好得到应有的集合, 过程中同一地址不会有两个 | 性质测试 (`doorbells.rs`) |
+| 门铃随 BAR 移动, 重叠时编号小的应答, 关闭 `MSE` 后回到慢路径 | KVM 测试 (`devices/pci.rs`) |
 | 屏蔽期间的多次信号在解除屏蔽后只投递一次 | KVM 测试 (`devices/pci.rs`) |
 | 设置 MSI 路由后 IOAPIC 的中断仍能送达 | KVM 测试 (`kvm/vm.rs`) |
 

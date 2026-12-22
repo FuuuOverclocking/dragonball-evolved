@@ -1,4 +1,4 @@
-use pci::Function;
+use pci::{BarIndex, Function};
 use primitive::Gpa;
 
 use crate::bar::{self, Register};
@@ -171,6 +171,12 @@ impl Transport {
     /// If the device has more queues or configuration than fits in the BAR.
     pub fn pci_function(&self) -> Function {
         bar::pci_function(&self.device)
+    }
+
+    /// Returns the BAR and the offset in it that the driver writes to notify the device of new
+    /// buffers in `queue`. Such a write may also be handled without [`Self::write`].
+    pub fn doorbell(queue: u16) -> (BarIndex, u64) {
+        bar::doorbell(queue)
     }
 
     /// Reads from the BAR at `offset`. What does not exist reads as zero.

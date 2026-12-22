@@ -76,6 +76,20 @@ impl RootBus {
         })
     }
 
+    /// Returns where the guest finds `offset` of a BAR, or `None` if it does not reach it.
+    ///
+    /// This is the inverse of [`Self::decode_memory`].
+    pub fn locate(
+        &self,
+        window: &GpaRange,
+        devfn: DevFn,
+        bar: BarIndex,
+        offset: u64,
+    ) -> Option<Gpa> {
+        let addr = self.function(devfn)?.locate(window, bar, offset)?;
+        (self.decode_memory(window, addr) == Some((devfn, bar, offset))).then_some(addr)
+    }
+
     /// Reads configuration registers of the function at `bdf`; without one, all ones.
     pub fn read_config(&self, bdf: Bdf, offset: u16, data: &mut [u8]) {
         match self.functions.get(&bdf.devfn) {
@@ -102,9 +116,13 @@ impl Default for RootBus {
 
 #[cfg(test)]
 mod tests {
-    use primitive::{Bdf, DevFn};
+    use primitive::{Bdf, DevFn, GpaRange, Pow2};
+    use proptest::prelude::*;
 
     use super::RootBus;
+    use crate::bar::{Bar, BarIndex, BarWidth};
+    use crate::config::{ClassCode, DeviceId};
+    use crate::function::Function;
 
     #[test]
     fn only_the_host_bridge_answers() {
@@ -125,5 +143,59 @@ mod tests {
             bus.write_config(Bdf { bus: number, devfn }, 4, &[0xff; 4]);
         }
         assert_eq!(bus, before);
+    }
+
+    fn function_with_bars() -> Function {
+        let id = DeviceId {
+            vendor: 0x1234,
+            device: 0x5678,
+            revision: 0,
+        };
+        let class = ClassCode {
+            base: 0xff,
+            sub: 0,
+            interface: 0,
+        };
+        let bar = |index, width, size| {
+            let index = BarIndex::new(index).unwrap();
+            Bar::new(index, width, Pow2::new(size).unwrap()).unwrap()
+        };
+        Function::new(id, class)
+            .with_bar(bar(0, BarWidth::Bits32, 0x1000))
+            .with_bar(bar(2, BarWidth::Bits64, 0x2000))
+    }
+
+    proptest! {
+        /// Addresses are close together, so that BARs often overlap or are partly outside.
+        #[test]
+        fn locating_is_the_inverse_of_decoding(
+            pages in prop::array::uniform4(0..8_u32),
+            enabled in prop::array::uniform2(any::<bool>()),
+            page in 0..8_u64,
+        ) {
+            let window = GpaRange::new(0xc000_1000.into(), 0xc000_5fff.into()).unwrap();
+            let mut bus = RootBus::new();
+            let mut targets = Vec::new();
+            for (pages, enabled) in pages.chunks(2).zip(enabled) {
+                let devfn = bus.add(function_with_bars()).unwrap();
+                let bdf = Bdf { bus: 0, devfn };
+                for (register, page) in [(0x10, pages[0]), (0x18, pages[1])] {
+                    let addr = 0xc000_0000 + page * 0x1000;
+                    bus.write_config(bdf, register, &addr.to_le_bytes());
+                }
+                bus.write_config(bdf, 0x04, &[u8::from(enabled) << 1]);
+                let bars = [(0, 0x10), (2, 0x10), (2, 0x1010)];
+                targets.extend(bars.map(|(bar, offset)| {
+                    (devfn, BarIndex::new(bar).unwrap(), offset)
+                }));
+            }
+
+            let addr = (0xc000_0010 + page * 0x1000).into();
+            let decoded = bus.decode_memory(&window, addr);
+            for (devfn, bar, offset) in targets {
+                let located = bus.locate(&window, devfn, bar, offset) == Some(addr);
+                prop_assert_eq!(located, decoded == Some((devfn, bar, offset)));
+            }
+        }
     }
 }

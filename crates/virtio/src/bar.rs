@@ -65,6 +65,16 @@ pub(crate) fn decode(offset: u64) -> Option<Register> {
     }
 }
 
+fn bar_index() -> BarIndex {
+    BarIndex::new(0).expect("BAR 0 exists")
+}
+
+/// Returns the BAR and the offset in it of the doorbell of `queue`.
+pub(crate) fn doorbell(queue: u16) -> (BarIndex, u64) {
+    let offset = DOORBELLS + u32::from(queue) * DOORBELL_SIZE;
+    (bar_index(), offset.into())
+}
+
 /// Creates the PCI function of a device, with an MSI-X vector for each queue and one for
 /// configuration changes.
 pub(crate) fn pci_function(device: &DeviceDescription) -> Function {
@@ -73,7 +83,7 @@ pub(crate) fn pci_function(device: &DeviceDescription) -> Function {
     let config_len = u32::try_from(device.config.len()).expect("device configuration is small");
     assert!(config_len <= DOORBELLS - DEVICE, "too much configuration");
 
-    let index = BarIndex::new(0).expect("BAR 0 exists");
+    let index = bar_index();
     let bar = Bar::new(index, BarWidth::Bits32, SIZE).expect("the BAR is large enough");
     let vectors = NonZeroU16::MIN.saturating_add(queues as u16);
     let msix = MsixLayout::new(vectors, index, MSIX_TABLE, MSIX_PENDING)

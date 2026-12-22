@@ -11,6 +11,7 @@ use primitive::{Bdf, DevFn, Gpa, GpaRange, Gsi, IdLedger, IdLedgerError, MsiMess
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use crate::devices::doorbells;
 use crate::devices::msi_routes::MsiRoutes;
 use crate::kvm::{FIRST_MSI_GSI, KvmVm, LAST_MSI_GSI};
 
@@ -18,7 +19,7 @@ use crate::kvm::{FIRST_MSI_GSI, KvmVm, LAST_MSI_GSI};
 type Vector = (DevFn, u16);
 
 /// Part of a BAR of a function on bus 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BarTarget {
     pub devfn: DevFn,
     pub bar: BarIndex,
@@ -45,6 +46,10 @@ pub(crate) struct PciHost {
     /// A device signals an interrupt here, whether or not the guest accepts it right now.
     interrupts: BTreeMap<Gsi, EventFd>,
     routes: MsiRoutes,
+    /// Writes here only need to signal, which KVM can do without an exit.
+    doorbells: BTreeMap<BarTarget, EventFd>,
+    /// The doorbells KVM answers. A write to any other reaches the device by the slow path.
+    kvm_doorbells: BTreeMap<Gpa, BarTarget>,
 }
 
 impl PciHost {
@@ -56,6 +61,8 @@ impl PciHost {
             gsis: IdLedger::new(),
             interrupts: BTreeMap::new(),
             routes: MsiRoutes::default(),
+            doorbells: BTreeMap::new(),
+            kvm_doorbells: BTreeMap::new(),
         }
     }
 
@@ -86,6 +93,12 @@ impl PciHost {
         Ok((devfn, signals))
     }
 
+    /// Has writes to `target` signal `doorbell`, from the next time the guest writes to the
+    /// configuration space. The device has to do the same with writes that reach it.
+    pub(crate) fn add_doorbell(&mut self, target: BarTarget, doorbell: EventFd) {
+        self.doorbells.insert(target, doorbell);
+    }
+
     /// Returns the configuration register at `addr`, or `None` if `addr` is not in the ECAM window.
     pub(crate) fn decode_config(&self, addr: Gpa) -> Option<(Bdf, u16)> {
         self.ecam.decode(addr)
@@ -99,6 +112,7 @@ impl PciHost {
     pub(crate) fn write_config(&mut self, vm: &KvmVm, bdf: Bdf, offset: u16, data: &[u8]) {
         self.bus.write_config(bdf, offset, data);
         self.update_routes(vm);
+        self.update_doorbells(vm);
     }
 
     /// Returns what the bridge passes an access to `addr` on to, if anything.
@@ -186,6 +200,37 @@ impl PciHost {
             }
         }
     }
+
+    /// Has KVM answer the doorbells where the guest finds them now. Those it does not take stay on
+    /// the slow path.
+    fn update_doorbells(&mut self, vm: &KvmVm) {
+        let wanted = self
+            .doorbells
+            .keys()
+            .filter_map(|&target| {
+                let BarTarget { devfn, bar, offset } = target;
+                let addr = self.bus.locate(&self.mmio32, devfn, bar, offset)?;
+                Some((addr, target))
+            })
+            .collect();
+        let plan = doorbells::plan(&self.kvm_doorbells, &wanted);
+        for (addr, target) in plan.remove {
+            match vm.unregister_ioeventfd(&self.doorbells[&target], addr) {
+                Ok(()) => {
+                    self.kvm_doorbells.remove(&addr);
+                }
+                Err(error) => warn!("Failed to remove the doorbell at {addr:?}: {error}"),
+            }
+        }
+        for (addr, target) in plan.add {
+            match vm.register_ioeventfd(&self.doorbells[&target], addr) {
+                Ok(()) => {
+                    self.kvm_doorbells.insert(addr, target);
+                }
+                Err(error) => warn!("Failed to add the doorbell at {addr:?}: {error}"),
+            }
+        }
+    }
 }
 
 /// Returns whether the counter of `eventfd` is not zero, without changing it.
@@ -204,10 +249,10 @@ mod tests {
 
     use pci::{Bar, BarIndex, BarWidth, ClassCode, DeviceId, Ecam, Function, MsixLayout};
     use primitive::{Bdf, DevFn, GpaRange, Pow2, VcpuId};
-    use vmm_sys_util::eventfd::EventFd;
+    use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-    use super::PciHost;
-    use crate::kvm::{KvmContext, KvmVcpu, KvmVm};
+    use super::{BarTarget, PciHost};
+    use crate::kvm::{KvmContext, KvmVcpu, KvmVm, VcpuExit, setup_real_mode_vcpu};
 
     const BAR: u64 = 0xc010_0000;
     const PENDING: u64 = 0x800;
@@ -215,6 +260,31 @@ mod tests {
     const APIC_SPURIOUS: usize = 0xf0;
     /// Interrupts the local APIC has accepted, 32 vectors in every 16 bytes.
     const APIC_REQUESTS: usize = 0x200;
+
+    /// Creates a function with two vectors, whose BAR also has room for registers.
+    fn function() -> Function {
+        let id = DeviceId {
+            vendor: 0x1234,
+            device: 0x5678,
+            revision: 0,
+        };
+        let class = ClassCode {
+            base: 0xff,
+            sub: 0,
+            interface: 0,
+        };
+        let index = BarIndex::new(0).unwrap();
+        let bar = Bar::new(index, BarWidth::Bits32, Pow2::new(0x1000).unwrap()).unwrap();
+        let vectors = NonZeroU16::new(2).unwrap();
+        let layout = MsixLayout::new(vectors, index, 0, PENDING as u32).unwrap();
+        Function::new(id, class).with_bar(bar).with_msix(layout)
+    }
+
+    fn empty_host() -> PciHost {
+        let ecam = Ecam::new(0xe000_0000.into(), 0).unwrap();
+        let mmio32 = GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap();
+        PciHost::new(ecam, mmio32)
+    }
 
     /// A VM with a function that has two vectors. Its vCPU never runs, so interrupts stay in the
     /// local APIC, where the test finds them.
@@ -235,26 +305,8 @@ mod tests {
             lapic.regs[APIC_SPURIOUS + 1] |= 1;
             vcpu.set_lapic(&lapic).unwrap();
 
-            let id = DeviceId {
-                vendor: 0x1234,
-                device: 0x5678,
-                revision: 0,
-            };
-            let class = ClassCode {
-                base: 0xff,
-                sub: 0,
-                interface: 0,
-            };
-            let index = BarIndex::new(0).unwrap();
-            let bar = Bar::new(index, BarWidth::Bits32, Pow2::new(0x1000).unwrap()).unwrap();
-            let vectors = NonZeroU16::new(2).unwrap();
-            let layout = MsixLayout::new(vectors, index, 0, PENDING as u32).unwrap();
-            let function = Function::new(id, class).with_bar(bar).with_msix(layout);
-
-            let ecam = Ecam::new(0xe000_0000.into(), 0).unwrap();
-            let mmio32 = GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap();
-            let mut host = PciHost::new(ecam, mmio32);
-            let (devfn, signals) = host.add_function(function).unwrap();
+            let mut host = empty_host();
+            let (devfn, signals) = host.add_function(function()).unwrap();
             let mut fixture = Self {
                 vm,
                 vcpu,
@@ -387,5 +439,69 @@ mod tests {
             fixture.write_config(release.0, &[release.1]);
             assert!(fixture.wait_and_take(0x41));
         }
+    }
+
+    /// Where the doorbell is in the BAR.
+    const DOORBELL: u64 = 0x100;
+    /// Some other register.
+    const REGISTER: u64 = 0x200;
+
+    /// Has the guest go on until it makes `vmm-main` handle a write, and returns to which offset
+    /// from [`BAR`].
+    fn next_exit(vcpu: &mut KvmVcpu) -> u64 {
+        match vcpu.run().unwrap() {
+            VcpuExit::MmioWrite { addr, .. } => addr.raw() - BAR,
+            exit => panic!("unexpected exit: {exit:?}"),
+        }
+    }
+
+    #[test]
+    fn kvm_answers_a_doorbell_only_where_the_guest_has_put_it() {
+        // Writes to both in turn, forever.
+        let code = [
+            0xa3, 0x00, 0x01, // mov [0x100], ax
+            0xa3, 0x00, 0x02, // mov [0x200], ax
+            0xeb, 0xf8, // jmp to the start
+        ];
+        let (vm, _page, mut vcpu) = setup_real_mode_vcpu(&code);
+        let mut sregs = vcpu.sregs().unwrap();
+        sregs.ds.base = BAR;
+        vcpu.set_sregs(&sregs).unwrap();
+
+        let mut host = empty_host();
+        let mut add = || {
+            let (devfn, _signals) = host.add_function(function()).unwrap();
+            let target = BarTarget {
+                devfn,
+                bar: BarIndex::new(0).unwrap(),
+                offset: DOORBELL,
+            };
+            let doorbell = EventFd::new(EFD_NONBLOCK).unwrap();
+            host.add_doorbell(target, doorbell.try_clone().unwrap());
+            (Bdf { bus: 0, devfn }, doorbell)
+        };
+        let (first, first_doorbell) = add();
+        let (second, second_doorbell) = add();
+        assert_eq!(next_exit(&mut vcpu), DOORBELL);
+        assert_eq!(next_exit(&mut vcpu), REGISTER);
+
+        // Both are at the same address, where the first one answers.
+        for bdf in [second, first] {
+            host.write_config(&vm, bdf, 0x10, &(BAR as u32).to_le_bytes());
+            host.write_config(&vm, bdf, 0x04, &[0b010]);
+        }
+        assert_eq!(next_exit(&mut vcpu), REGISTER);
+        assert_eq!(first_doorbell.read().unwrap(), 1);
+        assert!(second_doorbell.read().is_err());
+
+        // Without the first one there, it is up to the second.
+        host.write_config(&vm, first, 0x10, &(BAR as u32 + 0x1000).to_le_bytes());
+        assert_eq!(next_exit(&mut vcpu), REGISTER);
+        assert_eq!(second_doorbell.read().unwrap(), 1);
+        assert!(first_doorbell.read().is_err());
+
+        host.write_config(&vm, second, 0x04, &[0]);
+        assert_eq!(next_exit(&mut vcpu), DOORBELL);
+        assert!(second_doorbell.read().is_err());
     }
 }

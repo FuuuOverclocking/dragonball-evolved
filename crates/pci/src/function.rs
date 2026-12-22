@@ -100,15 +100,27 @@ impl Function {
     /// A BAR counts only while it lies entirely in `window`, the addresses the bridge above passes
     /// on. That leaves out a BAR which has no address yet, or which the guest is sizing.
     pub fn decode_memory(&self, window: &GpaRange, addr: Gpa) -> Option<(BarIndex, u64)> {
-        if !self.config.memory_enabled() {
-            return None;
-        }
         self.bars.iter().find_map(|&bar| {
-            let start = self.config.bar_address(bar);
-            let range = GpaRange::from_start_len(start, bar.size().get())?;
-            (window.contains_range(&range) && range.contains(addr))
-                .then(|| (bar.index(), addr.raw() - start.raw()))
+            let range = self.bar_range(window, bar)?;
+            range
+                .contains(addr)
+                .then(|| (bar.index(), addr.raw() - range.start().raw()))
         })
+    }
+
+    /// Returns the address of `offset` in the BAR at `index`, if the guest has put it in `window`.
+    /// Another BAR may be at the same address.
+    pub(crate) fn locate(&self, window: &GpaRange, index: BarIndex, offset: u64) -> Option<Gpa> {
+        let bar = self.bars.iter().find(|bar| bar.index() == index)?;
+        let range = self.bar_range(window, *bar)?;
+        let addr = range.start().raw().checked_add(offset)?.into();
+        range.contains(addr).then_some(addr)
+    }
+
+    /// Returns the addresses at which `bar` answers, if it does.
+    fn bar_range(&self, window: &GpaRange, bar: Bar) -> Option<GpaRange> {
+        let range = GpaRange::from_start_len(self.config.bar_address(bar), bar.size().get())?;
+        (self.config.memory_enabled() && window.contains_range(&range)).then_some(range)
     }
 
     /// Reads the MSI-X structures, if that is what is at `offset` of `bar`. Returns whether it is.
