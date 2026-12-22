@@ -74,4 +74,4 @@ Linux 不处理 `DEVICE_NEEDS_RESET`, 所以后两种情况下 guest 会看到 I
 
 - vCPU 的 MMIO 路径不创建线程, 不 `join`, 也不等待 Worker. Cloud Hypervisor 中 `Barrier` 与 `Vm::pause` 的死锁因此不可能出现.
 - `vmm-main` 只在上一次启用的后端已归还之后, 才会再次启用设备.
-- 复位期间到来的暂停请求如何处理, 由步骤 6 的规约决定. 在那之前, 带 virtio 设备的 VM 对 `PauseVm` 答复 `unsupported`.
+- 暂停与复位可以任意重叠, 它们向 Worker 要回 `Core` 用同一个命令 (`docs/specs/lifecycle/README.md` §2 "Worker 部分"). 这部分实现之前, 带 virtio 设备的 VM 对 `PauseVm` 答复 `unsupported`.

@@ -108,7 +108,7 @@ guest 可以改 BAR, `MSE`, 桥窗口, 总线号, MSI-X 表项. 逐个推断每�
 
 ### 步骤 6: 带设备的暂停与恢复
 
-- 先写规约第 2 步 (`docs/specs/lifecycle/README.md` §7), 再实现 Worker 停靠, 然后去掉步骤 3 中对 `PauseVm` 的限制.
+- 规约已完成 (2026-12-22, `docs/specs/lifecycle/README.md`). 接着实现 Worker 停靠 (该文 §7 列出要改的地方), 然后去掉步骤 3 中对 `PauseVm` 的限制.
 - 这符合 "Worker 规约放在 virtio 之后": 设备都已存在, 但在规约通过之前不开放暂停.
 - **验收**: TLC 正例无错, 负例给出预期反例; 持续读写磁盘时反复暂停与恢复, 数据校验一致, 暂停期间 guest 内存不变.
 

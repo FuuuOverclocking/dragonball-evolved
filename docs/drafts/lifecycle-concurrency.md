@@ -29,8 +29,8 @@
 | `vcpu-N` -> `vmm-main` | 慢路径与事件通道 (`VcpuSlowExit` / `VcpuReport`) | 有界, 容量 `>= max_vcpus` (按需预留停靠回执余量) | 永不阻塞: 每核至多 1 条在途慢路径请求, 未收到应答前不会发送下一条 | 构造上消除通道反向背压死锁 |
 | `vmm-main` -> `vcpu-N` (应答) | 每核专属单槽应答 (oneshot 或 per-vCPU condvar 槽) | 1 | 永不阻塞 | 仅在对应 vCPU 处于 `SlowExitPending` 时写入 |
 | `vmm-main` -> `vcpu-N` (控制) | 电平触发 per-vCPU `RunTarget` 槽 + `VcpuKicker::kick()` | 单槽状态 (`Run` / `Park { epoch }` / `Exit`) | 永不阻塞 | 见 §2 决定 |
-| `vmm-main` -> `worker-M` (控制) | 电平触发目标槽 (`Active { epoch }` / `Park { epoch }` / `Exit`) + 唤醒 `eventfd` + 一次性 `Activate { epoch, core }` 消息 | 单槽目标 + 按值传递 `Core` | 永不阻塞 | D2, 见 §3.3 |
-| `worker-M` -> `vmm-main` (事件) | 有界 MPSC (`WorkerEvent`, 含 `Parked { epoch, core }`、设备领域事件、故障上报) | 按设备数与队列上界静态配额 | 永不阻塞 (每轮停靠每 Worker 至多 1 条 `Parked` 回执) | 归还 `Core` 按值交回唯一所有权 |
+| `vmm-main` -> `worker-M` (控制) | 命令 FIFO (`Activate(core)` / `Return` / `Revoke` / `Exit`) + 唤醒 `eventfd` | 按协议有界 (同时最多一个未答复的 `Return`) + 按值传递 `Core` | 永不阻塞 | D2, 见 §3.3 |
+| `worker-M` -> `vmm-main` (事件) | 有界 MPSC (含归还的 `Core`、设备领域事件、故障上报) | 按设备数与队列上界静态配额 | 永不阻塞 (每个 `Return` 至多 1 条回执) | 归还 `Core` 按值交回唯一所有权 |
 
 ### 1.3 等待图无环论证
 
@@ -189,22 +189,25 @@ loop {
 | :--- | :--- | :--- |
 | `Idle` (初始化后 / `Paused` 期间) | `io_uring`、`QsbrReader` (不含 `Core`) | `offline` |
 | `Active` (正常处理队列) | `io_uring`、按值借入的 `Core` (含内存能力、irqfd、后端 Owner)、`QsbrReader` (仅在短临界区内短暂切为 `OnlineReader`) | 等待 `io_uring`/`epoll` 时 `offline`; 处理队列头/申请租约时短暂 `online`, 边界 `quiescent()` 或 `offline()` |
-| `Draining` (收到 `Park` 或 `Exit` 通知) | `io_uring`、`Core`、尚未收齐的在途 I/O 租约 | 等待 CQE 时 `offline` |
+| `Draining` (收到 `Return` 或 `Exit`) | `io_uring`、`Core`、尚未收齐的在途 I/O 租约 | 等待 CQE 时 `offline` |
 | `Exited` | 无 | 已 drop `QsbrReader` (释放读者槽位) |
 
 - **`Idle` 状态的 Worker 必须继续响应投影撤销命令** (例如 `RevokeFixedBuffers { ranges }`): 撤销仅是对宿主 `io_uring` 实例的控制操作, 不需要 `Core`, 也不访问 guest 内存. 若 `Idle` Worker 不响应撤销, `Pausing` 期间需要撤销 fixed buffer 的在途 retire 会形成 `vmm-main` 等 retire 归零 -> retire 等 Worker 撤销 -> Worker 等 `Activate` 的死锁环路 (见 §6 C12).
 
 ### 3.3 控制与停靠顺序
 
-- **控制原语**: 与 vCPU 的 `RunTarget` 同构, 每个 Worker 拥有一个电平触发的目标槽 (`Active { epoch }` / `Park { epoch }` / `Exit`) 并配唤醒 `eventfd`; `Core` 本身通过一次性消息按值传递:
-  - `vmm-main` -> Worker: `Activate { epoch, core }`;
-  - Worker -> `vmm-main`: `Parked { epoch, core }`.
-- **停靠严格偏序** (收到 `Park { epoch }` 与 `eventfd` 唤醒后):
+- **控制原语** (2026-12-22 修订, 原为带 `epoch` 的目标槽): 一个命令 FIFO, 配唤醒 `eventfd`:
+  - `Activate(core)`: 借出 `Core`.
+  - `Return`: 要回 `Core`. 暂停与设备复位用同一个命令. Worker 只在收到它时归还 `Core`, 设备出错时也不主动归还; 前一个 `Return` 未答复时不再发第二个.
+  - `Revoke`: 撤销投影, 空闲时也要响应.
+  - `Exit`: 退出. `vmm-main` 手上有后端时随它交给 Worker 落盘; `Core` 正在归还途中时, 等它到达再发.
+- **`Core` 到达 `vmm-main` 时, 如何处理只看当时的状态**: 停机中则随 `Exit` 交还; 设备在复位则拆出后端; `Running` 且设备正常则立即再借出; 否则留下. 所以 Worker 不需要 `epoch`: `Core` 在谁手里是事实, 不会像 vCPU 的 `Parked` 回执那样过期.
+- **停靠严格偏序** (收到 `Return` 与 `eventfd` 唤醒后):
   1. **停止取新描述符**: 不再从 virtqueue avail 环弹新描述符, 不再申请新 `GuestReadLease` / `GuestWriteLease`.
   2. **排空在途 I/O**: 按 §3.4 分类分别等待 CQE 完成或取消并回退游标.
   3. **写租约标脏、释租约与中断收尾**: 对每笔完成的写请求严格按 **内核写完 -> 按实际写入字节标脏 (`finish` / `finish_dirty_all` / `abort_untouched`) -> 释放租约 token** (`crates/memory/src/lease.rs:254-285`) 处理, 随后写 used 环并正常向 `irqfd` 注入中断. 此时允许发中断是安全的: Stage 2 仅在全部 Worker 停靠之后才开始, 这些中断会被完整冻结进 LAPIC/IRQChip 状态, 不会造成撕裂.
-  4. **归还 `Core` 并保持 `offline()`**: 在确认在途请求数为 0 且不持有 `OnlineReader` 后, 发送 `Parked { epoch, core }`, Worker 切回 `Idle` 状态并保持 `QsbrReader` (`offline()`) 阻塞等待控制 `eventfd`.
-- **恢复扫描**: Worker 收到 `Activate { epoch, core }` 后, **先完整扫描一遍全部已激活队列**, 再进入 `io_uring`/`epoll` 事件等待. 这等价于重敲一遍 `queue_evt` (无需额外写 eventfd), 且天然覆盖 §4.1 第 4 条中在 `Pausing` 期间被延迟的队列通知副作用.
+  4. **归还 `Core` 并保持 `offline()`**: 在确认在途请求数为 0 且不持有 `OnlineReader` 后, 归还 `Core`, Worker 切回 `Idle` 状态并保持 `QsbrReader` (`offline()`) 阻塞等待控制 `eventfd`.
+- **恢复扫描**: Worker 收到 `Activate(core)` 后, **先完整扫描一遍全部已激活队列**, 再进入 `io_uring`/`epoll` 事件等待. 这等价于重敲一遍 `queue_evt` (无需额外写 eventfd), 且天然覆盖 §4.1 第 4 条中在 `Pausing` 期间被延迟的队列通知副作用.
 
 ### 3.4 两类在途 I/O 的排空方式
 
@@ -222,7 +225,7 @@ loop {
   1. 停止取新描述符;
   2. 按 §3.4 排空全部在途 I/O;
   3. 通过 `io_uring` 提交 `flush`/`fsync` 并等待完成;
-  4. 归还 `Core` (或在 `Stopping` 下按 D5 规则就地 drop 本地句柄);
+  4. 就地 drop 后端 (D5);
   5. 退出线程并 drop `QsbrReader` 释放读者槽位.
 - **Handover 边界**: 提交点之后严禁再执行 flush; 可写后端的 flush 必须在提交点之前、`Exporting` 阶段由 Worker 完成, 与 D5 的 "`Owner::drop` 零刷盘" 铁律一致.
 
@@ -244,10 +247,10 @@ loop {
 
 **Stage 1 (Quiesce)**:
 1. `vmm-main` 递增 `park_epoch`, 将全部 vCPU 的 `RunTarget` 设为 `Park { epoch }` 并逐个调用 `VcpuKicker::kick()`. 若某 vCPU 的 `Started { kicker }` 尚未处理, 此时无法 kick 它; 处理 `Started` 时只要目标不是 `Run` 就必须补 kick, 否则停在内核 (如 `HLT`) 的 vCPU 永远不会停靠.
-2. 同时向全部活跃设备 Worker 发送 `Park` 信号并唤醒其控制 `eventfd`, 停靠宿主 `chardev` 输入任务.
+2. 同时向全部持有 `Core` 的 Worker 发送 `Return` 并唤醒其控制 `eventfd`, 停靠宿主 `chardev` 输入任务.
 3. `vmm-main` 留在顶层 `select!` 循环中, 持续:
    - 消费并应答所有在途与收敛期产生的 `VcpuSlowExit` (满足 §1.3 无环要求);
-   - 消费 `WorkerEvent::Parked { epoch, core }` 回收 `Core`;
+   - 回收 Worker 归还的 `Core`;
    - 推进在途内存 retire 状态机 (`crates/memory/src/retire.rs:169`, 包括轮询 `QsbrDomain::poll` 与观察 `observe_leases_drained`, 见 §5 决定 M-c).
 4. **`Pausing` 期间慢路径副作用延迟生效**:
    - 在 `Pausing` 开始之后, vCPU 收尾时转发的慢路径如果会触发需要 Worker 参与的副作用 (例如 guest 写 `DRIVER_OK` 激活设备、走非 `ioeventfd` 路径的队列通知), `vmm-main` 照常完成设备寄存器语义并应答 vCPU, 但副作用**只记录为设备纯数据状态, 不借出 `Core`, 也不唤醒 Worker**, 等到 `Resume` 时再生效.
@@ -259,7 +262,7 @@ loop {
    - `pending_retires == 0` (全部在途内存 retire 已完成或回滚).
 6. **超时与显式中止**: 规则见 `docs/lifecycle.md` §3.1 与 §3.5. 接入 Worker 与内存 retire 后还需要补充:
    - 超时答复列出滞后的执行体时, 包括 Worker 与 retire.
-   - `Resume` 中止等价于从部分停靠状态执行恢复路径: 已停靠的 Worker 收到 `Activate { epoch, core }` 并扫描全部已激活队列; 仍在 `Draining` 的 Worker 目标槽改回 `Active`, 排空后继续工作 (不进入 `Idle`); 第 4 条中被延迟的慢路径副作用照常生效 (见 §6 C14).
+   - `Resume` 中止等价于从部分停靠状态执行恢复路径: `vmm-main` 手上的 `Core` 立即借出, 仍在归还途中的到达后立即再借出; Worker 每次收到 `Core` 都扫描全部已激活队列; 第 4 条中被延迟的慢路径副作用照常生效 (见 §6 C14).
 
 **Stage 2 (时间锚点与停表)**:
 - **必做部分 (决定, D3(b)(c) 暂行方案)**: 各 vCPU 在停靠时于本地线程采集 TSC 并随 `Parked { epoch }` 上报 (不在 Stage 2 请求 vCPU 采集, 否则 `vmm-main` 会等待 vCPU, 违反 C1); Stage 1 完成后 `vmm-main` 调用 `KVM_GET_CLOCK`, 二者共同构成时间锚点; 对内核 `PIT2` 写入 `mode = 0xff` 停表; 签发不可伪造的 `AllParked` 证明后迁入 `Guest::Paused`. 用户态时钟修正 (恢复时扣除暂停时长、平移 `KVM_VCPU_TSC_OFFSET`、重设 PIT) 的细节留给 x86 时钟专题 (`docs/drafts/clock-survey.md`).
@@ -270,7 +273,7 @@ loop {
 
 - `Resume` 的每一步都不等待其它执行体, 因此是一次原子转移, 没有 `Busy(Resuming)` 状态. 严格按 `Pausing` 的逆序执行:
   1. 按时间锚点执行冻结虚拟时间的用户态修正, 并恢复 PIT (细节见时钟专题), 同时恢复宿主 `chardev` 输入; 若处于 `Paused<Frozen>`, 缓存随 `Resume` 按值消耗 `Paused<*>` 而作废;
-  2. 先唤醒全部设备 Worker, 通过 `Activate { epoch, core }` 按值交还 `Core`; Worker 拿到 `Core` 后**先完整扫描一遍全部已激活队列**再进入事件等待 (等价于重敲 `queue_evt`, 防止跨暂停或冷恢复丢通知并覆盖 §4.1 延迟副作用, 参见 §3.3);
+  2. 先唤醒全部设备 Worker, 通过 `Activate(core)` 按值交还 `Core`; Worker 拿到 `Core` 后**先完整扫描一遍全部已激活队列**再进入事件等待 (等价于重敲 `queue_evt`, 防止跨暂停或冷恢复丢通知并覆盖 §4.1 延迟副作用, 参见 §3.3);
   3. 最后将全部 vCPU 的 `RunTarget` 设为 `Run` 并唤醒各 vCPU 线程重新进入 `KVM_RUN`.
 
 ### 4.3 `Busy` 期间的请求准入与抢占合流 (D4, 2026-12-14 决定)
@@ -280,7 +283,7 @@ loop {
 哪些请求被拒绝, 哪些事件抢占, 以及各自的答复, 见 `docs/lifecycle.md` §3.1, §3.5 与 §4.1. 执行体如何合流:
 
 - **vCPU**: 不论已停靠还是仍在 guest 中, `RunTarget` 一律改为 `Exit` 并踢一次, 绝不先恢复 `Run` 再停. 正在等慢路径应答的 vCPU 照常得到应答, 不给特殊应答, 直到它在 `EINTR` 读到 `Exit`.
-- **Worker**: 已归还 `Core` 的直接收到 `Exit` 并退出线程; 仍在 `Active` / `Draining` 的收到 `Exit` 后排空并落盘再退出.
+- **Worker**: 收到 `Exit` 后排空, 落盘, 再退出. 已归还 `Core` 的, 随 `Exit` 拿回后端以便落盘; 正在归还的, 等 `Core` 到达 `vmm-main` 后再发 `Exit` (§3.3).
 - **在途内存 retire (D4 决定)**: 暂停或复位撞上在途 retire 时, 等其自然收敛, 不强行回滚 (呼应 §5.3 决定 M-c). 进入 `Stopping` 后不再启动新 retire, 已在途的随写端关闭直接终止或随进程回收.
 
 ### 4.4 `Stopping` 收敛、`AllExited` 与 `error_hold` (决定 D5, 2026-12-14)
@@ -328,6 +331,8 @@ loop {
   2. **全部 Worker 停靠并归还 `Core` 之后**: 再无任何设备 Worker 可发起新的 `RetireRequest`, 且 `vmm-main` 在 `Guest::Busy(Pausing)` 准入表中拒绝新的宿主侧热拔/retire 控制面请求 (`docs/lifecycle.md` §2.2). 自此起 `pending_retires` 集合**严格单调递减**.
   3. **自然快速收敛**: 全部 Worker 归还 `Core` 时均已处于 `offline()` 且已释放所有 `GuestReadLease` / `GuestWriteLease`, `vmm-main` 自身也处于 `offline()`, 因此在途 retire 所需的 `QsbrDomain::poll()` 与 `observe_leases_drained(&GracePeriodPassed, ...)` (`crates/memory/src/lease.rs:129`) 会立即满足; 外部投影撤销 (KVM memslot 删除等, 若涉及 `io_uring` fixed buffer 投影则由 `Idle` 的 Worker 响应完成, 见 §3.2) 完成后 `pending_retires` 即刻归零, 满足 Stage 1 完成条件.
   4. **异常收敛滞后**: 若全部 vCPU 与 Worker 均已停靠, 外部投影亦已撤销, 某 retire 仍迟迟无法归零 (宽限期滞后或租约计数非零), 则表明存在**租约泄漏或临界区违约的内部 bug**. 绝不能静默跳过进入 `Paused`, 而是在超时诊断 (`lagging`) 中报告滞后的 retire 并记录内部故障日志; 默认不升级为整机故障, 与 §4.1 的 `Pausing` 超时策略保持一致.
+  5. **Worker panic**: 它的投影随 `io_uring` 一起消失, 视为已撤销; 否则 retire 与暂停会永远等它.
+  6. **前提是 retire 只由 Worker 发起**. 若以后 vCPU 的访问也能发起 (如 ACPI 弹出内存条), `Pausing` 中须像 `DRIVER_OK` 一样推迟到 `Resume` (§4.1 第 4 条), 因为 vCPU 可能比 Worker 更晚停靠.
 
 ### 5.4 脏页完整性汇合点
 
@@ -355,13 +360,16 @@ loop {
 | C11 | `Pausing` 超时不改变状态 | 在 `Busy(Pausing)` 中收到 `Fact::Timeout`, 只回复该到期的等待者, 机器状态与各执行体的目标槽均保持不变 | 新增 | TLA+ 安全性不变量; 代码中由结构保证: 等待者的超时不进入决策层 |
 | C12 | 停靠的 Worker 仍响应投影撤销 | Worker 处于 `Idle` 时, 收到投影撤销命令 (如 `RevokeFixedBuffers`) 后最终完成撤销并回报 `vmm-main`, 避免与在途 retire 死锁 | 新增 | TLA+ 活性 (弱公平) + 负例配置 |
 | C13 | 被拒绝的请求不改变状态 | `Busy(*)` 中的 `PowerOffVm` (以及其他被准入表拒绝的请求) 只产生一次拒绝回复, 机器状态与各执行体目标槽均保持不变 | 新增 | TLA+ 安全性不变量 + 纯决策层 `proptest` |
-| C14 | `Resume` 中止的完整性 | 从 `Busy(Pausing)` 经 `Resume` 显式中止回到 `Running` 后, 全部 vCPU 目标槽为 `Run`, 已停靠 Worker 的 `Core` 均已借出 (仍在排空的 Worker 目标槽为 `Active`), 被延迟的副作用全部生效 | 新增 | TLA+ 安全性不变量 |
+| C14 | `Resume` 中止的完整性 | 从 `Busy(Pausing)` 经 `Resume` 显式中止回到 `Running` 后, 全部 vCPU 目标槽为 `Run`, `vmm-main` 手上没有正常设备的 `Core` (归还途中的到达后立即再借出), 被延迟的副作用全部生效 | 新增 | TLA+ 安全性不变量 |
+| C15 | 停机前落盘 | 以 `AllExited` 结束时, 每个可写后端都由它的 Worker 落过盘, 除非该 Worker panic | 新增 (2026-12-22) | TLA+ 安全性不变量 |
+| C16 | 请求不丢失 | Worker 不会在队列中有请求, 而门铃与命令都没有触发时睡眠, 跨越暂停, 中止与复位也成立 | 新增 (2026-12-22) | TLA+ 安全性不变量 |
+| C17 | 命令总有意义 | Worker 只在持有 `Core` 时读到 `Return`, 只在空闲时读到 `Activate` | 新增 (2026-12-22) | TLA+ 安全性不变量 |
 
 ---
 
-## 7. 第 2 步规约范围 (`QuiesceAndStop.tla`)
+## 7. 规约范围 (`QuiesceAndStop.tla`)
 
-规约为 `docs/specs/lifecycle/QuiesceAndStop.tla`, 用 TLC 做穷尽模型检验 (方法论对齐 `docs/specs/q5/Q5Retire.tla`). vCPU 与等待者部分已完成, 结果见 `docs/specs/lifecycle/README.md`; Worker 与内存 retire 部分在 virtio 之后做.
+规约为 `docs/specs/lifecycle/QuiesceAndStop.tla`, 用 TLC 做穷尽模型检验 (方法论对齐 `docs/specs/q5/Q5Retire.tla`). 全部完成 (2026-12-22), 结果与实际采用的模型见 `docs/specs/lifecycle/README.md`; 本节是当初的计划, 两者不同时以那里为准.
 
 ### 7.1 建模参与方与状态变量
 
