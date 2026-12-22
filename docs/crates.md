@@ -24,7 +24,7 @@
 | `logger` | 已有 | 限流日志门面 | - | `log` |
 | `logger-backend` | 已有 | 日志后端与 crash handler | `api` (无 feature) | `rustix`, `libc` |
 | `primitive` | 已有 | 强类型硬件坐标/ID (`Gpa`, `PioPort`, `Gsi`, `MsiMessage`, `Bdf`, `MemslotId`, `VcpuId`, `DeviceId` 等) 与可重放的不可变区间/ID 账本 | - | `serde`, `thiserror` |
-| `acpi` | 规划 | 由纯拓扑描述生成 RSDP, XSDT, FACP, MADT, MCFG 与 DSDT AML 字节 | `primitive` | `thiserror` |
+| `acpi` | 规划, 暂留在 `vmm::arch::x86_64::acpi`, 有第二个使用者时再拆 | 由纯拓扑描述生成 RSDP, XSDT, FACP, MADT, MCFG 与 DSDT AML 字节 | `primitive` | `acpi_tables` (仅 `aml`), `thiserror` |
 | `pci` | 规划 | 配置空间, BAR 编址与有效地址投影, ECAM 解码, MSI-X 表/PBA 纯状态机 (后续被 virtio-pci, vfio-pci 共用) | `primitive` | `serde`, `thiserror` |
 | `memory` | 规划 | 纯数据 `MemoryPlan` 及其 diff; 宿主 `mmap` 后备与无锁 guest 内存视图 | `primitive`, `api` (可选, 无 feature) | `rustix`, `vm-memory` |
 | `virtio` | 规划 | Virtio 1.4 队列与特性协商, virtio-pci 现代传输层, 基线设备 `blk` / `console` (控制态与 Worker 分离) | `primitive`, `pci`, `memory`, `logger`, `api` (可选, 无 feature) | `virtio-queue`, `vmm-sys-util` (仅 `EventFd`) |
@@ -44,6 +44,7 @@
 6. 类型转换的位置 (同时规避孤儿规则):
    - `api` DTO -> 领域配置: 写在领域 crate 内 (`from_api` 或 `TryFrom<api::...>`), 不在 `vmm` 写中间胶水.
    - 领域类型 -> `kvm_bindings` 结构: 写在 `vmm::kvm` 的私有转换函数中 (如 `to_kvm_memory_region`), 不写跨两个外部类型的 `From` impl.
+7. rust-vmm 等外部 crate (如 `vm-memory`, `acpi_tables`) 优先直接使用上游版本. 上游妨碍正确性或设计时, clone 到本地, 用 `[patch.crates-io]` 换成修改版, 不为迁就它而扭曲自己的设计.
 
 ## 4. 依赖图
 
