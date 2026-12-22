@@ -3,11 +3,13 @@
 use std::io;
 use std::ops::ControlFlow;
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use kvm_bindings::{KVM_SYSTEM_EVENT_CRASH, KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN};
 use primitive::VcpuId;
 use tokio::sync::mpsc;
 
+use crate::duration_tally::DurationTally;
 use crate::kvm::{KickSignal, KvmVcpu, VcpuExit};
 use crate::lifecycle::{FaultFact, GuestExitEvent, StopCause};
 use crate::vcpu::run_target::{RunTarget, RunTargetReader};
@@ -16,6 +18,7 @@ use crate::vcpu::{SlowAccess, SlowExit, VcpuReport};
 struct ExitedGuard {
     vcpu: VcpuId,
     reports: mpsc::Sender<VcpuReport>,
+    slow_exit_waits: DurationTally,
 }
 
 impl Drop for ExitedGuard {
@@ -23,6 +26,7 @@ impl Drop for ExitedGuard {
         let _ = self.reports.blocking_send(VcpuReport::Exited {
             vcpu: self.vcpu,
             panicked: thread::panicking(),
+            slow_exit_waits: self.slow_exit_waits,
         });
     }
 }
@@ -81,11 +85,14 @@ pub(crate) fn spawn_vcpu(
         .spawn(move || run_vcpu_thread(vcpu, signal, target, reports))
 }
 
+/// Has `vmm-main` handle `access`, and adds the time until its answer to `waits`.
 fn forward_slow_exit(
     vcpu: VcpuId,
     access: SlowAccess,
     reports: &mpsc::Sender<VcpuReport>,
+    waits: &mut DurationTally,
 ) -> Option<Result<Vec<u8>, oneshot::RecvError>> {
+    let start = Instant::now();
     let (reply, rx) = oneshot::channel();
     reports
         .blocking_send(VcpuReport::SlowExit(SlowExit {
@@ -94,7 +101,9 @@ fn forward_slow_exit(
             reply,
         }))
         .ok()?;
-    Some(rx.recv())
+    let answer = rx.recv();
+    *waits = waits.with(start.elapsed());
+    Some(answer)
 }
 
 fn fill_read_reply(data: &mut [u8], reply: Result<Vec<u8>, oneshot::RecvError>) {
@@ -138,9 +147,10 @@ fn run_vcpu_thread(
 ) {
     let id = vcpu.id();
     // Declared first so it drops last, after `BoundVcpu` unbinds TLS and closes the vCPU fd.
-    let _exited_guard = ExitedGuard {
+    let mut exited_guard = ExitedGuard {
         vcpu: id,
         reports: reports.clone(),
+        slow_exit_waits: DurationTally::default(),
     };
 
     let Ok((mut bound, kicker)) = vcpu.bind_to_current_thread(signal) else {
@@ -158,6 +168,7 @@ fn run_vcpu_thread(
         return;
     }
 
+    let waits = &mut exited_guard.slow_exit_waits;
     loop {
         let cause = match bound.run() {
             Ok(VcpuExit::IoIn { port, data }) => {
@@ -165,7 +176,7 @@ fn run_vcpu_thread(
                     port,
                     len: data.len(),
                 };
-                let Some(reply) = forward_slow_exit(id, access, &reports) else {
+                let Some(reply) = forward_slow_exit(id, access, &reports, waits) else {
                     return;
                 };
                 fill_read_reply(data, reply);
@@ -176,7 +187,7 @@ fn run_vcpu_thread(
                     port,
                     data: data.to_vec(),
                 };
-                if forward_slow_exit(id, access, &reports).is_none() {
+                if forward_slow_exit(id, access, &reports, waits).is_none() {
                     return;
                 }
                 continue;
@@ -186,7 +197,7 @@ fn run_vcpu_thread(
                     addr,
                     len: data.len(),
                 };
-                let Some(reply) = forward_slow_exit(id, access, &reports) else {
+                let Some(reply) = forward_slow_exit(id, access, &reports, waits) else {
                     return;
                 };
                 fill_read_reply(data, reply);
@@ -197,7 +208,7 @@ fn run_vcpu_thread(
                     addr,
                     data: data.to_vec(),
                 };
-                if forward_slow_exit(id, access, &reports).is_none() {
+                if forward_slow_exit(id, access, &reports, waits).is_none() {
                     return;
                 }
                 continue;
@@ -236,6 +247,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{spawn_vcpu, stop_cause};
+    use crate::duration_tally::DurationTally;
     use crate::kvm::{self, KickSignal, VcpuExit, VcpuKicker};
     use crate::lifecycle::{FaultFact, GuestExitEvent, StopCause};
     use crate::vcpu::{
@@ -259,11 +271,17 @@ mod tests {
         }
     }
 
+    /// Every guest here makes slow exits, so its vCPU must have counted some.
     fn recv_clean_exit(rx: &mut mpsc::Receiver<VcpuReport>) {
         match rx.blocking_recv().unwrap() {
-            VcpuReport::Exited { vcpu, panicked } => {
+            VcpuReport::Exited {
+                vcpu,
+                panicked,
+                slow_exit_waits,
+            } => {
                 assert_eq!(vcpu, VcpuId::new(0));
                 assert!(!panicked);
+                assert_ne!(slow_exit_waits, DurationTally::default());
             }
             _ => panic!("expected Exited report"),
         }

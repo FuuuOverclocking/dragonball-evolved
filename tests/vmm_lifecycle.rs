@@ -320,6 +320,11 @@ fn sigterm_stops_a_running_vm() {
     assert!(vmm.log().contains("Signal(Term)"), "log:\n{}", vmm.log());
     let sender = format!("Received SIGTERM from pid {}", std::process::id());
     assert!(vmm.log().contains(&sender), "log:\n{}", vmm.log());
+    assert!(
+        vmm.log().contains("vmm-main handled Com1 "),
+        "{}",
+        vmm.log()
+    );
 }
 
 #[test]

@@ -5,6 +5,7 @@ use primitive::{Gpa, PioPort, VcpuId};
 
 pub(crate) use self::run_target::{ParkEpoch, RunTarget, RunTargetWriter, run_target_slot};
 pub(crate) use self::thread::spawn_vcpu;
+use crate::duration_tally::DurationTally;
 use crate::kvm::VcpuKicker;
 use crate::lifecycle::StopCause;
 
@@ -73,5 +74,7 @@ pub(crate) enum VcpuReport {
     Exited {
         vcpu: VcpuId,
         panicked: bool,
+        /// How long the vCPU waited for the answers to its slow exits.
+        slow_exit_waits: DurationTally,
     },
 }

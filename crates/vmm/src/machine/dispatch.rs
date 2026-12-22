@@ -5,6 +5,7 @@ use primitive::PioPort;
 use crate::devices::i8042::{self, I8042_COMMAND_PORT, I8042_DATA_PORT};
 use crate::devices::serial::{self, SerialPort};
 use crate::lifecycle::{GuestExitEvent, StopCause};
+use crate::machine::slow_exit_stats::SlowExitClass;
 use crate::vcpu::SlowAccess;
 
 /// Target device decoded from a guest PIO port address.
@@ -26,9 +27,20 @@ pub(crate) const fn route_pio(port: PioPort) -> PioRoute {
     }
 }
 
+impl PioRoute {
+    const fn class(self) -> SlowExitClass {
+        match self {
+            Self::Com1(_) => SlowExitClass::Com1,
+            Self::I8042 => SlowExitClass::I8042,
+            Self::Unclaimed => SlowExitClass::UnclaimedPio,
+        }
+    }
+}
+
 /// Result of handling one slow-path guest access on `vmm-main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlowOutcome {
+    pub class: SlowExitClass,
     /// Bytes returned to the vCPU (`len` bytes for reads; empty for writes).
     pub reply: Vec<u8>,
     /// Optional lifecycle stop cause raised by this device access (e.g. i8042 CPU reset).
@@ -40,7 +52,8 @@ pub(crate) fn handle_slow_access(serial: &mut SerialPort, access: &SlowAccess) -
     match access {
         SlowAccess::PioWrite { port, data } => {
             let mut stop = None;
-            match route_pio(*port) {
+            let route = route_pio(*port);
+            match route {
                 PioRoute::Com1(offset) => {
                     for &byte in data {
                         // An irqfd write fails only on eventfd counter overflow; this is a local
@@ -56,23 +69,31 @@ pub(crate) fn handle_slow_access(serial: &mut SerialPort, access: &SlowAccess) -
                 PioRoute::Unclaimed => {}
             }
             SlowOutcome {
+                class: route.class(),
                 reply: Vec::new(),
                 stop,
             }
         }
         SlowAccess::PioRead { port, len } => {
-            let reply = match route_pio(*port) {
+            let route = route_pio(*port);
+            let reply = match route {
                 PioRoute::Com1(offset) => (0..*len).map(|_| serial.pio_read(offset)).collect(),
                 PioRoute::I8042 => vec![i8042::read(*port); *len],
                 PioRoute::Unclaimed => vec![0xff; *len],
             };
-            SlowOutcome { reply, stop: None }
+            SlowOutcome {
+                class: route.class(),
+                reply,
+                stop: None,
+            }
         }
         SlowAccess::MmioRead { len, .. } => SlowOutcome {
+            class: SlowExitClass::UnclaimedMmio,
             reply: vec![0xff; *len],
             stop: None,
         },
         SlowAccess::MmioWrite { .. } => SlowOutcome {
+            class: SlowExitClass::UnclaimedMmio,
             reply: Vec::new(),
             stop: None,
         },
@@ -88,6 +109,7 @@ mod tests {
     use crate::devices::serial::SerialPort;
     use crate::devices::serial::testing::CaptureConsole;
     use crate::lifecycle::{GuestExitEvent, StopCause};
+    use crate::machine::slow_exit_stats::SlowExitClass;
     use crate::vcpu::SlowAccess;
 
     fn test_serial() -> (SerialPort, CaptureConsole) {
@@ -121,6 +143,7 @@ mod tests {
         assert_eq!(
             out,
             SlowOutcome {
+                class: SlowExitClass::Com1,
                 reply: Vec::new(),
                 stop: None,
             }
@@ -152,6 +175,7 @@ mod tests {
         assert_eq!(
             reset,
             SlowOutcome {
+                class: SlowExitClass::I8042,
                 reply: Vec::new(),
                 stop: Some(StopCause::Guest(GuestExitEvent::Reset)),
             }
@@ -175,6 +199,7 @@ mod tests {
         );
         assert_eq!(unclaimed_pio.reply, vec![0xff, 0xff]);
         assert_eq!(unclaimed_pio.stop, None);
+        assert_eq!(unclaimed_pio.class, SlowExitClass::UnclaimedPio);
 
         let unclaimed_mmio = handle_slow_access(
             &mut serial,
@@ -185,5 +210,6 @@ mod tests {
         );
         assert_eq!(unclaimed_mmio.reply, vec![0xff; 4]);
         assert_eq!(unclaimed_mmio.stop, None);
+        assert_eq!(unclaimed_mmio.class, SlowExitClass::UnclaimedMmio);
     }
 }

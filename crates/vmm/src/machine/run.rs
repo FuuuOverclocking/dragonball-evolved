@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::future;
 use std::mem::ManuallyDrop;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
+use logger::info_unlimited;
 use memory::HostMemory;
 use primitive::VcpuId;
 use tokio::sync::mpsc;
@@ -15,6 +17,7 @@ use tokio::sync::mpsc;
 use crate::devices::serial::SerialPort;
 use crate::kvm::{KickSignal, KvmVm, VcpuKicker};
 use crate::lifecycle::{AllExited, Executor, FaultFact, MachineInput, Spawned, StopCause};
+use crate::machine::slow_exit_stats::SlowExitStats;
 use crate::machine::{Machine, dispatch};
 use crate::vcpu::{self, REPORTS_PER_VCPU, RunTarget, RunTargetWriter, SlowReply, VcpuReport};
 
@@ -60,6 +63,7 @@ pub(crate) struct RunningMachine {
     vcpu_handles: BTreeMap<VcpuId, VcpuHandle>,
     /// `None` once every vCPU thread has dropped its sender.
     vcpu_reports: Option<mpsc::Receiver<VcpuReport>>,
+    slow_exits: SlowExitStats,
     serial: SerialPort,
     vm: KvmVm,
     host_mem: ManuallyDrop<HostMemory>,
@@ -112,6 +116,7 @@ impl RunningMachine {
         let machine = Self {
             vcpu_handles,
             vcpu_reports: Some(vcpu_reports),
+            slow_exits: SlowExitStats::default(),
             serial,
             vm,
             host_mem,
@@ -152,14 +157,21 @@ impl RunningMachine {
                 epoch,
             },
             VcpuReport::SlowExit(slow) => {
+                let start = Instant::now();
                 let outcome = dispatch::handle_slow_access(&mut self.serial, &slow.access);
+                self.slow_exits.handled(outcome.class, start.elapsed());
                 MachineInput::SlowExit {
                     stop: outcome.stop,
                     reply: SlowReply::new(slow.reply, outcome.reply),
                 }
             }
             VcpuReport::Stop { cause, .. } => MachineInput::Stop(cause),
-            VcpuReport::Exited { vcpu, panicked } => {
+            VcpuReport::Exited {
+                vcpu,
+                panicked,
+                slow_exit_waits,
+            } => {
+                self.slow_exits.waited(slow_exit_waits);
                 if let Some(handle) = self.vcpu_handles.get_mut(&vcpu)
                     && let Some(join) = handle.join.take()
                 {
@@ -188,10 +200,12 @@ impl RunningMachine {
         let Self {
             vcpu_handles,
             vcpu_reports,
+            slow_exits,
             serial,
             vm,
             host_mem,
         } = self;
+        info_unlimited!("Slow exits: {slow_exits}");
         drop(vcpu_handles);
         drop(vcpu_reports);
         drop(serial);
