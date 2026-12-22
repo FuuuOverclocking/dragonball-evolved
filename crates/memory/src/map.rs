@@ -69,6 +69,11 @@ pub struct RegionRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArchReserveKind {
     BootLow,
+    /// Below 4 GiB, where PCI functions get their memory windows.
+    PciMmio32,
+    /// Configuration space of the PCI functions.
+    PciEcam,
+    /// The rest of the hole that devices and KVM leave below 4 GiB.
     Mmio32Hole,
     KvmTss,
     KvmIdentityMap,

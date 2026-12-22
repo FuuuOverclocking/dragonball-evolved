@@ -4,27 +4,31 @@ use std::io::{self, Write};
 
 use kvm_bindings::Msrs;
 use memory::{AdapterError, HostMemory, MemoryMap, ShellError};
-use primitive::{MemslotId, VcpuId};
+use pci::Ecam;
+use primitive::{GpaRange, MemslotId, VcpuId};
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-use crate::arch::x86_64::acpi::{self, AcpiError};
+use crate::arch::x86_64::acpi::{self, AcpiError, PciHostWindows};
 use crate::arch::x86_64::cpu;
+use crate::arch::x86_64::layout::{PCI_ECAM_START, PCI_MMIO32_SIZE, PCI_MMIO32_START};
 use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
 use crate::arch::x86_64::pvh::{self, BootError};
+use crate::devices::Devices;
+use crate::devices::pci::PciHost;
 use crate::devices::serial::{COM1_GSI, SerialPort};
 use crate::host::HostCapabilities;
 use crate::kvm::{KvmContext, KvmError, KvmVcpu, KvmVm, MemslotFlags};
 use crate::machine::MachineSpec;
 
-/// Assembled guest machine owning its vCPUs, serial console, KVM VM, and host backing memory.
+/// Assembled guest machine owning its vCPUs, devices, KVM VM, and host backing memory.
 ///
 /// Field declaration order encodes teardown drop order: vCPUs and devices drop first, then
 /// [`KvmVm`], and [`HostMemory`] drops last so guest HVAs remain mapped until KVM and all
 /// device owners have been released.
 pub(crate) struct Machine {
     pub vcpus: Vec<KvmVcpu>,
-    pub serial: SerialPort,
+    pub devices: Devices,
     pub vm: KvmVm,
     pub host_mem: HostMemory,
 }
@@ -68,6 +72,15 @@ fn gpa_limit(map: &MemoryMap) -> u64 {
         .unwrap_or(0)
 }
 
+/// Places the PCI host bridge, with no bus but bus 0.
+fn pci_windows() -> PciHostWindows {
+    PciHostWindows {
+        ecam: Ecam::new(PCI_ECAM_START, 0).expect("the ECAM window is aligned for 256 buses"),
+        mmio32: GpaRange::from_start_len(PCI_MMIO32_START, PCI_MMIO32_SIZE)
+            .expect("PCI BAR window valid"),
+    }
+}
+
 /// Assembles a ready-to-run PVH guest machine described by `spec` on a host with `caps`.
 ///
 /// vCPU 0 (the BSP) is created first and initialized for 32-bit protected-mode PVH entry;
@@ -81,7 +94,8 @@ pub(crate) fn build_pvh_machine(
 ) -> Result<Machine, BuildError> {
     // Validate RAM layout and ACPI/vCPU count before allocating host memory or opening a KVM VM.
     let map = plan_guest_ram(spec.mem_size(), caps.page_size)?;
-    let tables = acpi::build_acpi_tables(spec.vcpu_count())?;
+    let pci = pci_windows();
+    let tables = acpi::build_acpi_tables(spec.vcpu_count(), &pci)?;
 
     // Declare `host_mem` before `vm` so an early error return still drops `vm` before `host_mem`.
     let mut host_mem = HostMemory::new(gpa_limit(&map))?;
@@ -154,11 +168,14 @@ pub(crate) fn build_pvh_machine(
 
     let irq_evt = EventFd::new(EFD_NONBLOCK).map_err(BuildError::EventFd)?;
     vm.register_irqfd(&irq_evt, COM1_GSI)?;
-    let serial = SerialPort::new(irq_evt, console);
+    let devices = Devices {
+        serial: SerialPort::new(irq_evt, console),
+        pci: PciHost::new(pci.ecam),
+    };
 
     Ok(Machine {
         vcpus,
-        serial,
+        devices,
         vm,
         host_mem,
     })

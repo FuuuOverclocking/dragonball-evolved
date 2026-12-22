@@ -1,0 +1,14 @@
+[package]
+name = "pci"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[dependencies]
+primitive.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

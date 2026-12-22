@@ -1,11 +1,17 @@
 //! Minimal x86_64 ACPI 6.x table encoders (hardware-reduced profile) and thin boot-memory writer.
 //!
-//! All binary tables (DSDT, FADT, MADT, XSDT, RSDP) are encoded explicitly in little-endian byte
-//! order with zero `unsafe`.
+//! All binary tables are encoded explicitly in little-endian byte order with zero `unsafe`; the AML
+//! in the DSDT comes from `acpi_tables`.
 
 use std::num::NonZeroU8;
 
-use primitive::Gpa;
+use acpi_tables::Aml;
+use acpi_tables::aml::{
+    AddressSpace, AddressSpaceCacheable, Device, EISAName, Memory32Fixed, Name, ResourceTemplate,
+    Scope, ZERO,
+};
+use pci::Ecam;
+use primitive::{Gpa, GpaRange};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryError};
 
 use crate::arch::x86_64::layout::{ACPI_TABLES_START, IOAPIC_START, LAPIC_START, RSDP_START};
@@ -39,6 +45,9 @@ const MADT_LAPIC_LEN: u8 = 8;
 const MADT_LAPIC_ENABLED: u32 = 1;
 const MADT_IOAPIC_TYPE: u8 = 1;
 const MADT_IOAPIC_LEN: u8 = 12;
+
+/// PCI segment the only host bridge is in.
+const PCI_SEGMENT: u16 = 0;
 
 /// Maximum vCPU count representable with 8-bit xAPIC IDs in MADT type-0 entries (`0xff` is broadcast).
 pub(crate) const MAX_XAPIC_VCPUS: u8 = 254;
@@ -81,9 +90,73 @@ fn sdt(signature: [u8; 4], revision: u8, oem_table_id: [u8; 8], body: &[u8]) -> 
     table
 }
 
-/// Encodes a header-only DSDT with empty AML bytecode.
-pub(crate) fn encode_dsdt() -> Vec<u8> {
-    sdt(*b"DSDT", 2, *b"DBEVDSDT", &[])
+/// The PCI host bridge, as the ACPI tables describe it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PciHostWindows {
+    pub ecam: Ecam,
+    /// Where the guest may place 32-bit BARs.
+    pub mmio32: GpaRange,
+}
+
+fn below_4_gib(addr: Gpa) -> u32 {
+    u32::try_from(addr.raw()).expect("PCI windows lie below 4 GiB")
+}
+
+/// Encodes a DSDT with the PCI host bridge and the reservation of its ECAM window.
+///
+/// Linux before 6.10 finds no PCI device without the reservation. It also cannot reach
+/// configuration space while it loads this table, so nothing here may access it.
+pub(crate) fn encode_dsdt(pci: &PciHostWindows) -> Vec<u8> {
+    let buses = AddressSpace::new_bus_number(0, u16::from(pci.ecam.last_bus()));
+    let mmio32 = AddressSpace::new_memory(
+        AddressSpaceCacheable::NotCacheable,
+        true,
+        below_4_gib(pci.mmio32.start()),
+        below_4_gib(pci.mmio32.last()),
+        None,
+    );
+    let ecam = pci.ecam.range();
+    let ecam_len = u32::try_from(ecam.len()).expect("the ECAM window is at most 256 MiB");
+    let ecam = Memory32Fixed::new(true, below_4_gib(ecam.start()), ecam_len);
+
+    let mut aml = Vec::new();
+    // One statement, because the parts borrow each other.
+    Scope::new(
+        "\\_SB_".into(),
+        vec![
+            &Device::new(
+                "PCI0".into(),
+                vec![
+                    &Name::new("_HID".into(), &EISAName::new("PNP0A08")),
+                    &Name::new("_CID".into(), &EISAName::new("PNP0A03")),
+                    &Name::new("_SEG".into(), &PCI_SEGMENT),
+                    &Name::new("_BBN".into(), &ZERO),
+                    &Name::new("_UID".into(), &ZERO),
+                    &Name::new("_CRS".into(), &ResourceTemplate::new(vec![&buses, &mmio32])),
+                ],
+            ),
+            &Device::new(
+                "PRES".into(),
+                vec![
+                    &Name::new("_HID".into(), &EISAName::new("PNP0C02")),
+                    &Name::new("_UID".into(), &ZERO),
+                    &Name::new("_CRS".into(), &ResourceTemplate::new(vec![&ecam])),
+                ],
+            ),
+        ],
+    )
+    .to_aml_bytes(&mut aml);
+    sdt(*b"DSDT", 2, *b"DBEVDSDT", &aml)
+}
+
+/// Encodes an MCFG that has the guest reach PCI configuration space through `ecam`.
+pub(crate) fn encode_mcfg(ecam: &Ecam) -> Vec<u8> {
+    let mut body = vec![0; 8]; // reserved
+    body.extend_from_slice(&ecam.range().start().raw().to_le_bytes());
+    body.extend_from_slice(&PCI_SEGMENT.to_le_bytes());
+    body.extend_from_slice(&[0, ecam.last_bus()]);
+    body.extend_from_slice(&[0; 4]); // reserved
+    sdt(*b"MCFG", 1, *b"DBEVMCFG", &body)
 }
 
 /// Encodes an ACPI 6.5 hardware-reduced FADT pointing to `dsdt` via `X_DSDT`.
@@ -160,8 +233,11 @@ const fn align_up_8(addr: u64) -> u64 {
     (addr + 7) & !7
 }
 
-/// Plans and encodes DSDT, FADT, MADT, XSDT, and RSDP into `[ACPI_TABLES_START, RSDP_START)`.
-pub(crate) fn build_acpi_tables(vcpu_count: NonZeroU8) -> Result<AcpiTables, AcpiError> {
+/// Plans and encodes DSDT, FADT, MADT, MCFG, XSDT, and RSDP into `[ACPI_TABLES_START, RSDP_START)`.
+pub(crate) fn build_acpi_tables(
+    vcpu_count: NonZeroU8,
+    pci: &PciHostWindows,
+) -> Result<AcpiTables, AcpiError> {
     if vcpu_count.get() > MAX_XAPIC_VCPUS {
         return Err(AcpiError::TooManyVcpus {
             requested: vcpu_count.get(),
@@ -177,11 +253,12 @@ pub(crate) fn build_acpi_tables(vcpu_count: NonZeroU8) -> Result<AcpiTables, Acp
         addr
     };
 
-    let mut tables = Vec::with_capacity(4);
-    let dsdt = place(encode_dsdt(), &mut tables);
+    let mut tables = Vec::with_capacity(5);
+    let dsdt = place(encode_dsdt(pci), &mut tables);
     let fadt = place(encode_fadt(dsdt), &mut tables);
     let madt = place(encode_madt(vcpu_count), &mut tables);
-    let xsdt = place(encode_xsdt(&[fadt, madt]), &mut tables);
+    let mcfg = place(encode_mcfg(&pci.ecam), &mut tables);
+    let xsdt = place(encode_xsdt(&[fadt, madt, mcfg]), &mut tables);
     debug_assert!(cursor <= RSDP_START.raw());
 
     Ok(AcpiTables {
@@ -207,14 +284,25 @@ pub(crate) fn write_acpi_tables<M: GuestMemoryBackend>(
 mod tests {
     use std::num::NonZeroU8;
 
+    use pci::Ecam;
+    use primitive::GpaRange;
+
     use super::{
         AcpiError, FADT_F_HW_REDUCED_ACPI, FADT_F_PWR_BUTTON, FADT_F_SLP_BUTTON, FADT_FLAGS_OFF,
         FADT_HYPERVISOR_VENDOR_ID_OFF, FADT_IAPC_BOOT_ARCH_OFF, FADT_IAPC_CMOS_RTC_NOT_PRESENT,
         FADT_IAPC_VGA_NOT_PRESENT, FADT_LEN, FADT_MINOR_VERSION, FADT_MINOR_VERSION_OFF,
-        FADT_X_DSDT_OFF, HYPERVISOR_VENDOR_ID, MAX_XAPIC_VCPUS, RSDP_V1_LEN, build_acpi_tables,
-        encode_dsdt, encode_fadt, encode_madt, encode_rsdp, encode_xsdt,
+        FADT_X_DSDT_OFF, HYPERVISOR_VENDOR_ID, MAX_XAPIC_VCPUS, PciHostWindows, RSDP_V1_LEN,
+        build_acpi_tables, encode_dsdt, encode_fadt, encode_madt, encode_mcfg, encode_rsdp,
+        encode_xsdt,
     };
     use crate::arch::x86_64::layout::{ACPI_TABLES_START, IOAPIC_START, LAPIC_START, RSDP_START};
+
+    fn pci_windows() -> PciHostWindows {
+        PciHostWindows {
+            ecam: Ecam::new(0xe000_0000.into(), 3).unwrap(),
+            mmio32: GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap(),
+        }
+    }
 
     fn wrapping_sum(bytes: &[u8]) -> u8 {
         bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
@@ -234,13 +322,14 @@ mod tests {
 
     #[test]
     fn all_encoded_tables_and_rsdp_have_valid_checksums() {
-        let dsdt = encode_dsdt();
+        let dsdt = encode_dsdt(&pci_windows());
+        let mcfg = encode_mcfg(&pci_windows().ecam);
         let fadt = encode_fadt(0x9_fc00.into());
         let madt = encode_madt(NonZeroU8::new(4).unwrap());
         let xsdt = encode_xsdt(&[0x9_fc30.into(), 0x9_fd50.into()]);
         let rsdp = encode_rsdp(0x9_fe00.into());
 
-        for table in [&dsdt, &fadt, &madt, &xsdt] {
+        for table in [&dsdt, &fadt, &madt, &mcfg, &xsdt] {
             assert_eq!(wrapping_sum(table), 0);
         }
         assert_eq!(wrapping_sum(&rsdp[..RSDP_V1_LEN]), 0);
@@ -290,11 +379,20 @@ mod tests {
     }
 
     #[test]
+    fn mcfg_covers_the_buses_of_the_ecam_window() {
+        let mcfg = encode_mcfg(&pci_windows().ecam);
+        assert_eq!(mcfg.len(), 60);
+        assert_eq!(le_u64(&mcfg, 44), 0xe000_0000);
+        assert_eq!(le_u16(&mcfg, 52), 0);
+        assert_eq!(&mcfg[54..56], &[0, 3]);
+    }
+
+    #[test]
     fn build_acpi_tables_places_aligned_non_overlapping_tables_and_rejects_255() {
-        let planned = build_acpi_tables(NonZeroU8::new(4).unwrap()).unwrap();
+        let planned = build_acpi_tables(NonZeroU8::new(4).unwrap(), &pci_windows()).unwrap();
         assert_eq!(planned.rsdp, RSDP_START);
         let sigs: Vec<&[u8]> = planned.tables.iter().map(|(_, b)| &b[0..4]).collect();
-        assert_eq!(sigs, vec![b"DSDT", b"FACP", b"APIC", b"XSDT"]);
+        assert_eq!(sigs, vec![b"DSDT", b"FACP", b"APIC", b"MCFG", b"XSDT"]);
 
         let mut prev_end = ACPI_TABLES_START.raw();
         for (addr, bytes) in &planned.tables {
@@ -308,17 +406,19 @@ mod tests {
         let (dsdt_addr, _) = &planned.tables[0];
         let (fadt_addr, fadt) = &planned.tables[1];
         let (madt_addr, _) = &planned.tables[2];
-        let (xsdt_addr, xsdt) = &planned.tables[3];
+        let (mcfg_addr, _) = &planned.tables[3];
+        let (xsdt_addr, xsdt) = &planned.tables[4];
 
         assert_eq!(le_u64(fadt, FADT_X_DSDT_OFF), dsdt_addr.raw());
         assert_eq!(le_u64(xsdt, 36), fadt_addr.raw());
         assert_eq!(le_u64(xsdt, 44), madt_addr.raw());
+        assert_eq!(le_u64(xsdt, 52), mcfg_addr.raw());
         assert_eq!(le_u64(&planned.rsdp_bytes, 24), xsdt_addr.raw());
         assert_eq!(wrapping_sum(&planned.rsdp_bytes[..RSDP_V1_LEN]), 0);
         assert_eq!(wrapping_sum(&planned.rsdp_bytes), 0);
 
         assert_eq!(
-            build_acpi_tables(NonZeroU8::new(255).unwrap()).unwrap_err(),
+            build_acpi_tables(NonZeroU8::new(255).unwrap(), &pci_windows()).unwrap_err(),
             AcpiError::TooManyVcpus {
                 requested: 255,
                 max: MAX_XAPIC_VCPUS,

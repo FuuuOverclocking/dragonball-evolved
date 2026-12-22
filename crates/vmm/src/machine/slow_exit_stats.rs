@@ -14,6 +14,8 @@ use crate::duration_tally::DurationTally;
 pub(crate) enum SlowExitClass {
     Com1,
     I8042,
+    /// PCI configuration space.
+    Ecam,
     UnclaimedPio,
     UnclaimedMmio,
 }

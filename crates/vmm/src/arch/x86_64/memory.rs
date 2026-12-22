@@ -22,7 +22,8 @@ use primitive::{BackingId, Gpa, GpaRange, MemslotId, Pow2, RegionId};
 
 use crate::arch::x86_64::layout::{
     AMD_HT_HOLE_START, KVM_IDENTITY_MAP_SIZE, KVM_IDENTITY_MAP_START, KVM_TSS_SIZE, KVM_TSS_START,
-    MMIO32_START, RAM_64BIT_START,
+    MMIO32_START, PCI_ECAM_SIZE, PCI_ECAM_START, PCI_MMIO32_SIZE, PCI_MMIO32_START,
+    RAM_64BIT_START,
 };
 
 /// Backing ID assigned to the primary guest RAM `SealedMemfd`.
@@ -132,17 +133,22 @@ pub(crate) fn plan_guest_ram(size: u64, page: Pow2) -> Result<MemoryMap, LayoutE
 }
 
 fn reserve_32bit_hole(map: MemoryMap, tss_end: u64) -> Result<MemoryMap, LayoutError> {
-    let hole_below = GpaRange::from_start_len(
-        MMIO32_START,
-        KVM_IDENTITY_MAP_START.raw() - MMIO32_START.raw(),
-    )
-    .expect("lower 32-bit MMIO hole non-empty");
+    let pci_mmio32 =
+        GpaRange::from_start_len(PCI_MMIO32_START, PCI_MMIO32_SIZE).expect("PCI BAR window valid");
+    let pci_ecam =
+        GpaRange::from_start_len(PCI_ECAM_START, PCI_ECAM_SIZE).expect("PCI ECAM window valid");
+    let pci_end = PCI_ECAM_START.raw() + PCI_ECAM_SIZE;
+    let hole_below =
+        GpaRange::from_start_len(Gpa::new(pci_end), KVM_IDENTITY_MAP_START.raw() - pci_end)
+            .expect("lower 32-bit MMIO hole non-empty");
     let idmap = GpaRange::from_start_len(KVM_IDENTITY_MAP_START, KVM_IDENTITY_MAP_SIZE)
         .expect("KVM identity map range valid");
     let tss = GpaRange::from_start_len(KVM_TSS_START, KVM_TSS_SIZE).expect("KVM TSS range valid");
     let hole_above = GpaRange::from_start_len(Gpa::new(tss_end), RAM_64BIT_START.raw() - tss_end)
         .expect("upper 32-bit MMIO hole non-empty");
 
+    let map = map.reserve_arch(pci_mmio32, ArchReserveKind::PciMmio32)?;
+    let map = map.reserve_arch(pci_ecam, ArchReserveKind::PciEcam)?;
     let map = map.reserve_arch(hole_below, ArchReserveKind::Mmio32Hole)?;
     let map = map.reserve_arch(idmap, ArchReserveKind::KvmIdentityMap)?;
     let map = map.reserve_arch(tss, ArchReserveKind::KvmTss)?;
@@ -161,7 +167,8 @@ mod tests {
     };
     use crate::arch::x86_64::layout::{
         AMD_HT_HOLE_START, KVM_IDENTITY_MAP_SIZE, KVM_IDENTITY_MAP_START, KVM_TSS_SIZE,
-        KVM_TSS_START, MMIO32_START, RAM_64BIT_START,
+        KVM_TSS_START, MMIO32_START, PCI_ECAM_SIZE, PCI_ECAM_START, PCI_MMIO32_SIZE,
+        PCI_MMIO32_START, RAM_64BIT_START,
     };
 
     const PAGE_4K: Pow2 = Pow2::new(4096).unwrap();
@@ -170,7 +177,12 @@ mod tests {
 
     #[test]
     fn arch_hole_constants_are_adjacent_and_below_4gib() {
-        assert!(MMIO32_START.raw() < KVM_IDENTITY_MAP_START.raw());
+        assert_eq!(PCI_MMIO32_START, MMIO32_START);
+        assert_eq!(
+            PCI_MMIO32_START.raw() + PCI_MMIO32_SIZE,
+            PCI_ECAM_START.raw()
+        );
+        assert!(PCI_ECAM_START.raw() + PCI_ECAM_SIZE < KVM_IDENTITY_MAP_START.raw());
         assert_eq!(
             KVM_IDENTITY_MAP_START.raw() + KVM_IDENTITY_MAP_SIZE,
             KVM_TSS_START.raw()
@@ -288,6 +300,8 @@ mod tests {
             // Every sub-range of the 32-bit hole is reserved in the GPA ledger.
             for probe in [
                 MMIO32_START,
+                PCI_ECAM_START,
+                (PCI_ECAM_START.raw() + PCI_ECAM_SIZE).into(),
                 KVM_IDENTITY_MAP_START,
                 KVM_TSS_START,
                 (KVM_TSS_START.raw() + KVM_TSS_SIZE).into(),

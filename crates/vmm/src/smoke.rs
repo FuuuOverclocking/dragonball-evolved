@@ -63,13 +63,13 @@ fn boots_pvh_kernel_to_serial_banner() {
     };
     let spec = MachineSpec::from_draft(&draft, &host).unwrap();
 
-    // Bind `host_mem` first, then `vm`, then `serial`/`vcpus` so teardown strictly drops
-    // `bound` -> `serial` -> `vm` -> `host_mem`, even on panic unwind.
+    // Bind `host_mem` first, then `vm`, then `devices`/`vcpus` so teardown strictly drops
+    // `bound` -> `devices` -> `vm` -> `host_mem`, even on panic unwind.
     let console = CaptureConsole::default();
     let Machine {
         host_mem,
         vm,
-        mut serial,
+        mut devices,
         mut vcpus,
     } = machine::build_pvh_machine(&ctx, &host, &spec, Box::new(console.clone())).unwrap();
     let vcpu = vcpus.pop().unwrap();
@@ -102,7 +102,7 @@ fn boots_pvh_kernel_to_serial_banner() {
                 VcpuExit::IoOut { port, data } => {
                     if let Some(offset) = serial::com1_offset(port) {
                         for &byte in data {
-                            serial.pio_write(offset, byte).unwrap();
+                            devices.serial.pio_write(offset, byte).unwrap();
                         }
                         if let Some(line) = complete_banner_line(&console.contents()) {
                             banner = Some(line);
@@ -113,7 +113,7 @@ fn boots_pvh_kernel_to_serial_banner() {
                 VcpuExit::IoIn { port, data } => {
                     if let Some(offset) = serial::com1_offset(port) {
                         for byte in data.iter_mut() {
-                            *byte = serial.pio_read(offset);
+                            *byte = devices.serial.pio_read(offset);
                         }
                     } else {
                         data.fill(0xff);

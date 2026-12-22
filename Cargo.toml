@@ -13,9 +13,11 @@ hyper-uds = { path = "crates/hyper-uds" }
 logger = { path = "crates/logger" }
 logger-backend = { path = "crates/logger-backend" }
 memory = { path = "crates/memory" }
+pci = { path = "crates/pci" }
 primitive = { path = "crates/primitive" }
 vmm = { path = "crates/vmm" }
 
+acpi_tables = "0.2.1"
 anyhow = "1.0.105"
 arc-swap = "1.9.5"
 clap = "4.6.10"

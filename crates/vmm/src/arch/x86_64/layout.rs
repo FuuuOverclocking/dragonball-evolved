@@ -33,6 +33,19 @@ pub(crate) const HIGH_MEM_START: Gpa = Gpa::new(0x10_0000);
 /// Start of the 32-bit PCI / MMIO / APIC device hole (3 GiB).
 pub(crate) const MMIO32_START: Gpa = Gpa::new(0xc000_0000);
 
+/// Start of the window from which the guest assigns addresses to PCI BARs.
+pub(crate) const PCI_MMIO32_START: Gpa = MMIO32_START;
+
+/// Size of the PCI BAR window (512 MiB).
+pub(crate) const PCI_MMIO32_SIZE: u64 = 512 << 20;
+
+/// Start of the PCI ECAM window. Without SMBIOS tables Linux accepts one only below 4 GiB.
+pub(crate) const PCI_ECAM_START: Gpa = Gpa::new(0xe000_0000);
+
+/// Size reserved for the PCI ECAM window (256 MiB), enough for all 256 buses. The ACPI tables
+/// declare only the buses there are.
+pub(crate) const PCI_ECAM_SIZE: u64 = 256 << 20;
+
 /// Guest physical base address of the in-kernel IOAPIC MMIO registers.
 pub(crate) const IOAPIC_START: Gpa = Gpa::new(0xfec0_0000);
 

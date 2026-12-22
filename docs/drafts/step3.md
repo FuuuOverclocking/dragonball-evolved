@@ -50,19 +50,20 @@ guest 可以改 BAR, `MSE`, 桥窗口, 总线号, MSI-X 表项. 逐个推断每�
 
 每步可独立合入, 合入后系统可运行.
 
-### 步骤 0: slow exit 计数
+### 步骤 0: slow exit 计数 (已完成)
 
 `slow-exit.md` §6.1 的第 3 项. `vmm-main` 按类别 (串口, i8042, 未认领, 以后加上 ECAM 与 BAR) 统计次数, 总处理耗时与单次最长耗时; vCPU 统计自己等待的时间, 退出时上报. 停机时打一条 info 日志.
 
 - **验收**: 真实内核启动后日志中有各类计数. 之后每步都据此核对 §6.3 的 5% 条件.
 
-### 步骤 1: 总线 0 与 ECAM
+### 步骤 1: 总线 0 与 ECAM (已完成)
 
-- `primitive`: 增加 `PciSegment`, `DevFn`, `Bdf`, `FunctionPath`.
+- `primitive`: 增加 `DevFn` 与 `Bdf`. `FunctionPath` 等到有东西需要用它标识时再加 (步骤 2).
 - 新 crate `pci`: ECAM 地址解码, 配置空间与逐寄存器写掩码, 主桥.
 - ACPI: MCFG; DSDT 中的主桥 (`PNP0A08`, `_CRS`) 与 `PNP0C02` 保留区.
 - `memory.rs` 的 32 位空洞按 §2.3 拆成几段登记.
 - **验收**: Linux 日志中出现 ECAM 被接受和 `0000:00:00.0`; ECAM 解码与写掩码有 Kani 证明; 任意偏移与宽度的访问不 panic (性质测试).
+- **结果**: 枚举主桥产生 130 次 ECAM 访问, 与试验中的 112 + 18 一致.
 
 ### 步骤 2: BAR 与 MSI-X
 

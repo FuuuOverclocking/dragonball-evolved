@@ -14,7 +14,7 @@ use memory::HostMemory;
 use primitive::VcpuId;
 use tokio::sync::mpsc;
 
-use crate::devices::serial::SerialPort;
+use crate::devices::Devices;
 use crate::kvm::{KickSignal, KvmVm, VcpuKicker};
 use crate::lifecycle::{AllExited, Executor, FaultFact, MachineInput, Spawned, StopCause};
 use crate::machine::slow_exit_stats::SlowExitStats;
@@ -64,7 +64,7 @@ pub(crate) struct RunningMachine {
     /// `None` once every vCPU thread has dropped its sender.
     vcpu_reports: Option<mpsc::Receiver<VcpuReport>>,
     slow_exits: SlowExitStats,
-    serial: SerialPort,
+    devices: Devices,
     vm: KvmVm,
     host_mem: ManuallyDrop<HostMemory>,
 }
@@ -82,7 +82,7 @@ impl RunningMachine {
     pub(crate) fn start(machine: Machine, signal: KickSignal) -> (Self, Spawned) {
         let Machine {
             vcpus,
-            serial,
+            devices,
             vm,
             host_mem,
         } = machine;
@@ -117,7 +117,7 @@ impl RunningMachine {
             vcpu_handles,
             vcpu_reports: Some(vcpu_reports),
             slow_exits: SlowExitStats::default(),
-            serial,
+            devices,
             vm,
             host_mem,
         };
@@ -158,7 +158,7 @@ impl RunningMachine {
             },
             VcpuReport::SlowExit(slow) => {
                 let start = Instant::now();
-                let outcome = dispatch::handle_slow_access(&mut self.serial, &slow.access);
+                let outcome = dispatch::handle_slow_access(&mut self.devices, &slow.access);
                 self.slow_exits.handled(outcome.class, start.elapsed());
                 MachineInput::SlowExit {
                     stop: outcome.stop,
@@ -201,14 +201,14 @@ impl RunningMachine {
             vcpu_handles,
             vcpu_reports,
             slow_exits,
-            serial,
+            devices,
             vm,
             host_mem,
         } = self;
         info_unlimited!("Slow exits: {slow_exits}");
         drop(vcpu_handles);
         drop(vcpu_reports);
-        drop(serial);
+        drop(devices);
         drop(vm);
         if let Some(proof) = proof {
             release_host_memory(ManuallyDrop::into_inner(host_mem), proof);

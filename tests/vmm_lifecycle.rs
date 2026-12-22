@@ -301,6 +301,16 @@ fn api_starts_and_powers_off_a_vm() {
 }
 
 #[test]
+fn linux_enumerates_the_pci_bus() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let (vmm, _) = spawn_guest("linux_enumerates_the_pci_bus", &kernel);
+    vmm.wait_for_console("PNP0C02:00: Reserved [mem 0xe0000000-0xe00fffff]");
+    vmm.wait_for_console("pci 0000:00:00.0: [1b36:0008]");
+}
+
+#[test]
 fn sigterm_stops_a_running_vm() {
     let Some(kernel) = guest_kernel() else {
         return;

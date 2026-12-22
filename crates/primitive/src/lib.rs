@@ -3,7 +3,7 @@
 //!
 //! # Invariants
 //!
-//! - Separate address and ID spaces (`Gpa`, `PioPort`, `Gsi`, `MemslotId`, `VcpuId`, `RegionId`,
+//! - Separate address and ID spaces (`Gpa`, `PioPort`, `Gsi`, `DevFn`, `MemslotId`, `VcpuId`, `RegionId`,
 //!   `BackingId`) are distinct types with no implicit conversions or arithmetic operators across
 //!   spaces.
 //! - [`Pow2`] guarantees a non-zero power-of-two size or alignment at construction and
@@ -18,6 +18,7 @@ mod gpa;
 mod id;
 mod id_ledger;
 mod irq;
+mod pci;
 mod pio;
 mod pow2;
 mod range;
@@ -28,6 +29,7 @@ pub use crate::gpa::Gpa;
 pub use crate::id::{BackingId, MemslotId, RegionId, VcpuId};
 pub use crate::id_ledger::{Id, IdLedger, IdLedgerError};
 pub use crate::irq::Gsi;
+pub use crate::pci::{Bdf, DevFn};
 pub use crate::pio::PioPort;
 pub use crate::pow2::{InvalidPow2Error, Pow2};
 pub use crate::range::{AddrRange, GpaRange, InvalidAddrRangeError, PioRange};

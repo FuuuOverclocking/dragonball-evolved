@@ -5,6 +5,7 @@ authors.workspace = true
 edition.workspace = true
 
 [dependencies]
+acpi_tables.workspace = true
 anyhow.workspace = true
 api = { workspace = true, features = ["request"] }
 displaydoc.workspace = true
@@ -15,6 +16,7 @@ linux-loader.workspace = true
 logger.workspace = true
 memory.workspace = true
 oneshot.workspace = true
+pci.workspace = true
 primitive.workspace = true
 rustix.workspace = true
 thiserror.workspace = true
