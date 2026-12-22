@@ -1,4 +1,4 @@
-//! `vmm-main`'s side of a virtio device: its registers, and who has its backend.
+//! `vmm-main`'s side of a virtio device: its registers, and its core while no worker has it.
 
 use std::io;
 use std::sync::Arc;
@@ -9,6 +9,8 @@ use primitive::FunctionPath;
 use virtio::{Activation, Backend, Core, DeviceKind, Effect, Transport};
 use vmm_sys_util::eventfd::EventFd;
 
+use crate::devices::custody::{self, Demand, Holder, Move};
+use crate::vcpu::{ParkEpoch, RunTarget};
 use crate::worker::{WorkerHandle, WorkerReport};
 
 pub(crate) struct VirtioDevice {
@@ -16,20 +18,13 @@ pub(crate) struct VirtioDevice {
     kind: DeviceKind,
     path: FunctionPath,
     transport: Transport,
-    backend: BackendOwner,
+    holder: Holder<Backend, Box<Core>>,
+    /// What the device was told last, like the vCPUs.
+    target: RunTarget,
     /// What to signal for each MSI-X vector.
     interrupts: Vec<EventFd>,
     memory: Arc<ViewCell>,
     worker: WorkerHandle,
-}
-
-/// Who has the backend of a device.
-enum BackendOwner {
-    /// Nobody serves the device.
-    Here(Backend),
-    WithWorker,
-    /// The worker is gone and took it along, so the device is broken for good.
-    Lost,
 }
 
 impl VirtioDevice {
@@ -45,7 +40,8 @@ impl VirtioDevice {
             kind: backend.kind(),
             path,
             transport,
-            backend: BackendOwner::Here(backend),
+            holder: Holder::Backend(backend),
+            target: RunTarget::Run,
             interrupts,
             memory,
             worker,
@@ -60,6 +56,7 @@ impl VirtioDevice {
         if let Some(effect) = self.transport.write(offset, data) {
             self.apply(effect);
         }
+        self.settle();
     }
 
     /// Does what a reset of the PCI function does to the device behind it.
@@ -67,11 +64,22 @@ impl VirtioDevice {
         if let Some(effect) = self.transport.reset() {
             self.apply(effect);
         }
+        self.settle();
     }
 
-    /// Has the worker exit, whatever it is doing.
-    pub(crate) fn exit_worker(&self) {
-        self.worker.exit();
+    /// Has the worker serve the device, let go of it, or exit.
+    pub(crate) fn set_target(&mut self, target: RunTarget) {
+        self.target = target;
+        self.settle();
+    }
+
+    /// Returns the round of parking that the device was told to take part in, if it has parked.
+    /// From then on it stays parked until it gets another target.
+    pub(crate) fn parked(&self) -> Option<ParkEpoch> {
+        match self.target {
+            RunTarget::Park(epoch) if self.holder.is_home() => Some(epoch),
+            RunTarget::Run | RunTarget::Park(_) | RunTarget::Exit => None,
+        }
     }
 
     /// Takes note of what the worker of this device reports.
@@ -81,10 +89,7 @@ impl VirtioDevice {
                 warn!("The {} at {} stops: {error}", self.kind, self.path);
                 self.fail();
             }
-            WorkerReport::Returned { backend, .. } => {
-                self.backend = BackendOwner::Here(backend);
-                self.transport.finish_reset();
-            }
+            WorkerReport::Returned { core, .. } => self.holder = Holder::Core(core),
             WorkerReport::Exited { panicked, .. } => {
                 // Otherwise it was told to exit.
                 if panicked {
@@ -93,24 +98,20 @@ impl VirtioDevice {
                         self.kind, self.path
                     );
                 }
-                self.backend = BackendOwner::Lost;
-                // Do not leave the driver waiting for a reset that nobody finishes.
-                if self.transport.is_resetting() {
-                    self.transport.finish_reset();
-                } else {
+                self.holder = Holder::Lost;
+                if self.transport.is_working() {
                     self.fail();
                 }
             }
         }
+        self.settle();
     }
 
     fn apply(&mut self, effect: Effect) {
         match effect {
-            Effect::Activate(activation) => self.activate(&activation),
-            Effect::Reset => match self.backend {
-                BackendOwner::WithWorker => self.worker.reset(),
-                BackendOwner::Here(_) | BackendOwner::Lost => self.transport.finish_reset(),
-            },
+            Effect::Activate(activation) => self.assemble(&activation),
+            // The transport remembers that it is resetting.
+            Effect::Reset => {}
             Effect::Notify(_) => self.worker.ring_doorbell(),
             Effect::ConfigChanged { vector } => {
                 if let Some(interrupt) = self.interrupts.get(usize::from(vector)) {
@@ -120,11 +121,57 @@ impl VirtioDevice {
         }
     }
 
-    fn activate(&mut self, activation: &Activation) {
-        let backend = match std::mem::replace(&mut self.backend, BackendOwner::WithWorker) {
-            BackendOwner::Here(backend) => backend,
-            other @ (BackendOwner::WithWorker | BackendOwner::Lost) => {
-                self.backend = other;
+    /// Makes every move that is due.
+    fn settle(&mut self) {
+        while let Some(next) = custody::next_move(self.target, &self.holder, self.demand()) {
+            // `Lost` stands in until the move has decided on the next holder.
+            let holder = std::mem::replace(&mut self.holder, Holder::Lost);
+            self.holder = match (next, holder) {
+                (Move::Lend, Holder::Core(core)) => {
+                    self.worker.activate(core);
+                    Holder::Lent
+                }
+                (Move::Recall, Holder::Lent) => {
+                    self.worker.recall();
+                    Holder::Recalled
+                }
+                (Move::TakeApart, Holder::Core(core)) => Holder::Backend(core.into_backend()),
+                (Move::Dismiss, holder) => {
+                    self.worker.exit(match holder {
+                        Holder::Backend(backend) => Some(Box::new(backend)),
+                        Holder::Core(core) => Some(Box::new(core.into_backend())),
+                        Holder::Lent | Holder::Recalled | Holder::Dismissed | Holder::Lost => None,
+                    });
+                    Holder::Dismissed
+                }
+                (Move::FinishReset, holder) => {
+                    self.transport.finish_reset();
+                    holder
+                }
+                (Move::Lend | Move::Recall | Move::TakeApart, _) => {
+                    unreachable!("{next:?} is due only when it is possible")
+                }
+            };
+        }
+    }
+
+    fn demand(&self) -> Demand {
+        if self.transport.is_resetting() {
+            Demand::Reset
+        } else if self.transport.is_working() {
+            Demand::Service
+        } else {
+            Demand::Nothing
+        }
+    }
+
+    /// Makes the core of a device that the driver starts.
+    fn assemble(&mut self, activation: &Activation) {
+        let backend = match std::mem::replace(&mut self.holder, Holder::Lost) {
+            Holder::Backend(backend) => backend,
+            // The worker is gone or about to go.
+            other => {
+                self.holder = other;
                 self.fail();
                 return;
             }
@@ -140,16 +187,16 @@ impl VirtioDevice {
             Ok(interrupts) => interrupts,
             Err::<_, io::Error>(error) => {
                 warn!("The {} at {} cannot start: {error}", self.kind, self.path);
-                self.backend = BackendOwner::Here(backend);
+                self.holder = Holder::Backend(backend);
                 self.fail();
                 return;
             }
         };
         match Core::new(backend, activation, interrupts, Arc::clone(&self.memory)) {
-            Ok(core) => self.worker.activate(core),
+            Ok(core) => self.holder = Holder::Core(Box::new(core)),
             Err((backend, error)) => {
                 warn!("The {} at {} cannot start: {error}", self.kind, self.path);
-                self.backend = BackendOwner::Here(backend);
+                self.holder = Holder::Backend(backend);
                 self.fail();
             }
         }
@@ -166,7 +213,8 @@ impl VirtioDevice {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
-    use std::thread::JoinHandle;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
     use memory::{HostMemory, LeaseTable, QsbrDomain, ViewSnapshot};
     use primitive::{DevFn, Gpa};
@@ -323,7 +371,7 @@ mod tests {
             fixture.next_report();
             assert_eq!(fixture.status(), 0);
         }
-        fixture.disk.exit_worker();
+        fixture.disk.set_target(RunTarget::Exit);
         fixture.thread.join().unwrap();
     }
 
@@ -342,7 +390,69 @@ mod tests {
         assert_eq!(fixture.interrupt.read().unwrap(), 1);
 
         // The worker exits even if the disk is in use.
-        fixture.disk.exit_worker();
+        fixture.disk.set_target(RunTarget::Exit);
+        fixture.thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_parked_disk_serves_nothing_until_it_runs_again() {
+        let mut fixture = Fixture::new("park");
+        let round = ParkEpoch::default().next();
+        // A disk that is not in use has nothing to give up.
+        fixture.disk.set_target(RunTarget::Park(round));
+        assert_eq!(fixture.disk.parked(), Some(round));
+        // One that the driver starts now stays parked.
+        fixture.start();
+        assert_eq!(fixture.disk.parked(), Some(round));
+        fixture.submit_flush(16);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(fixture.read_memory(STATUS_BYTE), 0xaa);
+
+        fixture.disk.set_target(RunTarget::Run);
+        assert_eq!(fixture.interrupt.read().unwrap(), 1);
+        assert_eq!(fixture.read_memory(STATUS_BYTE), 0);
+
+        // Now the worker has to give it up first.
+        let round = round.next();
+        fixture.disk.set_target(RunTarget::Park(round));
+        assert_eq!(fixture.disk.parked(), None);
+        fixture.next_report();
+        assert_eq!(fixture.disk.parked(), Some(round));
+        // A parked disk is reset at once.
+        fixture.disk.write(STATUS, &[0]);
+        assert_eq!(fixture.status(), 0);
+        fixture.disk.set_target(RunTarget::Exit);
+        fixture.thread.join().unwrap();
+    }
+
+    #[test]
+    fn one_answer_of_the_worker_does_for_everything_that_waits_for_it() {
+        let mut fixture = Fixture::new("overlap");
+        let round = ParkEpoch::default().next();
+
+        // A pause that is called off before the worker has answered.
+        fixture.start();
+        fixture.disk.set_target(RunTarget::Park(round));
+        fixture.disk.set_target(RunTarget::Run);
+        fixture.next_report();
+        fixture.submit_flush(16);
+        assert_eq!(fixture.interrupt.read().unwrap(), 1);
+
+        // A pause, and a reset that comes to it.
+        fixture.disk.set_target(RunTarget::Park(round.next()));
+        fixture.disk.write(STATUS, &[0]);
+        assert_ne!(fixture.status(), 0);
+        fixture.next_report();
+        assert_eq!(fixture.status(), 0);
+        assert_eq!(fixture.disk.parked(), Some(round.next()));
+
+        // A pause and a stop: the worker gets the backend back.
+        fixture.disk.set_target(RunTarget::Run);
+        fixture.start();
+        fixture.disk.set_target(RunTarget::Park(round));
+        fixture.disk.set_target(RunTarget::Exit);
+        fixture.next_report();
+        assert!(matches!(fixture.disk.holder, Holder::Dismissed));
         fixture.thread.join().unwrap();
     }
 
@@ -350,7 +460,7 @@ mod tests {
     fn a_disk_without_its_worker_can_be_reset_but_not_used() {
         let mut fixture = Fixture::new("lost");
         fixture.start();
-        fixture.disk.exit_worker();
+        fixture.disk.set_target(RunTarget::Exit);
         // The driver resets the disk before `vmm-main` learns that the worker is gone.
         fixture.disk.write(STATUS, &[0]);
         fixture.next_report();

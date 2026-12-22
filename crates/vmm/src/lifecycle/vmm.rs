@@ -64,7 +64,8 @@ pub(crate) enum MachineInput {
         stop: Option<StopCause>,
         reply: SlowReply,
     },
-    /// An executor left the guest for this round of parking, with nothing of its own in flight.
+    /// An executor stopped for this round of parking, with nothing of its own in flight. For a
+    /// worker that means that `vmm-main` has the core of its device.
     Parked {
         executor: Executor,
         epoch: ParkEpoch,
@@ -180,14 +181,6 @@ impl Vmm {
                 request @ VmmOp::StartVm(..),
             ) => vmm.not_now(request, "the VM has already started"),
 
-            // Workers cannot park yet, and a device that goes on changes the memory of the guest.
-            (Self::Running(state), request @ VmmOp::PauseVm(..)) if state.has_workers() => {
-                Self::Running(state).reject(
-                    request,
-                    ApiErrorKind::Unsupported,
-                    "pausing a VM with virtio devices is not supported yet",
-                )
-            }
             // Asking for the state the VM is in already succeeds, so that clients can retry.
             (Self::Running(state), VmmOp::PauseVm(_, reply)) => {
                 state.pause().then(Effect::AwaitPause(reply))
@@ -263,24 +256,19 @@ impl Vmm {
                 MachineInput::Parked { .. },
             ) => Step::to(vmm),
             (vmm, MachineInput::Stop(cause)) => vmm.stop(now, ExitFacts::from(cause)),
-            // A device that fails takes only itself down. There are none with a worker in the
-            // other states, except stopping.
-            (
-                Self::Running(state),
-                MachineInput::Exited {
-                    executor: executor @ Executor::Worker(_),
-                    ..
-                },
-            ) => state.lose_worker(executor),
-            (Self::Running(state), MachineInput::Exited { executor, panicked }) => {
-                state.into_live().exited(now, executor, panicked)
-            }
-            (Self::Pausing(state), MachineInput::Exited { executor, panicked }) => {
-                state.into_live().exited(now, executor, panicked)
-            }
-            (Self::Paused(state), MachineInput::Exited { executor, panicked }) => {
-                state.into_live().exited(now, executor, panicked)
-            }
+            // A device that fails takes only itself down.
+            (Self::Running(state), MachineInput::Exited { executor, panicked }) => match executor {
+                Executor::Worker(_) => state.lose_worker(&executor),
+                Executor::Vcpu(_) => state.into_live().exited(now, executor, panicked),
+            },
+            (Self::Pausing(state), MachineInput::Exited { executor, panicked }) => match executor {
+                Executor::Worker(_) => state.lose_worker(&executor),
+                Executor::Vcpu(_) => state.into_live().exited(now, executor, panicked),
+            },
+            (Self::Paused(state), MachineInput::Exited { executor, panicked }) => match executor {
+                Executor::Worker(_) => state.lose_worker(&executor),
+                Executor::Vcpu(_) => state.into_live().exited(now, executor, panicked),
+            },
             (Self::Stopping(state), MachineInput::Exited { executor, panicked }) => {
                 state.exited(executor, panicked)
             }

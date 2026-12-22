@@ -1,6 +1,6 @@
 # VMM 生命周期并发协议草案
 
-> 状态: 并发协议草案 (2026-12-14). vCPU 部分已实现, 其状态模型, 超时与准入规则已并入 `docs/lifecycle.md` (2026-12-21), 以那里为准; 本文保留协议细节, 论证, 不变量清单, 以及尚未实现的 Worker 与内存部分. 输入: `docs/lifecycle.md`, `docs/drafts/lifecycle-survey.md`, `docs/drafts/memory.md`, `crates/memory`, `crates/vmm/src/kvm`.
+> 状态: 并发协议草案 (2026-12-14). vCPU 部分已实现 (2026-12-21), Worker 停靠已实现 (2026-12-22, 内存投影的撤销除外); 其状态模型, 超时与准入规则已并入 `docs/lifecycle.md` (2026-12-21), 以那里为准; 本文保留协议细节, 论证, 不变量清单, 以及尚未实现的内存部分. 输入: `docs/lifecycle.md`, `docs/drafts/lifecycle-survey.md`, `docs/drafts/memory.md`, `crates/memory`, `crates/vmm/src/kvm`.
 
 本文档只覆盖运行期各执行体之间的并发协议、内存耦合边界、核心不变量清单以及下一步 TLA+ 规约 (`QuiesceAndStop.tla`) 的建模范围. 截至 2026-12-14, D1、D2、D3(a)、D4 (细化)、D5、D6 与 `Pausing` 超时/中止规则已决, 内存侧规则 (M-a/M-b/M-c 与 fixed buffer 投影) 已定, D3(b)(c) 采用暂行方案 (时钟专题研究进行中, 见 `docs/drafts/clock-survey.md`).
 
@@ -440,6 +440,7 @@ loop {
 | `Pausing` 超时策略 | 暂不提供可替换的超时策略 | 2026-12-14 |
 | fixed buffer `memlab` 探针 | `io_uring` fixed buffer 的 `memlab` 探针推后到后续性能优化阶段 | 2026-12-14 |
 | S1-S8 | 规约第 1 步发现的 8 处歧义已确定, 见 `docs/specs/lifecycle/README.md` §6, 已改入本文 §2.2、§4 与 §7.1 | 2026-12-19 |
+| Worker 控制方式 | 用一个命令 FIFO (`Activate` / `Return` / `Exit`, 以后加 `Revoke`) 代替带 `epoch` 的目标槽, 见 §3.3 | 2026-12-22 |
 | M-a / M-b / M-c / fixed buffer | 内存侧决定: 基线 vCPU 不注册 QSBR 读者; `online` 态不得等待/轮询 grace; 全 Worker 停靠后 retire 单调递减; fixed buffer 建模为长期 pin 投影纳入统一 retire (`Idle` Worker 仍响应撤销) | 2026-12-14 |
 
 ### 9.2 仍待确认

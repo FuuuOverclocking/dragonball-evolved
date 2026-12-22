@@ -1,6 +1,6 @@
 # Virtio: 传输层与设备生命周期 (草案)
 
-> 状态: 草案. 拆分自原 `docs/drafts/crates.md` (切面 3), 参考 Virtio 1.4 规范与 QEMU, Cloud Hypervisor, Firecracker 源码. §1-§3 已实现, 停靠除外.
+> 状态: 草案. 拆分自原 `docs/drafts/crates.md` (切面 3), 参考 Virtio 1.4 规范与 QEMU, Cloud Hypervisor, Firecracker 源码. §1-§3 已实现.
 >
 > 前置: `threading.md`; 门铃 ioeventfd 与 MSI-X 路由见 `pci.md`; 暂停时的 Worker 停靠见 `snapshot.md`.
 
@@ -33,25 +33,31 @@ crates/virtio/src/
 ├── console.rs     # ConsoleBackend: 宿主的输入与输出; ConsoleCore
 └── file_io.rs     # preadv64 / pwritev64, 处理短传输
 crates/vmm/src/
-├── devices/virtio.rs  # vmm-main 一侧: 寄存器, 以及后端在谁手里
+├── devices/virtio.rs  # vmm-main 一侧: 寄存器, 以及不在 Worker 手里的 Core
+├── devices/custody.rs # 纯函数: Core 在谁手里, 下一步做什么
 └── worker.rs          # 每个设备一个线程
 ```
 
 后端 (磁盘文件, 或控制台的输入与输出) 任一时刻只有一个所有者:
 
-| `BackendOwner` | 含义 | 离开的条件 |
+| `Holder` | 含义 | 离开的条件 |
 | :--- | :--- | :--- |
-| `Here(Backend)` | 没有启用, 或已复位 | 驱动写 `DRIVER_OK`, 组成 `Core` 交给 Worker |
-| `WithWorker` | Worker 正在服务, 或因驱动违规而停下 | 复位后 Worker 归还 |
+| `Backend` | 没有启用, 或已复位 | 驱动写 `DRIVER_OK`, 组成 `Core` |
+| `Core` | 已启用, 但 VM 没有在运行 | VM 恢复运行时借给 Worker; 复位时拆出后端 |
+| `Lent` | `Core` 在 Worker 手里, 正在服务, 或因驱动违规而停下 | 复位或暂停时要回 |
+| `Recalled` | 已要回, 还没到 | `Core` 到达 |
+| `Dismissed` | 已让 Worker 刷盘并退出 | Worker 退出 |
 | `Lost` | Worker 已退出, 后端随之丢失 | 不再离开; 可以复位, 但再次启用会失败 |
+
+下一步做什么由纯函数 `custody::next_move` 决定, 只看三件事: 整机的目标 (`Run`, `Park`, `Exit`, 与 vCPU 相同), `Holder`, 驱动想要什么 (服务, 复位, 或没有). 它不看当初为什么要回 `Core`, 所以暂停, 复位与停机可以任意重叠.
 
 - `Core` 是访问 guest 内存与发中断的全部权限. Worker 收到它之前和归还之后, 手上没有能接触 guest 的东西.
 - 队列游标只在 `Core` 里, 不复制. 复位时丢弃, 只归还后端.
 - 磁盘提供的特性: `SEG_MAX`, `FLUSH`, `EVENT_IDX`, 只读磁盘加 `RO`. 控制台只有 `EVENT_IDX`, 即一个端口, 收发各一个队列. 都不提供间接描述符.
 - Worker 反复调用 `Core::serve_next`, 每次之后查看一次命令. 对磁盘, 一次是一个请求; 对控制台, 一次最多 64 KiB 输出加 4 KiB 输入, 所以大量输出不会耽误输入 (输出刷屏时 Ctrl-C 实测 25 ms 生效).
-- 没有事做时, Worker 在 `poll` 中同时等门铃, 命令与 `Core::input()`. **等待输入因此总能被命令打断**, 步骤 6 的停靠可以直接利用.
+- 没有事做时, Worker 在 `poll` 中同时等门铃, 命令与 `Core::input()`. **等待输入因此总能被命令打断**, 不会耽误暂停.
 - 控制台最多预读一批输入 (4 KiB). guest 取走之前不再读, 由宿主的管道或终端形成反压. 预读的输入属于后端, 复位后仍在.
-- 退出前 flush.
+- 退出前 flush. 后端在 `vmm-main` 手里时, 随 `Exit` 命令交给 Worker 去 flush.
 
 故障的影响范围:
 
@@ -66,12 +72,13 @@ Linux 不处理 `DEVICE_NEEDS_RESET`, 所以后两种情况下 guest 会看到 I
 
 ## 3. 激活与复位的流程
 
-- **写 `DRIVER_OK`**: `Transport::write` 返回 `Activate` -> `vmm-main` 组成 `Core`, 发给 Worker, 应答 vCPU. 组成失败时后端留在 `vmm-main`, 置 `DEVICE_NEEDS_RESET`.
-- **写 0 (复位)**: 返回 `Reset`, 寄存器中的状态保持非 0 -> `vmm-main` 向 Worker 发 `Reset` 并立即应答 vCPU -> Worker 做完手上的请求后归还后端 -> `vmm-main` 调用 `finish_reset()`, 驱动才读到 0.
-- Worker 已经不在时, `vmm-main` 自己完成复位, 驱动不会一直等待.
+- **写 `DRIVER_OK`**: `Transport::write` 返回 `Activate` -> `vmm-main` 组成 `Core`, 发给 Worker (暂停途中则先留下), 应答 vCPU. 组成失败时后端留在 `vmm-main`, 置 `DEVICE_NEEDS_RESET`.
+- **写 0 (复位)**: 返回 `Reset`, 寄存器中的状态保持非 0 -> `vmm-main` 向 Worker 发 `Return` 并立即应答 vCPU -> Worker 做完手上的请求后归还 `Core` -> `vmm-main` 拆出后端并调用 `finish_reset()`, 驱动才读到 0.
+- `Core` 已在 `vmm-main` 手里, 或 Worker 已经不在时, `vmm-main` 立即完成复位.
+- **暂停**: 同样发 `Return`, `Core` 原样留在 `vmm-main`, 队列游标不丢. 恢复时借出, Worker 先扫描队列, 所以暂停期间的通知不会丢失.
 
 关键不变量:
 
 - vCPU 的 MMIO 路径不创建线程, 不 `join`, 也不等待 Worker. Cloud Hypervisor 中 `Barrier` 与 `Vm::pause` 的死锁因此不可能出现.
 - `vmm-main` 只在上一次启用的后端已归还之后, 才会再次启用设备.
-- 暂停与复位可以任意重叠, 它们向 Worker 要回 `Core` 用同一个命令 (`docs/specs/lifecycle/README.md` §2 "Worker 部分"). 这部分实现之前, 带 virtio 设备的 VM 对 `PauseVm` 答复 `unsupported`.
+- 暂停与复位可以任意重叠, 它们向 Worker 要回 `Core` 用同一个命令 (`docs/specs/lifecycle/README.md` §2 "Worker 部分").

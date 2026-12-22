@@ -1,6 +1,6 @@
 # 静止与停机 (`QuiesceAndStop`) TLA+ 规约与 TLC 检查记录
 
-> 规约文件: `docs/specs/lifecycle/QuiesceAndStop.tla`. 依据: `docs/drafts/lifecycle-concurrency.md` (下称 LC) §2、§4、§6、§7. 参与者是 `vmm-main`, `N` 个 vCPU, `M` 个设备 Worker, `Pause` 等待者与内存 retire. vCPU 部分已实现 (2026-12-21); Worker 部分的规约已通过 (2026-12-22), 代码尚未实现 (§7).
+> 规约文件: `docs/specs/lifecycle/QuiesceAndStop.tla`. 依据: `docs/drafts/lifecycle-concurrency.md` (下称 LC) §2、§4、§6、§7. 参与者是 `vmm-main`, `N` 个 vCPU, `M` 个设备 Worker, `Pause` 等待者与内存 retire. vCPU 部分已实现 (2026-12-21), Worker 部分已实现 (2026-12-22); 内存 retire 还没有代码 (§7).
 
 ## 1. 范围
 
@@ -11,7 +11,7 @@
 
 除 Stage 2 的时间锚点与 PIT 停表外, vCPU 与等待者的动作都已有对应代码 (2026-12-21). Worker 的动作见本节末尾.
 
-规约证明的是协议, 不是代码. `lifecycle/exhaustive_tests.rs` 用真实的决策层代码配上与本规约相同的 vCPU 模型 (不含分段 I/O 与信号投递), 跑遍 2 个 vCPU 与有限次请求的全部顺序, 逐步检查 C2、C4、C7、C8、C13、C14, 以及 C9 中 "每个请求要么立即答复一次, 要么开始等待进行中的暂停". C9 的其余部分 (等待者恰好被答复一次) 与 C11 归外壳的 `pause_waiters.rs`, 由它自己的测试检查.
+规约证明的是协议, 不是代码. `lifecycle/exhaustive_tests.rs` 用真实的决策层代码与 `devices/custody.rs` 配上与本规约相同的 vCPU 与 Worker 模型 (不含分段 I/O, 信号投递, 请求与门铃), 跑遍有限次请求的全部顺序: 2 个 vCPU 无设备, 以及 1 个 vCPU 加 1 个设备. 逐步检查 C1、C2、C4、C7、C8、C10、C13、C14、C15、C17, 以及 C9 中 "每个请求要么立即答复一次, 要么开始等待进行中的暂停". C9 的其余部分 (等待者恰好被答复一次) 与 C11 归外壳的 `pause_waiters.rs`, 由它自己的测试检查.
 
 ### 变量映射
 
@@ -110,15 +110,17 @@ Worker 取弱公平; `FairWorkers = FALSE` 模拟 Worker 卡死在宿主存储�
 
 因此 Worker 不需要 `epoch`. vCPU 需要它, 是因为 `Parked` 只是一条消息, 收到时 vCPU 可能早已被放行; 而 `Core` 在谁手里是事实, 不会过期.
 
-| TLA+ 变量 | 含义 | 实现时的对应 (步骤 6) |
+| TLA+ 变量 | 含义 | 对应代码 |
 | :--- | :--- | :--- |
-| `dev` | 设备的状态: `Off` / `On` / `Resetting` / `Failed` | `virtio` 的 `Transport` |
-| `held` | `vmm-main` 手上有什么: `Backend` / `Core` / `None` (在 Worker 或通道里) / `Lost` | `devices/virtio.rs` `BackendOwner`, 需增加持有 `Core` 的变体 |
-| `returning` | 已发 `Return`, `Core` 尚未到达 | `BackendOwner::WithWorker` 的一个字段 |
+| `dev` | 设备的状态: `Off` / `On` / `Resetting` / `Failed` | `virtio` 的 `Transport`, 归纳为 `devices/custody.rs` `Demand` |
+| `held` | `vmm-main` 手上有什么: `Backend` / `Core` / `None` (在 Worker 或通道里) / `Lost` | `devices/custody.rs` `Holder` |
+| `returning` | 已发 `Return`, `Core` 尚未到达 | `Holder::Recalled` |
 | `ws` | Worker 的位置: 空闲, 循环开头, 处理请求, 睡眠, 设备出错, 已退出 | `worker.rs` `run` / `serve` / `wait` |
 | `cmd`, `rep` | 命令与报告的 FIFO | `worker.rs` `Command`, `WorkerReport` |
 | `work`, `bell` | 队列中有未处理的请求; 门铃 eventfd 已触发 | avail 环; `WorkerHandle::doorbell` |
 | `retire`, `revoking` | 每个 retire 的进度; 还没撤销投影的 Worker | 基线没有使用者; `crates/memory/src/retire.rs` |
+
+代码不为每个动作各写一段处理, 而是在状态变化后反复调用 `custody::next_move`, 直到无事可做. 上面 "`Core` 到达时" 的表, 以及下面的 `ReturnAll`, `LendAll`, `ExitAll`, 都是这个函数的特例. `vmm-main` 手上本来就有 `Core` 或后端的设备不会有报告, 由 `RunningMachine::set_target` 代它上报 `Parked`; 决策层因此对 vCPU 与 Worker 一视同仁, 这里的 `epoch` 只用来丢弃被中止的那一轮.
 
 | TLA+ 动作 | 含义 |
 | :--- | :--- |
@@ -145,7 +147,7 @@ Worker 取弱公平; `FairWorkers = FALSE` 模拟 Worker 卡死在宿主存储�
 11. **每个 Worker 都有投影要撤销**: 基线不启用 fixed buffer, 实际没有; 这是更难的情况.
 12. **提交请求与敲门铃是一步**: 若 vCPU 恰好停在两者之间, `Core` 再次借出后的扫描会看到请求. EVENT_IDX 的 "启用通知后再看一眼队列" 也并入 `WorkerServe`.
 13. **等待输入不算在途 I/O**: 控制台的 Worker 在 `poll` 中等输入, 随时能被命令叫醒, 不需要取消或回退游标. 以后用 `io_uring` 接收 (LC §3.4 的 "等待事件" 类) 时需要重新考虑.
-14. **`Stopping` 中的设备访问不改变设备**: 实现时要遵守, 否则 `Return` 会排在 `Exit` 之后.
+14. **`Stopping` 中的设备访问不改变设备**: 实现中寄存器仍会变化, 但 `next_move` 不再发出命令, 所以 `Return` 不会排在 `Exit` 之后.
 
 ## 4. 运行方法
 
@@ -251,10 +253,7 @@ Worker 与内存部分 (2026-12-22):
 13. **C5 的前提**: LC §5.3 的理由是全部 Worker 停靠后没有人能发起 retire. 这只在 retire 由 Worker 发起时成立. 若以后 vCPU 的访问也能发起 (如 ACPI 弹出内存条), 尚未停靠的 vCPU 会使它不成立; 届时应像 `DRIVER_OK` 一样把它推迟到 `Resume`.
 14. **独立评审 (Gemini Neon, 2026-12-22)**: 没有发现协议错误. 据其意见, `WorkerPanic` 放宽到任何尚未退出的状态 (原来只在处理请求时), 并收紧了 C1 (不再计入停机定时器), C10, C17 与 `Le_RetireEnds`; 改后全部重新检查通过. 空闲的 Worker panic 时, 即使后端在 `vmm-main` 手上, 设备也算丢失, 不再落盘.
 
-## 7. 实现 Worker 停靠时要做的事
+## 7. 尚未实现的部分
 
-- `worker.rs`: `Command::Reset` 改为 `Return`, 归还整个 `Core`; `Exit` 可以带上后端; 空闲时收到 `Exit` 也要落盘. `Revoke` 等有使用者时再加; 届时 `vmm-main` 还需要定时查看宽限期是否结束, 因为 Worker 不会通知它.
-- `devices/virtio.rs`: `BackendOwner` 能持有 `Core`; `RecvCore` 的判断写成纯函数.
-- `Pausing` 除 vCPU 外还等待全部 `Core`; 超时答复列出还没归还的设备.
-- **现有代码不满足 C15**: 后端在 `vmm-main` 手上时停机 (从未启用, 或 guest 复位设备之后) 不会落盘. 影响有限: 数据已在宿主页缓存中, 只有宿主随后崩溃才会丢失.
-- `lifecycle/exhaustive_tests.rs` 加入 Worker, 用真实的决策层代码检查新增的性质.
+- **内存 retire**: 基线没有使用者. 加入时需要 `Revoke` 命令 (空闲的 Worker 也要响应), `Pausing` 等待在途的 retire, 并由 `vmm-main` 定时查看宽限期是否结束, 因为 Worker 不会通知它.
+- **Stage 2** 的时间锚点与 PIT 停表归时钟专题.

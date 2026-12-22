@@ -234,7 +234,7 @@ impl Shell {
             }
             Effect::ParkAll(epoch) => self.machine().set_target(RunTarget::Park(epoch)),
             Effect::RunAll => self.machine().set_target(RunTarget::Run),
-            Effect::ExitAll => self.machine().exit_all(),
+            Effect::ExitAll => self.machine().set_target(RunTarget::Exit),
             Effect::CompleteSlowExit(reply) => reply.send(),
             Effect::Teardown(proof) => self
                 .machine
@@ -244,9 +244,9 @@ impl Shell {
         }
     }
 
-    fn machine(&self) -> &RunningMachine {
+    fn machine(&mut self) -> &mut RunningMachine {
         self.machine
-            .as_ref()
+            .as_mut()
             .expect("machine effects are decided only while there is a machine")
     }
 

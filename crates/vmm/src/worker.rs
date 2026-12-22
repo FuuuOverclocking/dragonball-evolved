@@ -1,9 +1,9 @@
 //! Threads that serve devices, one for each.
 //!
-//! A worker holds nothing that lets it touch the guest until `vmm-main` sends it the
-//! [`Core`] of its device, and gives the backend back when the guest resets the device.
-//! `vmm-main` never waits for a worker: it sends commands, and learns from reports what came of
-//! them.
+//! A worker holds nothing that lets it touch the guest until `vmm-main` lends it the [`Core`] of
+//! its device, and returns the core only when it is asked to. `vmm-main` never waits for a worker:
+//! it sends commands, and learns from reports what came of them. When it sends which command is up
+//! to [`custody`](crate::devices::custody).
 
 use std::io;
 use std::ops::ControlFlow;
@@ -22,28 +22,30 @@ use virtio::{Backend, Core, DeviceError, DeviceKind, Progress};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 /// Unread reports the `vmm-main` channel has room for per worker: `Failed`, `Returned` and
-/// `Exited`. A worker cannot have more, because it reports nothing between two activations.
+/// `Exited`. A worker cannot have more, because after the first two it reports nothing until the
+/// core is lent to it again.
 pub(crate) const REPORTS_PER_WORKER: usize = 3;
 
 enum Command {
-    /// Serve the device. Follows a [`WorkerReport::Returned`], if there was an activation before.
+    /// Serve the device. Only sent to a worker without a core.
     Activate(Box<Core>),
-    /// Give the backend back. Only sent to a worker that serves the device.
-    Reset,
-    Exit,
+    /// Return the core. Only sent to a worker that has it.
+    Return,
+    /// Flush the backend and exit. The backend comes along if the worker does not have it.
+    Exit(Option<Box<Backend>>),
 }
 
 /// What a worker tells `vmm-main`.
 pub(crate) enum WorkerReport {
-    /// The driver broke the rules, so the worker does nothing until the device is reset.
+    /// The driver broke the rules. The worker does nothing until it is asked for the core.
     Failed {
         device: FunctionPath,
         error: DeviceError,
     },
-    /// The worker no longer uses guest memory, as the reset asked for.
+    /// The worker no longer uses guest memory, as it was asked to.
     Returned {
         device: FunctionPath,
-        backend: Backend,
+        core: Box<Core>,
     },
     Exited {
         device: FunctionPath,
@@ -71,16 +73,19 @@ pub(crate) struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    pub(crate) fn activate(&self, core: Core) {
-        self.send(Command::Activate(Box::new(core)));
+    /// Lends `core` to the worker, which looks at the queues before it waits for the doorbell.
+    pub(crate) fn activate(&self, core: Box<Core>) {
+        self.send(Command::Activate(core));
     }
 
-    pub(crate) fn reset(&self) {
-        self.send(Command::Reset);
+    /// Has the worker return the core that it has.
+    pub(crate) fn recall(&self) {
+        self.send(Command::Return);
     }
 
-    pub(crate) fn exit(&self) {
-        self.send(Command::Exit);
+    /// Has the worker flush the backend and exit. `backend` is `None` if the worker has it.
+    pub(crate) fn exit(&self, backend: Option<Box<Backend>>) {
+        self.send(Command::Exit(backend));
     }
 
     /// Signals on this have the worker look at the queues, like [`Self::ring_doorbell`].
@@ -177,18 +182,27 @@ impl Worker {
             .domain
             .register()
             .expect("the domain has a slot for every worker");
-        while let Ok(Command::Activate(core)) = self.commands.recv() {
-            match self.serve(*core, reader, reports) {
-                ControlFlow::Continue(offline) => reader = offline,
-                ControlFlow::Break(()) => return,
+        while let Ok(command) = self.commands.recv() {
+            match command {
+                Command::Activate(core) => match self.serve(core, reader, reports) {
+                    ControlFlow::Continue(offline) => reader = offline,
+                    ControlFlow::Break(()) => return,
+                },
+                Command::Return => unreachable!("vmm-main has the core already"),
+                Command::Exit(backend) => {
+                    if let Some(backend) = backend {
+                        self.flush(*backend);
+                    }
+                    return;
+                }
             }
         }
     }
 
-    /// Serves the device until it is reset, or breaks if the worker has to exit.
+    /// Serves the device until the core has to be returned, or breaks if the worker has to exit.
     fn serve(
         &self,
-        mut core: Core,
+        mut core: Box<Core>,
         mut reader: QsbrReader,
         reports: &reports::Sender<WorkerReport>,
     ) -> ControlFlow<(), QsbrReader> {
@@ -220,27 +234,30 @@ impl Worker {
     fn finish(
         &self,
         command: Command,
-        core: Core,
+        core: Box<Core>,
         reader: QsbrReader,
         reports: &reports::Sender<WorkerReport>,
     ) -> ControlFlow<(), QsbrReader> {
-        let mut backend = core.into_backend();
         match command {
-            Command::Activate(_) => unreachable!("a device is reset before it is activated again"),
-            Command::Reset => {
+            Command::Activate(_) => unreachable!("the worker has the core already"),
+            Command::Return => {
                 let device = self.device;
-                let _ = reports.blocking_send(WorkerReport::Returned { device, backend });
+                let _ = reports.blocking_send(WorkerReport::Returned { device, core });
                 ControlFlow::Continue(reader)
             }
-            Command::Exit => {
-                if let Err(error) = backend.flush() {
-                    warn!(
-                        "Failed to flush the {} at {}: {error}",
-                        self.kind, self.device
-                    );
-                }
+            Command::Exit(_) => {
+                self.flush(core.into_backend());
                 ControlFlow::Break(())
             }
+        }
+    }
+
+    fn flush(&self, mut backend: Backend) {
+        if let Err(error) = backend.flush() {
+            warn!(
+                "Failed to flush the {} at {}: {error}",
+                self.kind, self.device
+            );
         }
     }
 

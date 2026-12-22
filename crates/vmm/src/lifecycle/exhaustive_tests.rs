@@ -1,8 +1,9 @@
 //! Explores every order in which a small machine's inputs can reach the decision layer.
 //!
-//! The decision layer is the real one. The vCPU threads around it are a model of `vcpu::thread`
-//! that takes the same steps as `docs/specs/lifecycle/QuiesceAndStop.tla`, so this checks the code
-//! against the invariants that TLC checks on the protocol. C1 to C14 are their numbers in
+//! The decision layer is the real one, and so is [`custody`], which decides what happens to a
+//! device. The threads around them are a model of `vcpu::thread` and `worker` that takes the same
+//! steps as `docs/specs/lifecycle/QuiesceAndStop.tla`, so this checks the code against the
+//! invariants that TLC checks on the protocol. C1 to C17 are their numbers in
 //! `docs/drafts/lifecycle-concurrency.md`.
 //!
 //! A [`Budget`] limits what clients, the guest and faults do, which keeps the number of states
@@ -13,20 +14,22 @@
 //! starts to wait unless the VMM is pausing, and that pausing always ends.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::thread;
 use std::time::Instant;
-use std::{array, thread};
 
 use api::ApiErrorKind;
 use api::instance_info::VmState;
 use api::lifecycle::{PauseVm, PowerOffVm, ResumeVm, ShutdownVmm};
+use primitive::{DevFn, FunctionPath};
 
-use crate::lifecycle::facts::ExitFacts;
+use crate::devices::custody::{self, Demand, Holder, Move};
+use crate::lifecycle::facts::{Executor, ExitFacts};
+use crate::lifecycle::running::{Running, Spawned};
+use crate::lifecycle::step::Next;
 use crate::lifecycle::testing::{self, RESET, vcpu};
 use crate::lifecycle::tests::{Done, Outcome, feed, request};
 use crate::lifecycle::vmm::{Input, MachineInput, Vmm};
 use crate::vcpu::{ParkEpoch, RunTarget, SlowReply};
-
-const VCPUS: usize = 2;
 
 /// Where a vCPU thread is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,10 +46,145 @@ enum Cpu {
 /// What a vCPU thread has reported. The reports of one vCPU arrive in order.
 #[derive(Debug, Clone, Copy)]
 enum Report {
-    SlowExit { stops: bool },
+    SlowExit(Access),
     Parked(ParkEpoch),
     Stop,
     Exited { panicked: bool },
+}
+
+/// What the access of a slow exit does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Nothing,
+    StopVm,
+    /// The driver starts the device, or resets it.
+    StartDevice,
+    ResetDevice,
+}
+
+/// Where a worker thread is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerAt {
+    /// Without the core.
+    Idle,
+    /// With the core.
+    Serving,
+    /// Exited after a flush.
+    Flushed,
+    Panicked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Activate,
+    Return,
+    Exit { with_backend: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerReport {
+    Failed,
+    Returned,
+    Exited { panicked: bool },
+}
+
+/// A device: what `VirtioDevice` knows, and its worker.
+#[derive(Debug, Clone)]
+struct Device {
+    holder: Holder<(), ()>,
+    demand: Demand,
+    worker: WorkerAt,
+    commands: VecDeque<Command>,
+    reports: VecDeque<WorkerReport>,
+    /// The round of parking to tell the decision layer about, like `RunningMachine::ready`.
+    ready: Option<ParkEpoch>,
+}
+
+impl Device {
+    /// Makes the moves that are due, like `VirtioDevice::settle`.
+    fn settle(&mut self, target: RunTarget) {
+        while let Some(next) = custody::next_move(target, &self.holder, self.demand) {
+            let (holder, command) = match (next, self.holder) {
+                (Move::Lend, Holder::Core(())) => (Holder::Lent, Some(Command::Activate)),
+                (Move::Recall, Holder::Lent) => (Holder::Recalled, Some(Command::Return)),
+                (Move::TakeApart, Holder::Core(())) => (Holder::Backend(()), None),
+                (Move::FinishReset, holder) => {
+                    self.demand = Demand::Nothing;
+                    (holder, None)
+                }
+                (Move::Dismiss, holder) => {
+                    let with_backend = matches!(holder, Holder::Backend(()) | Holder::Core(()));
+                    (Holder::Dismissed, Some(Command::Exit { with_backend }))
+                }
+                other => panic!("{other:?}"),
+            };
+            self.holder = holder;
+            self.commands.extend(command);
+        }
+    }
+
+    fn parked(&self, target: RunTarget) -> Option<ParkEpoch> {
+        match target {
+            RunTarget::Park(epoch) if self.holder.is_home() => Some(epoch),
+            _ => None,
+        }
+    }
+
+    fn access(&mut self, access: Access, target: RunTarget) {
+        match access {
+            Access::StartDevice if self.demand == Demand::Nothing => {
+                // Fails if the backend is gone.
+                if self.holder == Holder::Backend(()) {
+                    self.holder = Holder::Core(());
+                    self.demand = Demand::Service;
+                }
+            }
+            Access::ResetDevice => self.demand = Demand::Reset,
+            Access::StartDevice | Access::Nothing | Access::StopVm => {}
+        }
+        self.settle(target);
+    }
+
+    fn is_alive(&self) -> bool {
+        matches!(self.worker, WorkerAt::Idle | WorkerAt::Serving)
+    }
+
+    /// The worker follows its next command.
+    fn obey(&mut self) {
+        // C17: each command makes sense to the worker that reads it.
+        self.worker = match (self.worker, self.commands.pop_front().unwrap()) {
+            (WorkerAt::Idle, Command::Activate) => WorkerAt::Serving,
+            (WorkerAt::Serving, Command::Return) => {
+                self.reports.push_back(WorkerReport::Returned);
+                WorkerAt::Idle
+            }
+            (WorkerAt::Idle, Command::Exit { with_backend: true })
+            | (
+                WorkerAt::Serving,
+                Command::Exit {
+                    with_backend: false,
+                },
+            ) => {
+                let panicked = false;
+                self.reports.push_back(WorkerReport::Exited { panicked });
+                WorkerAt::Flushed
+            }
+            other => panic!("{other:?}"),
+        };
+    }
+
+    /// C4: nobody uses guest memory for the device, and nothing is on its way.
+    fn assert_parked(&self) {
+        assert!(self.holder.is_home(), "{self:?}");
+        match self.worker {
+            WorkerAt::Idle => assert!(self.commands.is_empty() && self.reports.is_empty()),
+            WorkerAt::Panicked => {
+                let exited = WorkerReport::Exited { panicked: true };
+                assert!(self.reports.iter().all(|report| *report == exited));
+            }
+            WorkerAt::Serving | WorkerAt::Flushed => panic!("{self:?}"),
+        }
+    }
 }
 
 /// How often each thing that need not happen at all may still happen.
@@ -57,8 +195,12 @@ struct Budget {
     power_offs: u32,
     shutdowns: u32,
     slow_exits: u32,
-    /// Slow exits that stop the VM, other guest stops, and panics.
+    /// Slow exits that stop the VM, other guest stops, and panics of vCPUs.
     stops: u32,
+    /// Slow exits that start or reset the device.
+    device_accesses: u32,
+    /// Failures of the device and panics of its worker.
+    device_faults: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -71,7 +213,7 @@ enum Action {
     Expire,
     SlowExit {
         cpu: usize,
-        stops: bool,
+        access: Access,
     },
     Stop {
         cpu: usize,
@@ -87,6 +229,17 @@ enum Action {
     Read {
         cpu: usize,
     },
+    /// The worker follows its oldest command.
+    Obey,
+    ReadWorker,
+    /// `vmm-main` takes note that the device had nothing to give up.
+    TakeReady,
+    FailDevice,
+    PanicWorker,
+}
+
+fn worker() -> Executor {
+    Executor::Worker(FunctionPath::on_root_bus(DevFn::from_raw(8)))
 }
 
 /// Everything the future depends on.
@@ -95,8 +248,9 @@ struct World {
     vmm: Vmm,
     now: Instant,
     target: RunTarget,
-    cpus: [Cpu; VCPUS],
-    reports: [VecDeque<Report>; VCPUS],
+    cpus: Vec<Cpu>,
+    reports: Vec<VecDeque<Report>>,
+    device: Option<Device>,
     budget: Budget,
 }
 
@@ -122,21 +276,57 @@ impl Drop for ShowOnPanic<'_> {
 }
 
 impl World {
-    fn new(budget: Budget) -> Self {
+    fn new(vcpus: usize, budget: Budget) -> Self {
         Self {
-            vmm: testing::running(VCPUS as u32),
+            vmm: testing::running(vcpus as u32),
             now: Instant::now(),
             target: RunTarget::Run,
-            cpus: [Cpu::InGuest; VCPUS],
-            reports: array::from_fn(|_| VecDeque::new()),
+            cpus: vec![Cpu::InGuest; vcpus],
+            reports: vec![VecDeque::new(); vcpus],
+            device: None,
             budget,
+        }
+    }
+
+    /// With one device, which its driver has not started yet.
+    fn with_device(vcpus: usize, budget: Budget) -> Self {
+        let mut spawned: Spawned = testing::spawned(vcpus as u32);
+        spawned.executors.insert(worker());
+        let now = Instant::now();
+        let Next::Continue(vmm) = Running::start(now, spawned).next else {
+            panic!("the machine started without faults");
+        };
+        let device = Device {
+            holder: Holder::Backend(()),
+            demand: Demand::Nothing,
+            worker: WorkerAt::Idle,
+            commands: VecDeque::new(),
+            reports: VecDeque::new(),
+            ready: None,
+        };
+        Self {
+            vmm,
+            now,
+            device: Some(device),
+            ..Self::new(vcpus, budget)
         }
     }
 
     /// What has to happen sooner or later for as long as it can.
     fn due(&self) -> Vec<Action> {
         let mut actions = Vec::new();
-        for cpu in 0..VCPUS {
+        if let Some(device) = &self.device {
+            if device.is_alive() && !device.commands.is_empty() {
+                actions.push(Action::Obey);
+            }
+            if !device.reports.is_empty() {
+                actions.push(Action::ReadWorker);
+            }
+            if device.ready.is_some() {
+                actions.push(Action::TakeReady);
+            }
+        }
+        for cpu in 0..self.cpus.len() {
             let follows = match self.cpus[cpu] {
                 Cpu::InGuest => self.target != RunTarget::Run,
                 Cpu::Parked(epoch) => self.target != RunTarget::Park(epoch),
@@ -169,10 +359,21 @@ impl World {
         allow(self.vmm.deadline().is_some().into(), Action::Expire);
         for (cpu, state) in self.cpus.iter().enumerate() {
             if *state == Cpu::InGuest {
-                allow(budget.slow_exits, Action::SlowExit { cpu, stops: false });
-                allow(budget.stops, Action::SlowExit { cpu, stops: true });
+                let slow_exit = |access| Action::SlowExit { cpu, access };
+                allow(budget.slow_exits, slow_exit(Access::Nothing));
+                allow(budget.stops, slow_exit(Access::StopVm));
                 allow(budget.stops, Action::Stop { cpu });
                 allow(budget.stops, Action::Panic { cpu });
+                allow(budget.device_accesses, slow_exit(Access::StartDevice));
+                allow(budget.device_accesses, slow_exit(Access::ResetDevice));
+            }
+        }
+        if let Some(device) = &self.device {
+            if device.worker == WorkerAt::Serving {
+                allow(budget.device_faults, Action::FailDevice);
+            }
+            if device.is_alive() {
+                allow(budget.device_faults, Action::PanicWorker);
             }
         }
         actions
@@ -241,14 +442,14 @@ impl World {
                 assert_eq!((decision.before, decision.after), (Stopping, None));
                 decision.world
             }
-            Action::SlowExit { cpu, stops } => {
+            Action::SlowExit { cpu, access } => {
                 let budget = &mut self.budget;
-                *(if stops {
-                    &mut budget.stops
-                } else {
-                    &mut budget.slow_exits
+                *(match access {
+                    Access::Nothing => &mut budget.slow_exits,
+                    Access::StopVm => &mut budget.stops,
+                    Access::StartDevice | Access::ResetDevice => &mut budget.device_accesses,
                 }) -= 1;
-                Some(self.report(cpu, Report::SlowExit { stops }, Cpu::SlowExit))
+                Some(self.report(cpu, Report::SlowExit(access), Cpu::SlowExit))
             }
             Action::Stop { cpu } => {
                 self.budget.stops -= 1;
@@ -274,10 +475,17 @@ impl World {
                 let executor = vcpu(cpu as u32);
                 let report = self.reports[cpu].pop_front();
                 let input = match report.expect("there is a report") {
-                    Report::SlowExit { stops } => {
+                    Report::SlowExit(access) => {
                         self.cpus[cpu] = Cpu::InGuest;
+                        if let Some(device) = &mut self.device {
+                            let was_home = device.holder.is_home();
+                            device.access(access, self.target);
+                            // C10: a pause does not have to wait for the device again.
+                            let pausing = self.vmm.vm_state() == Pausing;
+                            assert!(!(pausing && was_home) || device.holder.is_home());
+                        }
                         MachineInput::SlowExit {
-                            stop: stops.then_some(RESET),
+                            stop: (access == Access::StopVm).then_some(RESET),
                             reply: SlowReply::new(oneshot::channel().0, vec![]),
                         }
                     }
@@ -287,7 +495,66 @@ impl World {
                 };
                 self.decide(Input::Machine(input)).world
             }
+            Action::Obey => {
+                self.device_mut().obey();
+                Some(self)
+            }
+            Action::ReadWorker => {
+                let target = self.target;
+                let device = self.device_mut();
+                let report = device.reports.pop_front().expect("there is a report");
+                match report {
+                    WorkerReport::Failed if device.demand == Demand::Service => {
+                        device.demand = Demand::Nothing;
+                    }
+                    WorkerReport::Failed => {}
+                    WorkerReport::Returned => {
+                        assert_eq!(device.holder, Holder::Recalled);
+                        device.holder = Holder::Core(());
+                    }
+                    WorkerReport::Exited { .. } => {
+                        device.holder = Holder::Lost;
+                        if device.demand == Demand::Service {
+                            device.demand = Demand::Nothing;
+                        }
+                    }
+                }
+                device.settle(target);
+                let parked = device.parked(target);
+                let executor = worker();
+                let input = if let WorkerReport::Exited { panicked } = report {
+                    MachineInput::Exited { executor, panicked }
+                } else if let Some(epoch) = parked {
+                    MachineInput::Parked { executor, epoch }
+                } else {
+                    return Some(self);
+                };
+                self.decide(Input::Machine(input)).world
+            }
+            Action::TakeReady => {
+                let epoch = self.device_mut().ready.take().expect("the device is ready");
+                let executor = worker();
+                self.decide(Input::Machine(MachineInput::Parked { executor, epoch }))
+                    .world
+            }
+            Action::FailDevice => {
+                self.budget.device_faults -= 1;
+                self.device_mut().reports.push_back(WorkerReport::Failed);
+                Some(self)
+            }
+            Action::PanicWorker => {
+                self.budget.device_faults -= 1;
+                let device = self.device_mut();
+                device.worker = WorkerAt::Panicked;
+                let panicked = true;
+                device.reports.push_back(WorkerReport::Exited { panicked });
+                Some(self)
+            }
         }
+    }
+
+    fn device_mut(&mut self) -> &mut Device {
+        self.device.as_mut().expect("there is a device")
     }
 
     fn report(mut self, cpu: usize, report: Report, next: Cpu) -> Self {
@@ -332,6 +599,10 @@ impl World {
             // A vCPU must know its new target before an answer lets it, or a client, go on.
             assert!(replies.is_empty() && slow_exits == 0);
             self.target = target;
+            if let Some(device) = &mut self.device {
+                device.settle(target);
+                device.ready = device.parked(target);
+            }
         }
         assert_eq!(slow_exits, usize::from(slow_exit));
 
@@ -352,9 +623,13 @@ impl World {
                 Some(world)
             }
             Outcome::Exit(facts) => {
-                // C8: guest memory is unmapped exactly if no vCPU thread is left.
-                let all_exited = self.cpus == [Cpu::Exited; VCPUS]
-                    && self.reports.iter().all(VecDeque::is_empty);
+                // C8: guest memory is unmapped exactly if no thread is left.
+                let all_exited = self.cpus.iter().all(|cpu| *cpu == Cpu::Exited)
+                    && self.reports.iter().all(VecDeque::is_empty)
+                    && self.device.as_ref().is_none_or(|device| {
+                        // C15 is part of this: no worker exits by itself without a flush.
+                        !device.is_alive() && device.reports.is_empty()
+                    });
                 assert_eq!(unmapped, Some(all_exited));
                 assert_ne!(facts, ExitFacts::default());
                 None
@@ -371,16 +646,25 @@ impl World {
     fn check_state(&self, before: &VmState) {
         let state = self.vmm.vm_state();
         match state {
-            // C14: the vCPUs of a running VM are all told to run.
-            VmState::Running => assert_eq!(self.target, RunTarget::Run),
+            // C14: the vCPUs of a running VM are all told to run, and no device that works is idle.
+            VmState::Running => {
+                assert_eq!(self.target, RunTarget::Run);
+                if let Some(device) = &self.device {
+                    let idle = matches!(device.holder, Holder::Core(()));
+                    assert!(!idle || device.demand == Demand::Nothing);
+                }
+            }
             VmState::Pausing => assert!(matches!(self.target, RunTarget::Park(_))),
             // C4: all vCPUs are parked in the current round, with nothing in flight.
             VmState::Paused => {
                 let RunTarget::Park(epoch) = self.target else {
                     panic!("{:?}", self.target);
                 };
-                assert_eq!(self.cpus, [Cpu::Parked(epoch); VCPUS]);
+                assert!(self.cpus.iter().all(|cpu| *cpu == Cpu::Parked(epoch)));
                 assert!(self.reports.iter().all(VecDeque::is_empty));
+                if let Some(device) = &self.device {
+                    device.assert_parked();
+                }
             }
             VmState::Stopping => assert_eq!(self.target, RunTarget::Exit),
             other => panic!("{other:?}"),
@@ -390,27 +674,22 @@ impl World {
     }
 }
 
-#[test]
-fn every_order_of_inputs_keeps_the_invariants() {
-    let budget = Budget {
-        pauses: 2,
-        resumes: 2,
-        power_offs: 1,
-        shutdowns: 1,
-        slow_exits: 1,
-        stops: 1,
-    };
+/// Takes every action in every state that can be reached from `start`.
+fn explore(start: World) {
     let mut seen = HashSet::new();
     let mut reached = BTreeSet::new();
-    let mut queue = VecDeque::from([(World::new(budget), Vec::new())]);
+    let mut queue = VecDeque::from([(start, Vec::new())]);
     while let Some((world, trace)) = queue.pop_front() {
         let _show = ShowOnPanic(&trace);
         let due = world.due();
-        // C1: what vCPUs and `vmm-main` do on their own, which always comes to an end, gets the VMM
-        // out of a transitional state without a client or a timeout.
+        // C1: what the threads do on their own, which always comes to an end, gets the VMM out of a
+        // transitional state without a client or a timeout, and the device out of a reset.
         let state = world.vmm.vm_state();
         let transitional = matches!(state, VmState::Pausing | VmState::Stopping);
-        assert!(!(transitional && due.is_empty()), "stuck in {world:#?}");
+        let device = world.device.as_ref();
+        let resetting = device.is_some_and(|device| device.demand == Demand::Reset);
+        let waits = transitional || resetting;
+        assert!(!(waits && due.is_empty()), "stuck in {world:#?}");
         reached.insert(format!("{state:?}"));
 
         for action in due.into_iter().chain(world.optional()) {
@@ -428,4 +707,38 @@ fn every_order_of_inputs_keeps_the_invariants() {
     eprintln!("explored {} states", seen.len());
     let all = ["Exited", "Paused", "Pausing", "Running", "Stopping"];
     assert_eq!(reached, all.map(str::to_owned).into());
+}
+
+#[test]
+fn every_order_of_inputs_keeps_the_invariants() {
+    explore(World::new(
+        2,
+        Budget {
+            pauses: 2,
+            resumes: 2,
+            power_offs: 1,
+            shutdowns: 1,
+            slow_exits: 1,
+            stops: 1,
+            device_accesses: 0,
+            device_faults: 0,
+        },
+    ));
+}
+
+#[test]
+fn every_order_of_inputs_keeps_the_invariants_with_a_device() {
+    explore(World::with_device(
+        1,
+        Budget {
+            pauses: 2,
+            resumes: 2,
+            power_offs: 0,
+            shutdowns: 1,
+            slow_exits: 0,
+            stops: 1,
+            device_accesses: 3,
+            device_faults: 1,
+        },
+    ));
 }

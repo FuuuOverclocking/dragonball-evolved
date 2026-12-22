@@ -5,9 +5,9 @@
 //!
 //! # Invariants
 //!
-//! - **Complete pause:** [`Paused`] is entered only by [`Pausing::parked`], once every executor has
-//!   parked in the current round. A report from an earlier round, which was called off, does not
-//!   count, because its vCPU may have run since.
+//! - **Complete pause:** [`Paused`] is entered only once every executor has parked in the current
+//!   round, or is a worker that has exited. A report from an earlier round, which was called off,
+//!   does not count, because its vCPU may have run since.
 
 use std::collections::BTreeSet;
 
@@ -50,6 +50,17 @@ impl Pausing {
         if epoch == self.live.epoch {
             self.pending.remove(&executor);
         }
+        self.converge()
+    }
+
+    /// Goes on without a worker that has exited, which cannot use guest memory anymore.
+    pub(crate) fn lose_worker(mut self, worker: &Executor) -> Step {
+        self.live.executors.remove(worker);
+        self.pending.remove(worker);
+        self.converge()
+    }
+
+    fn converge(self) -> Step {
         if self.pending.is_empty() {
             Step::to(Vmm::Paused(Paused(self.live)))
         } else {
@@ -64,6 +75,12 @@ impl Pausing {
 }
 
 impl Paused {
+    /// Stays paused without a worker that has exited.
+    pub(crate) fn lose_worker(mut self, worker: &Executor) -> Step {
+        self.0.executors.remove(worker);
+        Step::to(Vmm::Paused(self))
+    }
+
     pub(crate) fn into_live(self) -> Live {
         self.0
     }

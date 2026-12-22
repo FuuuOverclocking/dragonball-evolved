@@ -129,6 +129,19 @@ impl Vmm {
         String::from_utf8_lossy(&self.console.lock().unwrap()).into_owned()
     }
 
+    /// Returns what is in the RAM of the guest.
+    fn guest_memory(&self) -> Vec<u8> {
+        let fds = fs::read_dir(format!("/proc/{}/fd", self.child.id())).unwrap();
+        let memory = fds
+            .map(|fd| fd.unwrap().path())
+            .find(|fd| {
+                let target = fs::read_link(fd).unwrap_or_default();
+                target.to_string_lossy().starts_with("/memfd:")
+            })
+            .expect("guest RAM is in a memfd");
+        fs::read(memory).unwrap()
+    }
+
     fn log(&self) -> String {
         fs::read_to_string(self.dir.join("stderr.txt")).unwrap_or_default()
     }
@@ -372,19 +385,66 @@ fn a_guest_reads_and_writes_its_root_disk() {
 }
 
 #[test]
-fn a_vm_with_a_busy_disk_stops_in_time_but_does_not_pause() {
+fn a_busy_disk_stands_still_while_the_vm_is_paused() {
     let Some(kernel) = guest_kernel() else {
         return;
     };
-    let test = "a_vm_with_a_busy_disk_stops_in_time_but_does_not_pause";
+    let test = "a_busy_disk_stands_still_while_the_vm_is_paused";
     let mut vmm = spawn_with_root_disk(test, &kernel, &root_disk::pattern(1 << 20), &["spin"]);
     vmm.wait_for_console("init: writing until stopped");
     let sock = vmm.dir.join("api.sock");
-    let (status, error) = api(&sock, "POST", "/v1/pause-vm", None);
-    assert_eq!(error["kind"], json!("unsupported"), "{status}");
-    assert_eq!(state(&sock), "running");
+    let disk = || fs::read(vmm.dir.join("root.ext4")).unwrap();
+    for _ in 0..3 {
+        assert_eq!(api(&sock, "POST", "/v1/pause-vm", None).0, 200);
+        let before = (vmm.guest_memory(), disk());
+        thread::sleep(Duration::from_millis(100));
+        assert!(before.0 == vmm.guest_memory(), "guest memory changed");
+        assert!(before.1 == disk(), "the disk changed");
 
+        assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+        vmm.wait_until("the guest to go on", || before.0 != vmm.guest_memory());
+    }
+
+    // The worker of a parked disk exits as well.
+    assert_eq!(api(&sock, "POST", "/v1/pause-vm", None).0, 200);
     assert_eq!(api(&sock, "POST", "/v1/power-off-vm", None).0, 200);
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+}
+
+#[test]
+fn a_disk_works_through_many_pauses() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let test = "a_disk_works_through_many_pauses";
+    let mut vmm = spawn_with_root_disk(test, &kernel, b"", &["verify"]);
+    vmm.wait_for_console("init: verifying");
+    let sock = vmm.dir.join("api.sock");
+    let start = Instant::now();
+    let mut pauses = 0;
+    while !vmm.console().contains("init: verified") {
+        assert!(start.elapsed() < TIMEOUT, "console:\n{}", vmm.console());
+        assert!(!vmm.console().contains("wrong"), "{}", vmm.console());
+        if pauses % 2 == 0 {
+            assert_eq!(api(&sock, "POST", "/v1/pause-vm", None).0, 200);
+        } else {
+            // The VM may be anywhere on its way when this is called off.
+            let pause = thread::spawn({
+                let sock = sock.clone();
+                move || api(&sock, "POST", "/v1/pause-vm", None)
+            });
+            assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+            let (status, answer) = pause.join().unwrap();
+            assert!(status == 200 || answer["kind"] == "aborted", "{answer}");
+        }
+        assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+        pauses += 1;
+        // Let the guest get somewhere, for a different time each time.
+        thread::sleep(Duration::from_micros(pauses % 7 * 700));
+    }
+    println!("{pauses} pauses in {:?}", start.elapsed());
+    assert!(pauses > 20, "only {pauses} pauses");
     let status = vmm.wait();
     assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
 }
@@ -582,13 +642,14 @@ fn a_virtio_console_connects_the_guest_to_a_terminal() {
     let config = |dir: &Path| {
         let image = root_disk::create(dir, b"", &["echo"]);
         format!(
-            "[dragonball]\nkvm_dev = \"/dev/kvm\"\nlogger.target = \"stderr\"\n\n\
+            "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nlogger.target = \"stderr\"\n\n\
              [machine.boot]\nkernel = \"{}\"\n\
              cmdline = \"console=hvc0 root=/dev/vda rw reboot=k panic=1\"\n\n\
              [machine.serial]\nendpoint = {{ type = \"file\", path = \"{}\" }}\n\n\
              [[machine.virtio_consoles]]\nid = \"main\"\nendpoint = {{ type = \"stdio\" }}\n\n\
              [[machine.virtio_consoles]]\nid = \"other\"\nendpoint = {{ type = \"null\" }}\n\n\
              [[machine.disks]]\nid = \"root\"\npath = \"{}\"\n",
+            dir.join("api.sock").display(),
             kernel.display(),
             dir.join("serial.log").display(),
             image.display()
@@ -608,6 +669,15 @@ fn a_virtio_console_connects_the_guest_to_a_terminal() {
     assert!(!vmm.console().contains("heard wrong"), "{}", vmm.console());
     let modes = termios::tcgetattr(&terminal).unwrap().local_modes;
     assert!(!modes.intersects(LocalModes::ICANON | LocalModes::ISIG));
+
+    // What is typed meanwhile waits for the guest.
+    let sock = vmm.dir.join("api.sock");
+    assert_eq!(api(&sock, "POST", "/v1/pause-vm", None).0, 200);
+    keyboard.write_all(b"again\n").unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert!(!vmm.console().contains("again"), "{}", vmm.console());
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+    vmm.wait_for_console("init: heard again");
 
     keyboard.write_all(b"exit\n").unwrap();
     let status = vmm.wait();

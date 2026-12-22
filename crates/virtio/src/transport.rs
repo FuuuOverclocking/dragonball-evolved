@@ -228,6 +228,11 @@ impl Transport {
         self.phase == Phase::Resetting
     }
 
+    /// Whether the driver has started the device, and has no reason to reset it.
+    pub fn is_working(&self) -> bool {
+        self.phase == Phase::Active && self.registers.status & NEEDS_RESET == 0
+    }
+
     /// Tells the driver that the device has failed and works again only after a reset.
     pub fn fail(&mut self) -> Option<Effect> {
         self.registers.status |= NEEDS_RESET;

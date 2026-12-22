@@ -1,5 +1,6 @@
 //! Devices emulated on `vmm-main`.
 
+pub(crate) mod custody;
 mod doorbells;
 pub(crate) mod i8042;
 mod msi_routes;
@@ -15,6 +16,7 @@ use self::pci::PciHost;
 use self::serial::SerialPort;
 use self::virtio::VirtioDevice;
 use crate::kvm::KvmVm;
+use crate::vcpu::{ParkEpoch, RunTarget};
 use crate::worker::WorkerReport;
 
 /// Devices of a machine that `vmm-main` emulates.
@@ -60,17 +62,24 @@ impl Devices {
         true
     }
 
-    /// Has the worker of every device exit.
-    pub(crate) fn exit_workers(&self) {
-        for device in self.virtio.values() {
-            device.exit_worker();
+    /// Has every device with a worker follow `target`.
+    pub(crate) fn set_target(&mut self, target: RunTarget) {
+        for device in self.virtio.values_mut() {
+            device.set_target(target);
         }
     }
 
-    /// Passes on what a worker reports to its device.
-    pub(crate) fn on_worker_report(&mut self, report: WorkerReport) {
-        if let Some(device) = self.virtio.get_mut(&report.device()) {
-            device.on_report(report);
-        }
+    /// Returns the devices that have parked, with the round of parking.
+    pub(crate) fn parked(&self) -> impl Iterator<Item = (FunctionPath, ParkEpoch)> {
+        let devices = self.virtio.iter();
+        devices.filter_map(|(&path, device)| Some((path, device.parked()?)))
+    }
+
+    /// Passes on what a worker reports to its device. Returns the round of parking that the device
+    /// has parked in, if any.
+    pub(crate) fn on_worker_report(&mut self, report: WorkerReport) -> Option<ParkEpoch> {
+        let device = self.virtio.get_mut(&report.device())?;
+        device.on_report(report);
+        device.parked()
     }
 }

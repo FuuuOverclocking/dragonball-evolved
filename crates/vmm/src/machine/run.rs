@@ -3,7 +3,7 @@
 //! [`RunningMachine`] decides nothing. It does the shell's part of what the machine reports, and
 //! executes what the decision layer (`crate::lifecycle`) asks for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future;
 use std::mem::ManuallyDrop;
 use std::thread::JoinHandle;
@@ -68,6 +68,8 @@ pub(crate) struct RunningMachine {
     workers: BTreeMap<FunctionPath, JoinHandle<()>>,
     /// `None` once every worker has dropped its sender.
     worker_reports: Option<mpsc::Receiver<WorkerReport>>,
+    /// What the current target led to at once, without a report.
+    ready: VecDeque<MachineInput>,
     slow_exits: SlowExitStats,
     devices: Devices,
     vm: KvmVm,
@@ -154,6 +156,7 @@ impl RunningMachine {
             vcpu_reports: Some(vcpu_reports),
             workers,
             worker_reports: Some(worker_reports),
+            ready: VecDeque::new(),
             slow_exits: SlowExitStats::default(),
             devices,
             vm,
@@ -168,6 +171,9 @@ impl RunningMachine {
     /// loses none.
     pub(crate) async fn next_input(&mut self) -> MachineInput {
         loop {
+            if let Some(input) = self.ready.pop_front() {
+                return input;
+            }
             let input = tokio::select! {
                 report = next_report(&mut self.vcpu_reports) => match report {
                     Some(report) => self.on_report(report),
@@ -193,21 +199,19 @@ impl RunningMachine {
     /// Returns what there is to decide about the report of a worker, if anything.
     fn on_worker_report(&mut self, report: WorkerReport) -> Option<MachineInput> {
         let device = report.device();
-        let input = match report {
+        let executor = Executor::Worker(device);
+        let exited = match report {
             WorkerReport::Failed { .. } | WorkerReport::Returned { .. } => None,
             WorkerReport::Exited { panicked, .. } => {
                 if let Some(join) = self.workers.remove(&device) {
                     // Returns promptly, like the join of a vCPU thread.
                     let _ = join.join();
                 }
-                Some(MachineInput::Exited {
-                    executor: Executor::Worker(device),
-                    panicked,
-                })
+                Some(MachineInput::Exited { executor, panicked })
             }
         };
-        self.devices.on_worker_report(report);
-        input
+        let parked = self.devices.on_worker_report(report);
+        exited.or_else(|| parked.map(|epoch| MachineInput::Parked { executor, epoch }))
     }
 
     /// Returns what there is to decide about `report`, if anything.
@@ -256,17 +260,22 @@ impl RunningMachine {
         Some(input)
     }
 
-    /// Has every vCPU follow `target`, including the ones that are still starting.
-    pub(crate) fn set_target(&self, target: RunTarget) {
+    /// Has every vCPU, including the ones that are still starting, and every worker follow
+    /// `target`.
+    pub(crate) fn set_target(&mut self, target: RunTarget) {
+        self.devices.set_target(target);
         for handle in self.vcpu_handles.values() {
             handle.set_target(target);
         }
-    }
-
-    /// Has every vCPU and every worker exit.
-    pub(crate) fn exit_all(&self) {
-        self.set_target(RunTarget::Exit);
-        self.devices.exit_workers();
+        // Workers that have nothing to give up do not report. What the last target led to does not
+        // matter anymore.
+        let parked = self.devices.parked();
+        self.ready = parked
+            .map(|(device, epoch)| MachineInput::Parked {
+                executor: Executor::Worker(device),
+                epoch,
+            })
+            .collect();
     }
 
     /// Releases the machine, unmapping guest memory only with a proof that no thread can use it.
@@ -276,6 +285,7 @@ impl RunningMachine {
             vcpu_reports,
             workers,
             worker_reports,
+            ready: _,
             slow_exits,
             devices,
             vm,

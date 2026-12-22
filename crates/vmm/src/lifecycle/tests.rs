@@ -351,32 +351,60 @@ fn a_stop_preempts_a_pause() {
     }
 }
 
-#[test]
-fn a_worker_may_be_lost_but_not_paused() {
-    let now = Instant::now();
+/// A machine with one vCPU and one worker.
+fn running_with_worker(now: Instant) -> (Vmm, Executor) {
     let worker = Executor::Worker(FunctionPath::on_root_bus(DevFn::from_raw(8)));
     let mut machine = spawned(1);
     machine.executors.insert(worker);
     let step = Running::start(now, machine);
-    let with_worker = execute(step, now, Ok(spawned(1))).0.state();
+    (execute(step, now, Ok(spawned(1))).0.state(), worker)
+}
 
-    let (pause, answer) = request(PauseVm);
-    let (outcome, _) = feed(with_worker.clone(), now, Input::Request(pause));
-    assert_eq!(answer.take(), Err(ApiErrorKind::Unsupported));
-    assert_eq!(outcome, Outcome::Continue(with_worker.clone()));
-
-    // Stopping waits for the worker, which may use guest memory.
-    let exited = |executor, panicked| MachineInput::Exited { executor, panicked };
-    let (outcome, done) = feed_machine(with_worker.clone(), now, MachineInput::Stop(RESET));
+#[test]
+fn stopping_waits_for_a_worker() {
+    let now = Instant::now();
+    let (vmm, worker) = running_with_worker(now);
+    let exited = |executor| MachineInput::Exited {
+        executor,
+        panicked: false,
+    };
+    let (outcome, done) = feed_machine(vmm, now, MachineInput::Stop(RESET));
     assert_eq!(done, [Done::ExitAll]);
-    let (outcome, done) = feed_machine(outcome.state(), now, exited(vcpu(0), false));
+    let (outcome, done) = feed_machine(outcome.state(), now, exited(vcpu(0)));
     assert_eq!(done, []);
-    let (outcome, done) = feed_machine(outcome.state(), now, exited(worker, false));
+    let (outcome, done) = feed_machine(outcome.state(), now, exited(worker));
     assert_eq!(done, [Done::TornDown { unmapped: true }]);
     assert_eq!(outcome, Outcome::Exit(RESET.into()));
+}
 
-    let (outcome, done) = feed_machine(with_worker, now, exited(worker, true));
-    assert_eq!((outcome, done), (Outcome::Continue(running(1)), vec![]));
+#[test]
+fn a_pause_waits_for_a_worker_to_park_or_to_be_lost() {
+    let now = Instant::now();
+    let (running_vmm, worker) = running_with_worker(now);
+    let lost = || MachineInput::Exited {
+        executor: worker,
+        panicked: true,
+    };
+    let (outcome, _) = feed_machine(running_vmm.clone(), now, lost());
+    assert_eq!(outcome, Outcome::Continue(running(1)));
+
+    let epoch = ParkEpoch::default().next();
+    let (pause, _answer) = request(PauseVm);
+    let (outcome, done) = feed(running_vmm, now, Input::Request(pause));
+    assert_eq!(done, [Done::ParkAll(epoch), Done::AwaitsPause]);
+    let (outcome, _) = feed_machine(outcome.state(), now, parked(0, epoch));
+    let vmm = outcome.state();
+    assert_eq!(vmm.vm_state(), VmState::Pausing);
+
+    let (outcome, done) = feed_machine(vmm.clone(), now, lost());
+    assert_eq!((outcome, done), (Outcome::Continue(paused(1)), vec![]));
+
+    let executor = worker;
+    let (outcome, done) = feed_machine(vmm, now, MachineInput::Parked { executor, epoch });
+    let with_worker = outcome.state();
+    assert_eq!((with_worker.vm_state(), done), (VmState::Paused, vec![]));
+    let (outcome, done) = feed_machine(with_worker, now, lost());
+    assert_eq!((outcome, done), (Outcome::Continue(paused(1)), vec![]));
 }
 
 #[test]

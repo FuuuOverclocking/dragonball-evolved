@@ -6,8 +6,11 @@
  *   /echo    first repeats what is typed on the console, up to a line that says "exit"
  *   /rescan  first removes the second disk and finds it again
  *   /spin    writes to the disk forever instead of rebooting
+ *   /verify  first writes to the disk many times, and checks each time what is read back
  */
+#define _GNU_SOURCE
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -45,6 +48,28 @@ static void echo(void) {
     }
 }
 
+/* Writes and reads past the page cache, so that every round needs the disk. */
+static void verify(void) {
+    enum { ROUNDS = 4000, WORDS = 64 << 10 >> 3 };
+    static uint64_t from[WORDS] __attribute__((aligned(4096)));
+    static uint64_t to[WORDS] __attribute__((aligned(4096)));
+    int fd = open("/verify", O_RDWR | O_DIRECT);
+    printf("init: verifying\n");
+    fflush(stdout);
+    for (uint64_t round = 1; round <= ROUNDS; round++) {
+        off_t offset = round % 16 * sizeof(from);
+        for (uint64_t i = 0; i < WORDS; i++)
+            from[i] = round << 32 | i;
+        ssize_t written = pwrite(fd, from, sizeof(from), offset);
+        ssize_t len = pread(fd, to, sizeof(to), offset);
+        if (written != sizeof(from) || len != sizeof(to) || memcmp(from, to, sizeof(to)) != 0) {
+            printf("init: round %d went wrong\n", (int)round);
+            return;
+        }
+    }
+    printf("init: verified %d rounds\n", ROUNDS);
+}
+
 int main(void) {
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
     int console = open("/dev/console", O_RDWR);
@@ -52,6 +77,8 @@ int main(void) {
     dup2(console, 1);
     if (access("/echo", F_OK) == 0)
         echo();
+    if (access("/verify", F_OK) == 0)
+        verify();
     if (access("/rescan", F_OK) == 0) {
         mount("sysfs", "/sys", "sysfs", 0, 0);
         check_second_disk("at boot");
