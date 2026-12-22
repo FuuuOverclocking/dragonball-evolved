@@ -1,0 +1,288 @@
+use primitive::{Gpa, GpaRange, MsiMessage};
+
+use crate::bar::{Bar, BarIndex};
+use crate::config::{ClassCode, ConfigSpace, DeviceId};
+use crate::msix::{self, Msix, MsixLayout, MsixRegister};
+
+/// A PCI function with a type 0 header: what every such device has in common.
+///
+/// The guest configures it through [`Self::write_config`] and [`Self::write_msix`]. What follows
+/// from the configuration is not reported write by write, but can be asked for at any time:
+/// [`Self::decode_memory`] and [`Self::deliverable_msis`] are functions of the current registers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    config: ConfigSpace,
+    bars: Vec<Bar>,
+    msix: Option<Msix>,
+}
+
+impl Function {
+    /// Creates a function without BARs and interrupts.
+    pub fn new(id: DeviceId, class: ClassCode) -> Self {
+        Self {
+            config: ConfigSpace::new(id, class),
+            bars: Vec::new(),
+            msix: None,
+        }
+    }
+
+    /// Adds a BAR.
+    ///
+    /// # Panics
+    ///
+    /// If its registers are taken.
+    pub fn with_bar(mut self, bar: Bar) -> Self {
+        let taken = self
+            .bars
+            .iter()
+            .fold(0, |taken, bar| taken | bar.registers());
+        assert_eq!(taken & bar.registers(), 0, "BAR registers are taken");
+        self.config.add_bar(bar);
+        self.bars.push(bar);
+        self
+    }
+
+    /// Adds MSI-X interrupts.
+    ///
+    /// # Panics
+    ///
+    /// If the BAR of `layout` was not added before or is too small, or if there is MSI-X already.
+    pub fn with_msix(mut self, layout: MsixLayout) -> Self {
+        assert!(self.msix.is_none(), "a function has MSI-X at most once");
+        let bar = self.bars.iter().find(|bar| bar.index() == layout.bar());
+        let bar = bar.expect("the BAR of the MSI-X table exists");
+        assert!(layout.end() <= bar.size().get(), "the MSI-X table fits");
+
+        let (body, writable) = layout.capability();
+        let capability = self
+            .config
+            .add_capability(msix::CAPABILITY_ID, body, writable);
+        self.msix = Some(Msix::new(layout, capability));
+        self
+    }
+
+    /// Returns the number of MSI-X vectors.
+    pub fn msix_vectors(&self) -> u16 {
+        self.msix
+            .as_ref()
+            .map_or(0, |msix| msix.layout().vectors().get())
+    }
+
+    /// Reads configuration registers. Bytes past the end read as all ones.
+    pub fn read_config(&self, offset: u16, data: &mut [u8]) {
+        self.config.read(offset, data);
+    }
+
+    /// Writes configuration registers on behalf of the guest, which changes only writable bits.
+    pub fn write_config(&mut self, offset: u16, data: &[u8]) {
+        self.config.write(offset, data);
+    }
+
+    /// Returns the BAR and the offset in it at which the function answers for `addr`, if it does.
+    ///
+    /// A BAR counts only while it lies entirely in `window`, the addresses the bridge above passes
+    /// on. That leaves out a BAR which has no address yet, or which the guest is sizing.
+    pub fn decode_memory(&self, window: &GpaRange, addr: Gpa) -> Option<(BarIndex, u64)> {
+        if !self.config.memory_enabled() {
+            return None;
+        }
+        self.bars.iter().find_map(|&bar| {
+            let start = self.config.bar_address(bar);
+            let range = GpaRange::from_start_len(start, bar.size().get())?;
+            (window.contains_range(&range) && range.contains(addr))
+                .then(|| (bar.index(), addr.raw() - start.raw()))
+        })
+    }
+
+    /// Reads the MSI-X structures, if that is what is at `offset` of `bar`. Returns whether it is.
+    ///
+    /// `is_raised` tells whether the function has raised a vector that was not delivered.
+    pub fn read_msix(
+        &self,
+        bar: BarIndex,
+        offset: u64,
+        data: &mut [u8],
+        is_raised: impl Fn(u16) -> bool,
+    ) -> bool {
+        let Some(msix) = &self.msix else {
+            return false;
+        };
+        match msix.decode(bar, offset) {
+            Some(MsixRegister::Table(offset)) => msix.read_table(offset, data),
+            Some(MsixRegister::Pending(offset)) => msix.read_pending(offset, data, is_raised),
+            None => return false,
+        }
+        true
+    }
+
+    /// Writes the MSI-X table, if that is what is at `offset` of `bar`. Returns whether the write
+    /// was for the MSI-X structures; the pending bits ignore it.
+    pub fn write_msix(&mut self, bar: BarIndex, offset: u64, data: &[u8]) -> bool {
+        let Some(msix) = &mut self.msix else {
+            return false;
+        };
+        match msix.decode(bar, offset) {
+            Some(MsixRegister::Table(offset)) => msix.write_table(offset, data),
+            Some(MsixRegister::Pending(_)) => {}
+            None => return false,
+        }
+        true
+    }
+
+    /// Returns the vectors the function may send right now, with their messages.
+    ///
+    /// An MSI is a memory write, so without bus mastering there are none.
+    pub fn deliverable_msis(&self) -> impl Iterator<Item = (u16, MsiMessage)> {
+        self.msix
+            .iter()
+            .filter(|_| self.config.bus_master())
+            .flat_map(|msix| msix.unmasked(self.config.get_u16(msix.control_offset())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use primitive::{GpaRange, MsiMessage, Pow2};
+
+    use super::Function;
+    use crate::bar::{Bar, BarIndex, BarWidth};
+    use crate::config::{ClassCode, DeviceId};
+    use crate::msix::MsixLayout;
+
+    const COMMAND: u16 = 0x04;
+    const BAR0: u16 = 0x10;
+
+    fn index(raw: u8) -> BarIndex {
+        BarIndex::new(raw).unwrap()
+    }
+
+    fn plain() -> Function {
+        let id = DeviceId {
+            vendor: 0x1234,
+            device: 0x5678,
+        };
+        let class = ClassCode {
+            base: 0x01,
+            sub: 0x02,
+            interface: 0x03,
+        };
+        Function::new(id, class)
+    }
+
+    fn with_bar(width: BarWidth, size: u64) -> Function {
+        plain().with_bar(Bar::new(index(0), width, Pow2::new(size).unwrap()).unwrap())
+    }
+
+    fn read_u32(function: &Function, offset: u16) -> u32 {
+        let mut data = [0; 4];
+        function.read_config(offset, &mut data);
+        u32::from_le_bytes(data)
+    }
+
+    fn window() -> GpaRange {
+        GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap()
+    }
+
+    #[test]
+    fn the_header_identifies_the_function_and_resists_writes() {
+        let mut function = plain();
+        function.write_config(0, &[0xff; 16]);
+        assert_eq!(read_u32(&function, 0x00), 0x5678_1234);
+        assert_eq!(read_u32(&function, 0x04), 0x0000_0006);
+        assert_eq!(read_u32(&function, 0x08), 0x0102_0300);
+    }
+
+    #[test]
+    fn writing_all_ones_to_a_bar_reveals_its_size() {
+        let mut function = with_bar(BarWidth::Bits32, 0x4000);
+        function.write_config(BAR0, &[0xff; 4]);
+        assert_eq!(read_u32(&function, BAR0), 0xffff_c000);
+
+        let mut function = with_bar(BarWidth::Bits64, 0x2_0000_0000);
+        function.write_config(BAR0, &[0xff; 4]);
+        function.write_config(BAR0 + 4, &[0xff; 4]);
+        assert_eq!(read_u32(&function, BAR0), 0x0000_0004);
+        assert_eq!(read_u32(&function, BAR0 + 4), 0xffff_fffe);
+        // The next BAR does not exist.
+        function.write_config(BAR0 + 8, &[0xff; 4]);
+        assert_eq!(read_u32(&function, BAR0 + 8), 0);
+    }
+
+    #[test]
+    fn a_bar_answers_only_when_enabled_and_inside_the_window() {
+        let mut function = with_bar(BarWidth::Bits64, 0x4000);
+        let decode =
+            |function: &Function, addr: u64| function.decode_memory(&window(), addr.into());
+
+        function.write_config(BAR0, &0xc000_8000_u32.to_le_bytes());
+        assert_eq!(decode(&function, 0xc000_8010), None);
+        function.write_config(COMMAND, &[0b10]);
+        assert_eq!(decode(&function, 0xc000_7fff), None);
+        assert_eq!(decode(&function, 0xc000_8010), Some((index(0), 0x10)));
+        assert_eq!(decode(&function, 0xc000_bfff), Some((index(0), 0x3fff)));
+        assert_eq!(decode(&function, 0xc000_c000), None);
+
+        // Halfway through a move, or being sized, the address is outside.
+        function.write_config(BAR0 + 4, &[1]);
+        assert_eq!(decode(&function, 0x1_c000_8010), None);
+        function.write_config(BAR0, &[0xff; 8]);
+        assert_eq!(decode(&function, u64::MAX), None);
+    }
+
+    #[test]
+    fn msix_is_the_first_capability() {
+        let function = with_msix();
+        assert_eq!(read_u32(&function, 0x04) >> 16, 1 << 4);
+        assert_eq!(read_u32(&function, 0x34), 0x40);
+        assert_eq!(read_u32(&function, 0x40), 0x0001_0011);
+        assert_eq!(read_u32(&function, 0x44), 0x1000);
+        assert_eq!(read_u32(&function, 0x48), 0x1800);
+    }
+
+    fn with_msix() -> Function {
+        let vectors = NonZeroU16::new(2).unwrap();
+        with_bar(BarWidth::Bits32, 0x2000)
+            .with_msix(MsixLayout::new(vectors, index(0), 0x1000, 0x1800).unwrap())
+    }
+
+    #[test]
+    fn a_vector_is_deliverable_only_if_nothing_holds_it_back() {
+        let mut function = with_msix();
+        let mut entry = [0; 16];
+        entry[0..8].copy_from_slice(&0xfee0_1000_u64.to_le_bytes());
+        entry[8..12].copy_from_slice(&0x41_u32.to_le_bytes());
+        assert!(function.write_msix(index(0), 0x1010, &entry));
+
+        let sent = |function: &Function| function.deliverable_msis().collect::<Vec<_>>();
+        let message = MsiMessage {
+            address: 0xfee0_1000,
+            data: 0x41,
+        };
+        assert_eq!(sent(&function), []);
+        function.write_config(COMMAND, &[0b100]);
+        assert_eq!(sent(&function), []);
+        function.write_config(0x43, &[0x80]);
+        // The other vector is masked from the start.
+        assert_eq!(sent(&function), [(1, message)]);
+
+        function.write_config(0x43, &[0xc0]);
+        assert_eq!(sent(&function), []);
+        function.write_config(0x43, &[0x80]);
+        assert!(function.write_msix(index(0), 0x101c, &[1]));
+        assert_eq!(sent(&function), []);
+    }
+
+    #[test]
+    fn msix_leaves_the_rest_of_its_bar_to_the_device() {
+        let mut function = with_msix();
+        assert!(!function.write_msix(index(0), 0xfff, &[0]));
+        assert!(!function.read_msix(index(0), 0x1020, &mut [0], |_| true));
+        assert!(function.write_msix(index(0), 0x1800, &[0xff]));
+
+        let mut pending = [0; 8];
+        assert!(function.read_msix(index(0), 0x1800, &mut pending, |vector| vector == 1));
+        assert_eq!(pending, [0b10, 0, 0, 0, 0, 0, 0, 0]);
+    }
+}

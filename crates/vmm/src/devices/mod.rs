@@ -1,4 +1,5 @@
 pub(crate) mod i8042;
+mod msi_routes;
 pub(crate) mod pci;
 pub(crate) mod serial;
 

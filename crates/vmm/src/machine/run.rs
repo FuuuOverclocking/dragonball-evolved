@@ -158,7 +158,8 @@ impl RunningMachine {
             },
             VcpuReport::SlowExit(slow) => {
                 let start = Instant::now();
-                let outcome = dispatch::handle_slow_access(&mut self.devices, &slow.access);
+                let outcome =
+                    dispatch::handle_slow_access(&mut self.devices, &self.vm, &slow.access);
                 self.slow_exits.handled(outcome.class, start.elapsed());
                 MachineInput::SlowExit {
                     stop: outcome.stop,

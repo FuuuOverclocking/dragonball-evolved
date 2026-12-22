@@ -26,7 +26,7 @@ guest 可以改 BAR, `MSE`, 桥窗口, 总线号, MSI-X 表项. 逐个推断每�
 
 - `project` 与 `diff` 是纯函数. "已生效的" 由外壳记录, 只在 ioctl 成功后更新.
 - 只有可能影响投影的写才重新计算, 普通寄存器读写不走这条路.
-- 这会替换 `pci.md` §2-§3 中 `PciConfigEffect` 与 `MsixVectorTransition` 的大部分内容, 在步骤 2 中一并修订.
+- 步骤 2 已按此实现中断部分, 见 `pci.md` §3.
 
 ### 2.2 慢路径总是正确的, ioeventfd 只是加速
 
@@ -58,19 +58,20 @@ guest 可以改 BAR, `MSE`, 桥窗口, 总线号, MSI-X 表项. 逐个推断每�
 
 ### 步骤 1: 总线 0 与 ECAM (已完成)
 
-- `primitive`: 增加 `DevFn` 与 `Bdf`. `FunctionPath` 等到有东西需要用它标识时再加 (步骤 2).
+- `primitive`: 增加 `DevFn` 与 `Bdf`. `FunctionPath` 等到有东西需要用它标识时再加 (步骤 4).
 - 新 crate `pci`: ECAM 地址解码, 配置空间与逐寄存器写掩码, 主桥.
 - ACPI: MCFG; DSDT 中的主桥 (`PNP0A08`, `_CRS`) 与 `PNP0C02` 保留区.
 - `memory.rs` 的 32 位空洞按 §2.3 拆成几段登记.
 - **验收**: Linux 日志中出现 ECAM 被接受和 `0000:00:00.0`; ECAM 解码与写掩码有 Kani 证明; 任意偏移与宽度的访问不 panic (性质测试).
 - **结果**: 枚举主桥产生 130 次 ECAM 访问, 与试验中的 112 + 18 一致.
 
-### 步骤 2: BAR 与 MSI-X
+### 步骤 2: BAR 与 MSI-X (已完成)
 
 - `pci`: BAR (含探测大小与 64 位拆写), MSI-X 表与 PBA, 能力链表.
 - `vmm`: §2.1 的投影与求差, GSI 分配, `KVM_SET_GSI_ROUTING`, irqfd 的绑定与解绑. 提交路由时必须带上 PIC 与 IOAPIC 的默认路由, 否则 `ttyS0` 中断会丢.
-- **屏蔽期间的中断**: 解绑 irqfd 后, 中断积在 eventfd 里. 内核源码显示重新绑定时会自动补发, 解绑时会清零计数 (`virt/kvm/eventfd.c`), 所以不需要 `pci.md` §3 中额外的 `KVM_SIGNAL_MSI`, 否则会重复注入. 本步用 KVM 测试确认.
+- **屏蔽期间的中断**: 解绑 irqfd 后, 中断积在 eventfd 里. 内核源码显示重新绑定时会自动补发, 解绑时会清零计数 (`virt/kvm/eventfd.c`), 所以不需要额外的 `KVM_SIGNAL_MSI`, 否则会重复注入. KVM 测试已确认.
 - **验收**: 性质测试证明任意写序列后, 逐次求差的结果等于从头投影的结果, 且撤销先于建立; KVM 测试覆盖屏蔽, 解除屏蔽与补发.
+- **结果**: 验收项都已通过. 还没有设备使用它们, 真实 guest 的验证在步骤 3. 总线 0 上的设备号已足以标识 function, `FunctionPath` 推迟到步骤 4.
 
 ### 步骤 3: virtio-blk (本步最大, 分三次提交)
 

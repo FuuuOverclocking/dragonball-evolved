@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
-use primitive::{Bdf, DevFn};
+use primitive::{Bdf, DevFn, Gpa, GpaRange};
 
-use crate::config::{ClassCode, ConfigSpace, DeviceId};
+use crate::bar::BarIndex;
+use crate::config::{ClassCode, DeviceId};
+use crate::function::Function;
 
 /// The host bridge QEMU gives its generic PCI Express machines (`docs/specs/pci-ids.rst`). Guests
 /// need no driver for it.
@@ -17,25 +19,66 @@ const HOST_BRIDGE_CLASS: ClassCode = ClassCode {
     interface: 0x00,
 };
 
+/// Every device number on the bus is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("no free device number on the PCI bus")]
+pub struct BusFullError;
+
 /// Bus 0 and the functions on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootBus {
-    functions: BTreeMap<DevFn, ConfigSpace>,
+    functions: BTreeMap<DevFn, Function>,
 }
 
 impl RootBus {
     /// Creates a bus with nothing but the host bridge at `00.0`.
     pub fn new() -> Self {
-        let host_bridge = ConfigSpace::endpoint(HOST_BRIDGE_ID, HOST_BRIDGE_CLASS);
+        let host_bridge = Function::new(HOST_BRIDGE_ID, HOST_BRIDGE_CLASS);
         Self {
             functions: BTreeMap::from([(DevFn::from_raw(0), host_bridge)]),
         }
     }
 
+    /// Puts `function` at the first free device number and returns where that is.
+    pub fn add(&mut self, function: Function) -> Result<DevFn, BusFullError> {
+        let devfn = (0..32)
+            .filter_map(|device| DevFn::new(device, 0))
+            .find(|devfn| !self.functions.contains_key(devfn))
+            .ok_or(BusFullError)?;
+        self.functions.insert(devfn, function);
+        Ok(devfn)
+    }
+
+    /// Returns all functions on the bus.
+    pub fn functions(&self) -> impl Iterator<Item = (DevFn, &Function)> {
+        self.functions
+            .iter()
+            .map(|(&devfn, function)| (devfn, function))
+    }
+
+    pub fn function(&self, devfn: DevFn) -> Option<&Function> {
+        self.functions.get(&devfn)
+    }
+
+    pub fn function_mut(&mut self, devfn: DevFn) -> Option<&mut Function> {
+        self.functions.get_mut(&devfn)
+    }
+
+    /// Returns the function that answers for `addr`, and the BAR and offset it does so at.
+    ///
+    /// `window` has the addresses that reach the bus. If the guest has functions overlap, the one
+    /// with the lowest number answers.
+    pub fn decode_memory(&self, window: &GpaRange, addr: Gpa) -> Option<(DevFn, BarIndex, u64)> {
+        self.functions().find_map(|(devfn, function)| {
+            let (bar, offset) = function.decode_memory(window, addr)?;
+            Some((devfn, bar, offset))
+        })
+    }
+
     /// Reads configuration registers of the function at `bdf`; without one, all ones.
     pub fn read_config(&self, bdf: Bdf, offset: u16, data: &mut [u8]) {
         match self.functions.get(&bdf.devfn) {
-            Some(function) if bdf.bus == 0 => function.read(offset, data),
+            Some(function) if bdf.bus == 0 => function.read_config(offset, data),
             _ => data.fill(0xff),
         }
     }
@@ -45,7 +88,7 @@ impl RootBus {
         if bdf.bus == 0
             && let Some(function) = self.functions.get_mut(&bdf.devfn)
         {
-            function.write(offset, data);
+            function.write_config(offset, data);
         }
     }
 }

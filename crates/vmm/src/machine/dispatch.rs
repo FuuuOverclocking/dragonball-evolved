@@ -4,6 +4,7 @@ use primitive::PioPort;
 
 use crate::devices::i8042::{self, I8042_COMMAND_PORT, I8042_DATA_PORT};
 use crate::devices::{Devices, serial};
+use crate::kvm::KvmVm;
 use crate::lifecycle::{GuestExitEvent, StopCause};
 use crate::machine::slow_exit_stats::SlowExitClass;
 use crate::vcpu::SlowAccess;
@@ -48,7 +49,11 @@ pub(crate) struct SlowOutcome {
 }
 
 /// Dispatches a single slow-path PIO or MMIO exit to concrete `vmm-main` devices.
-pub(crate) fn handle_slow_access(devices: &mut Devices, access: &SlowAccess) -> SlowOutcome {
+pub(crate) fn handle_slow_access(
+    devices: &mut Devices,
+    vm: &KvmVm,
+    access: &SlowAccess,
+) -> SlowOutcome {
     match access {
         SlowAccess::PioWrite { port, data } => {
             let mut stop = None;
@@ -91,12 +96,13 @@ pub(crate) fn handle_slow_access(devices: &mut Devices, access: &SlowAccess) -> 
         }
         SlowAccess::MmioRead { addr, len } => {
             let mut reply = vec![0xff; *len];
-            let class = match devices.pci.decode_config(*addr) {
-                Some((bdf, offset)) => {
-                    devices.pci.read_config(bdf, offset, &mut reply);
-                    SlowExitClass::Ecam
-                }
-                None => SlowExitClass::UnclaimedMmio,
+            let class = if let Some((bdf, offset)) = devices.pci.decode_config(*addr) {
+                devices.pci.read_config(bdf, offset, &mut reply);
+                SlowExitClass::Ecam
+            } else if devices.pci.read_memory(*addr, &mut reply) {
+                SlowExitClass::PciBar
+            } else {
+                SlowExitClass::UnclaimedMmio
             };
             SlowOutcome {
                 class,
@@ -105,12 +111,13 @@ pub(crate) fn handle_slow_access(devices: &mut Devices, access: &SlowAccess) -> 
             }
         }
         SlowAccess::MmioWrite { addr, data } => {
-            let class = match devices.pci.decode_config(*addr) {
-                Some((bdf, offset)) => {
-                    devices.pci.write_config(bdf, offset, data);
-                    SlowExitClass::Ecam
-                }
-                None => SlowExitClass::UnclaimedMmio,
+            let class = if let Some((bdf, offset)) = devices.pci.decode_config(*addr) {
+                devices.pci.write_config(vm, bdf, offset, data);
+                SlowExitClass::Ecam
+            } else if devices.pci.write_memory(vm, *addr, data) {
+                SlowExitClass::PciBar
+            } else {
+                SlowExitClass::UnclaimedMmio
             };
             SlowOutcome {
                 class,
@@ -124,7 +131,7 @@ pub(crate) fn handle_slow_access(devices: &mut Devices, access: &SlowAccess) -> 
 #[cfg(test)]
 mod tests {
     use pci::Ecam;
-    use primitive::PioPort;
+    use primitive::{GpaRange, PioPort};
     use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
     use super::{PioRoute, SlowOutcome, handle_slow_access, route_pio};
@@ -132,18 +139,24 @@ mod tests {
     use crate::devices::pci::PciHost;
     use crate::devices::serial::SerialPort;
     use crate::devices::serial::testing::CaptureConsole;
+    use crate::kvm::{KvmContext, KvmVm};
     use crate::lifecycle::{GuestExitEvent, StopCause};
     use crate::machine::slow_exit_stats::SlowExitClass;
     use crate::vcpu::SlowAccess;
 
-    fn test_devices() -> (Devices, CaptureConsole) {
+    fn test_devices() -> (Devices, KvmVm, CaptureConsole) {
         let irq = EventFd::new(EFD_NONBLOCK).unwrap();
         let console = CaptureConsole::default();
         let devices = Devices {
             serial: SerialPort::new(irq, Box::new(console.clone())),
-            pci: PciHost::new(Ecam::new(0xe000_0000.into(), 0).unwrap()),
+            pci: PciHost::new(
+                Ecam::new(0xe000_0000.into(), 0).unwrap(),
+                GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap(),
+            ),
         };
-        (devices, console)
+        let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
+        let vm = KvmVm::create(&ctx).unwrap().create_irqchip().unwrap();
+        (devices, vm, console)
     }
 
     #[test]
@@ -160,9 +173,10 @@ mod tests {
 
     #[test]
     fn com1_write_is_captured_and_lsr_read_succeeds() {
-        let (mut devices, console) = test_devices();
+        let (mut devices, vm, console) = test_devices();
         let out = handle_slow_access(
             &mut devices,
+            &vm,
             &SlowAccess::PioWrite {
                 port: PioPort::new(0x3f8),
                 data: b"ok".to_vec(),
@@ -180,6 +194,7 @@ mod tests {
 
         let lsr = handle_slow_access(
             &mut devices,
+            &vm,
             &SlowAccess::PioRead {
                 port: PioPort::new(0x3fd),
                 len: 1,
@@ -192,9 +207,10 @@ mod tests {
 
     #[test]
     fn i8042_reset_yields_guest_reset_and_unclaimed_reads_ff() {
-        let (mut devices, _console) = test_devices();
+        let (mut devices, vm, _console) = test_devices();
         let reset = handle_slow_access(
             &mut devices,
+            &vm,
             &SlowAccess::PioWrite {
                 port: PioPort::new(0x64),
                 data: vec![0xfe],
@@ -211,6 +227,7 @@ mod tests {
 
         let status = handle_slow_access(
             &mut devices,
+            &vm,
             &SlowAccess::PioRead {
                 port: PioPort::new(0x64),
                 len: 1,
@@ -220,6 +237,7 @@ mod tests {
 
         let unclaimed_pio = handle_slow_access(
             &mut devices,
+            &vm,
             &SlowAccess::PioRead {
                 port: PioPort::new(0x80),
                 len: 2,
@@ -231,6 +249,7 @@ mod tests {
 
         let unclaimed_mmio = handle_slow_access(
             &mut devices,
+            &vm,
             &SlowAccess::MmioRead {
                 addr: 0xd000_0000.into(),
                 len: 4,
@@ -243,9 +262,10 @@ mod tests {
 
     #[test]
     fn ecam_accesses_reach_configuration_space() {
-        let (mut devices, _console) = test_devices();
+        let (mut devices, vm, _console) = test_devices();
         let id = handle_slow_access(
             &mut devices,
+            &vm,
             &SlowAccess::MmioRead {
                 addr: 0xe000_0000.into(),
                 len: 4,
@@ -256,6 +276,7 @@ mod tests {
 
         let past_bus_0 = handle_slow_access(
             &mut devices,
+            &vm,
             &SlowAccess::MmioRead {
                 addr: 0xe010_0000.into(),
                 len: 4,

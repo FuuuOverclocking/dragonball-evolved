@@ -56,7 +56,6 @@ pub enum VirtioLifecycleEffect {
 }
 
 pub struct VirtioMmioEffect {
-    pub msix_transitions: Vec<pci::MsixVectorTransition>,
     pub lifecycle: Option<VirtioLifecycleEffect>,
     pub notify_queue: Option<QueueIndex>,
     pub queue_vector_changed: Option<(QueueIndex, MsiVector)>,

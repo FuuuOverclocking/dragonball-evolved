@@ -170,7 +170,7 @@ pub(crate) fn build_pvh_machine(
     vm.register_irqfd(&irq_evt, COM1_GSI)?;
     let devices = Devices {
         serial: SerialPort::new(irq_evt, console),
-        pci: PciHost::new(pci.ecam),
+        pci: PciHost::new(pci.ecam, pci.mmio32),
     };
 
     Ok(Machine {

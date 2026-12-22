@@ -16,6 +16,7 @@ pub(crate) enum SlowExitClass {
     I8042,
     /// PCI configuration space.
     Ecam,
+    PciBar,
     UnclaimedPio,
     UnclaimedMmio,
 }

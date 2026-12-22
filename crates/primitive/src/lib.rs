@@ -28,7 +28,7 @@ pub use crate::address::Address;
 pub use crate::gpa::Gpa;
 pub use crate::id::{BackingId, MemslotId, RegionId, VcpuId};
 pub use crate::id_ledger::{Id, IdLedger, IdLedgerError};
-pub use crate::irq::Gsi;
+pub use crate::irq::{Gsi, MsiMessage};
 pub use crate::pci::{Bdf, DevFn};
 pub use crate::pio::PioPort;
 pub use crate::pow2::{InvalidPow2Error, Pow2};

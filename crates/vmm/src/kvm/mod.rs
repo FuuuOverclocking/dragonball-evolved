@@ -22,4 +22,4 @@ pub(crate) use self::vcpu::tests::setup_real_mode_vcpu;
 pub(crate) use self::vcpu::{KvmVcpu, VcpuExit};
 #[cfg(test)]
 pub(crate) use self::vm::NoIrqchip;
-pub(crate) use self::vm::{KvmVm, MemslotFlags};
+pub(crate) use self::vm::{FIRST_MSI_GSI, KvmVm, LAST_MSI_GSI, MemslotFlags};

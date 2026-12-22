@@ -25,7 +25,7 @@
 | `logger-backend` | 已有 | 日志后端与 crash handler | `api` (无 feature) | `rustix`, `libc` |
 | `primitive` | 已有 | 强类型硬件坐标/ID (`Gpa`, `PioPort`, `Gsi`, `MsiMessage`, `Bdf`, `MemslotId`, `VcpuId`, `DeviceId` 等) 与可重放的不可变区间/ID 账本 | - | `serde`, `thiserror` |
 | `acpi` | 规划, 暂留在 `vmm::arch::x86_64::acpi`, 有第二个使用者时再拆 | 由纯拓扑描述生成 RSDP, XSDT, FACP, MADT, MCFG 与 DSDT AML 字节 | `primitive` | `acpi_tables` (仅 `aml`), `thiserror` |
-| `pci` | 已有 (ECAM, 配置空间, 总线 0) | 配置空间, BAR 编址与有效地址投影, ECAM 解码, MSI-X 表/PBA 纯状态机 (后续被 virtio-pci, vfio-pci 共用) | `primitive` | `serde`, `thiserror` |
+| `pci` | 已有 (ECAM, 配置空间, BAR, MSI-X, 总线 0) | 配置空间, BAR 编址与有效地址投影, ECAM 解码, MSI-X 表/PBA 纯状态机 (后续被 virtio-pci, vfio-pci 共用) | `primitive` | `serde`, `thiserror` |
 | `memory` | 规划 | 纯数据 `MemoryPlan` 及其 diff; 宿主 `mmap` 后备与无锁 guest 内存视图 | `primitive`, `api` (可选, 无 feature) | `rustix`, `vm-memory` |
 | `virtio` | 规划 | Virtio 1.4 队列与特性协商, virtio-pci 现代传输层, 基线设备 `blk` / `console` (控制态与 Worker 分离) | `primitive`, `pci`, `memory`, `logger`, `api` (可选, 无 feature) | `virtio-queue`, `vmm-sys-util` (仅 `EventFd`) |
 | `seccomp` | 规划 | 按线程角色 (vmm-main, vCPU, 设备 Worker, API server) 编译并安装 BPF 规则 | - | `rustix` / `libc` |

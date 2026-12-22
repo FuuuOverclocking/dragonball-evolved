@@ -1,19 +1,82 @@
-//! The PCI host bridge: gives the guest access to the functions behind it.
+//! The PCI host bridge: gives the guest access to the functions behind it, and has KVM deliver their
+//! interrupts.
 
-use pci::{Ecam, RootBus};
-use primitive::{Bdf, Gpa};
+use std::collections::BTreeMap;
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
+
+use logger::warn;
+use pci::{BusFullError, Ecam, Function, RootBus};
+use primitive::{Bdf, DevFn, Gpa, GpaRange, Gsi, IdLedger, IdLedgerError, MsiMessage};
+use rustix::event::{self, PollFd, PollFlags, Timespec};
+use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
+
+use crate::devices::msi_routes::MsiRoutes;
+use crate::kvm::{FIRST_MSI_GSI, KvmVm, LAST_MSI_GSI};
+
+/// MSI-X vector of a function on bus 0.
+type Vector = (DevFn, u16);
+
+/// Error returned when a function cannot be added.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AddFunctionError {
+    #[error(transparent)]
+    BusFull(#[from] BusFullError),
+    #[error("allocate a GSI: {0}")]
+    Gsi(#[from] IdLedgerError<Gsi>),
+    #[error("create an interrupt eventfd: {0}")]
+    EventFd(#[from] io::Error),
+}
 
 pub(crate) struct PciHost {
     ecam: Ecam,
+    /// Addresses the bridge passes on to the bus.
+    mmio32: GpaRange,
     bus: RootBus,
+    gsis: IdLedger<Gsi, Vector>,
+    /// A device signals an interrupt here, whether or not the guest accepts it right now.
+    interrupts: BTreeMap<Gsi, EventFd>,
+    routes: MsiRoutes,
 }
 
 impl PciHost {
-    pub(crate) fn new(ecam: Ecam) -> Self {
+    pub(crate) fn new(ecam: Ecam, mmio32: GpaRange) -> Self {
         Self {
             ecam,
+            mmio32,
             bus: RootBus::new(),
+            gsis: IdLedger::new(),
+            interrupts: BTreeMap::new(),
+            routes: MsiRoutes::default(),
         }
+    }
+
+    /// Adds `function` to the bus. Returns where it is, and an eventfd for each MSI-X vector on
+    /// which its device signals interrupts.
+    #[allow(dead_code, reason = "virtio devices will be the first to use it")]
+    pub(crate) fn add_function(
+        &mut self,
+        function: Function,
+    ) -> Result<(DevFn, Vec<EventFd>), AddFunctionError> {
+        let vectors = function.msix_vectors();
+        let mut bus = self.bus.clone();
+        let devfn = bus.add(function)?;
+
+        let mut gsis = self.gsis.clone();
+        let mut signals = Vec::new();
+        let mut interrupts = Vec::new();
+        for vector in (0..vectors).map(|index| (devfn, index)) {
+            let gsi;
+            (gsis, gsi) = gsis.allocate(FIRST_MSI_GSI..=LAST_MSI_GSI, vector)?;
+            let interrupt = EventFd::new(EFD_NONBLOCK)?;
+            signals.push(interrupt.try_clone()?);
+            interrupts.push((gsi, interrupt));
+        }
+
+        self.bus = bus;
+        self.gsis = gsis;
+        self.interrupts.extend(interrupts);
+        Ok((devfn, signals))
     }
 
     /// Returns the configuration register at `addr`, or `None` if `addr` is not in the ECAM window.
@@ -25,7 +88,291 @@ impl PciHost {
         self.bus.read_config(bdf, offset, data);
     }
 
-    pub(crate) fn write_config(&mut self, bdf: Bdf, offset: u16, data: &[u8]) {
+    /// Writes configuration registers. `vm` follows the change by the time this returns.
+    pub(crate) fn write_config(&mut self, vm: &KvmVm, bdf: Bdf, offset: u16, data: &[u8]) {
         self.bus.write_config(bdf, offset, data);
+        self.update_routes(vm);
+    }
+
+    /// Reads from the BAR at `addr`. Returns whether there is one.
+    pub(crate) fn read_memory(&self, addr: Gpa, data: &mut [u8]) -> bool {
+        let Some((devfn, bar, offset)) = self.bus.decode_memory(&self.mmio32, addr) else {
+            return false;
+        };
+        if let Some(function) = self.bus.function(devfn) {
+            function.read_msix(bar, offset, data, |vector| self.is_pending((devfn, vector)));
+        }
+        true
+    }
+
+    /// Writes to the BAR at `addr`. Returns whether there is one. `vm` follows the change by the
+    /// time this returns.
+    pub(crate) fn write_memory(&mut self, vm: &KvmVm, addr: Gpa, data: &[u8]) -> bool {
+        let Some((devfn, bar, offset)) = self.bus.decode_memory(&self.mmio32, addr) else {
+            return false;
+        };
+        if let Some(function) = self.bus.function_mut(devfn)
+            && function.write_msix(bar, offset, data)
+        {
+            self.update_routes(vm);
+        }
+        true
+    }
+
+    /// Whether a device raised `vector` and KVM has not been able to deliver it.
+    fn is_pending(&self, vector: Vector) -> bool {
+        // KVM drains bound eventfds as soon as they are signaled.
+        self.gsis
+            .records()
+            .find(|&(_, &owner)| owner == vector)
+            .is_some_and(|(gsi, _)| {
+                !self.routes.bound.contains(&gsi) && is_signaled(&self.interrupts[&gsi])
+            })
+    }
+
+    /// Returns the MSIs that KVM should send right now.
+    fn wanted_msis(&self) -> BTreeMap<Gsi, MsiMessage> {
+        let deliverable: BTreeMap<Vector, MsiMessage> = self
+            .bus
+            .functions()
+            .flat_map(|(devfn, function)| {
+                let msis = function.deliverable_msis();
+                msis.map(move |(index, message)| ((devfn, index), message))
+            })
+            .collect();
+        self.gsis
+            .records()
+            .filter_map(|(gsi, vector)| Some((gsi, *deliverable.get(vector)?)))
+            .collect()
+    }
+
+    /// Has KVM send the MSIs it should.
+    ///
+    /// `routes` records only what KVM accepted. A step that fails costs the device interrupts, but
+    /// the guest runs on, and the next write by the guest tries the step again.
+    fn update_routes(&mut self, vm: &KvmVm) {
+        let plan = self.routes.plan(&self.wanted_msis());
+        for gsi in plan.unbind {
+            match vm.unregister_irqfd(&self.interrupts[&gsi], gsi) {
+                Ok(()) => {
+                    self.routes.bound.remove(&gsi);
+                }
+                Err(error) => warn!("Failed to mask {gsi:?}: {error}"),
+            }
+        }
+        if let Some(messages) = plan.set_messages {
+            if let Err(error) = vm.set_msi_routes(&messages) {
+                warn!("Failed to route MSIs: {error}");
+                return;
+            }
+            self.routes.messages = messages;
+        }
+        for gsi in plan.bind {
+            match vm.register_irqfd(&self.interrupts[&gsi], gsi) {
+                Ok(()) => {
+                    self.routes.bound.insert(gsi);
+                }
+                Err(error) => warn!("Failed to unmask {gsi:?}: {error}"),
+            }
+        }
+    }
+}
+
+/// Returns whether the counter of `eventfd` is not zero, without changing it.
+fn is_signaled(eventfd: &EventFd) -> bool {
+    // SAFETY: `eventfd` keeps the descriptor open for as long as it is borrowed.
+    let fd = unsafe { BorrowedFd::borrow_raw(eventfd.as_raw_fd()) };
+    let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+    event::poll(&mut fds, Some(&Timespec::default())).is_ok_and(|ready| ready > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use pci::{Bar, BarIndex, BarWidth, ClassCode, DeviceId, Ecam, Function, MsixLayout};
+    use primitive::{Bdf, DevFn, GpaRange, Pow2, VcpuId};
+    use vmm_sys_util::eventfd::EventFd;
+
+    use super::PciHost;
+    use crate::kvm::{KvmContext, KvmVcpu, KvmVm};
+
+    const BAR: u64 = 0xc010_0000;
+    const PENDING: u64 = 0x800;
+    /// Enables the local APIC, which ignores interrupts otherwise.
+    const APIC_SPURIOUS: usize = 0xf0;
+    /// Interrupts the local APIC has accepted, 32 vectors in every 16 bytes.
+    const APIC_REQUESTS: usize = 0x200;
+
+    /// A VM with a function that has two vectors. Its vCPU never runs, so interrupts stay in the
+    /// local APIC, where the test finds them.
+    struct Fixture {
+        vm: KvmVm,
+        vcpu: KvmVcpu,
+        host: PciHost,
+        devfn: DevFn,
+        signals: Vec<EventFd>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
+            let vm = KvmVm::create(&ctx).unwrap().create_irqchip().unwrap();
+            let vcpu = vm.create_vcpu(VcpuId::new(0)).unwrap();
+            let mut lapic = vcpu.lapic().unwrap();
+            lapic.regs[APIC_SPURIOUS + 1] |= 1;
+            vcpu.set_lapic(&lapic).unwrap();
+
+            let id = DeviceId {
+                vendor: 0x1234,
+                device: 0x5678,
+            };
+            let class = ClassCode {
+                base: 0xff,
+                sub: 0,
+                interface: 0,
+            };
+            let index = BarIndex::new(0).unwrap();
+            let bar = Bar::new(index, BarWidth::Bits32, Pow2::new(0x1000).unwrap()).unwrap();
+            let vectors = NonZeroU16::new(2).unwrap();
+            let layout = MsixLayout::new(vectors, index, 0, PENDING as u32).unwrap();
+            let function = Function::new(id, class).with_bar(bar).with_msix(layout);
+
+            let ecam = Ecam::new(0xe000_0000.into(), 0).unwrap();
+            let mmio32 = GpaRange::new(0xc000_0000.into(), 0xdfff_ffff.into()).unwrap();
+            let mut host = PciHost::new(ecam, mmio32);
+            let (devfn, signals) = host.add_function(function).unwrap();
+            let mut fixture = Self {
+                vm,
+                vcpu,
+                host,
+                devfn,
+                signals,
+            };
+            fixture.write_config(0x10, &(BAR as u32).to_le_bytes());
+            fixture.write_config(0x04, &[0b110]);
+            fixture.write_config(0x43, &[0x80]);
+            fixture
+        }
+
+        fn write_config(&mut self, offset: u16, data: &[u8]) {
+            let bdf = Bdf {
+                bus: 0,
+                devfn: self.devfn,
+            };
+            self.host.write_config(&self.vm, bdf, offset, data);
+        }
+
+        fn write_memory(&mut self, offset: u64, data: u32) {
+            let addr = (BAR + offset).into();
+            assert!(self.host.write_memory(&self.vm, addr, &data.to_le_bytes()));
+        }
+
+        /// Has `vector` interrupt the vCPU with `cpu_vector`, but leaves the mask alone.
+        fn set_message(&mut self, vector: u64, cpu_vector: u8) {
+            self.write_memory(vector * 16, 0xfee0_0000);
+            self.write_memory(vector * 16 + 8, cpu_vector.into());
+        }
+
+        fn set_masked(&mut self, vector: u64, masked: bool) {
+            self.write_memory(vector * 16 + 12, masked.into());
+        }
+
+        fn pending(&self) -> u8 {
+            let mut data = [0; 8];
+            assert!(self.host.read_memory((BAR + PENDING).into(), &mut data));
+            data[0]
+        }
+
+        /// Takes the interrupt `cpu_vector` out of the local APIC, if it is there.
+        fn take(&self, cpu_vector: u8) -> bool {
+            let byte = APIC_REQUESTS
+                + usize::from(cpu_vector / 32) * 16
+                + usize::from(cpu_vector % 32 / 8);
+            let bit = 1 << (cpu_vector % 8);
+            let mut lapic = self.vcpu.lapic().unwrap();
+            let there = lapic.regs[byte] as u8 & bit != 0;
+            lapic.regs[byte] = (lapic.regs[byte] as u8 & !bit) as _;
+            self.vcpu.set_lapic(&lapic).unwrap();
+            there
+        }
+
+        /// Like [`Self::take`], but gives KVM time to inject from its work queue.
+        fn wait_and_take(&self, cpu_vector: u8) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if self.take(cpu_vector) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            false
+        }
+    }
+
+    /// Long enough for KVM to inject an interrupt from its work queue that must not come.
+    const QUIET: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn an_unmasked_vector_reaches_the_vcpu() {
+        let mut fixture = Fixture::new();
+        fixture.set_message(0, 0x41);
+        fixture.set_message(1, 0x52);
+        fixture.set_masked(0, false);
+        fixture.set_masked(1, false);
+
+        fixture.signals[1].write(1).unwrap();
+        assert!(fixture.wait_and_take(0x52));
+        assert!(!fixture.take(0x41));
+        assert_eq!(fixture.pending(), 0);
+
+        // An unmasked vector may also be redirected.
+        fixture.set_message(1, 0x63);
+        fixture.signals[1].write(1).unwrap();
+        assert!(fixture.wait_and_take(0x63));
+        assert!(!fixture.take(0x52));
+    }
+
+    #[test]
+    fn a_masked_vector_is_pending_until_it_is_delivered_once() {
+        let mut fixture = Fixture::new();
+        fixture.set_message(0, 0x41);
+        for _ in 0..3 {
+            fixture.signals[0].write(1).unwrap();
+        }
+        thread::sleep(QUIET);
+        assert!(!fixture.take(0x41));
+        assert_eq!(fixture.pending(), 0b01);
+
+        fixture.set_masked(0, false);
+        assert!(fixture.wait_and_take(0x41));
+        assert_eq!(fixture.pending(), 0);
+
+        // It was delivered, so masking and unmasking must not bring it back.
+        fixture.set_masked(0, true);
+        assert_eq!(fixture.pending(), 0);
+        fixture.set_masked(0, false);
+        thread::sleep(QUIET);
+        assert!(!fixture.take(0x41));
+    }
+
+    #[test]
+    fn the_function_mask_and_bus_mastering_hold_interrupts_back() {
+        let mut fixture = Fixture::new();
+        fixture.set_message(0, 0x41);
+        fixture.set_masked(0, false);
+
+        for (hold, release) in [((0x43, 0xc0), (0x43, 0x80)), ((0x04, 0b010), (0x04, 0b110))] {
+            fixture.write_config(hold.0, &[hold.1]);
+            fixture.signals[0].write(1).unwrap();
+            thread::sleep(QUIET);
+            assert!(!fixture.take(0x41));
+            assert_eq!(fixture.pending(), 0b01);
+
+            fixture.write_config(release.0, &[release.1]);
+            assert!(fixture.wait_and_take(0x41));
+        }
     }
 }

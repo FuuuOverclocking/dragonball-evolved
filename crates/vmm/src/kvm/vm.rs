@@ -1,18 +1,36 @@
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use kvm_bindings::{
-    KVM_CAP_DISABLE_QUIRKS2, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_PIT_SPEAKER_DUMMY,
-    KVM_X86_QUIRK_SLOT_ZAP_ALL, kvm_enable_cap, kvm_pit_config, kvm_userspace_memory_region,
+    KVM_CAP_DISABLE_QUIRKS2, KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_IRQCHIP_IOAPIC,
+    KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
+    KVM_PIT_SPEAKER_DUMMY, KVM_X86_QUIRK_SLOT_ZAP_ALL, KvmIrqRouting, kvm_enable_cap,
+    kvm_irq_routing_entry, kvm_pit_config, kvm_userspace_memory_region,
 };
 use kvm_ioctls::VmFd;
-use primitive::{Gpa, GpaRange, Gsi, MemslotId, VcpuId};
+use primitive::{Gpa, GpaRange, Gsi, MemslotId, MsiMessage, VcpuId};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::arch::x86_64::layout::{KVM_IDENTITY_MAP_START, KVM_TSS_START};
 use crate::kvm::context::KvmContext;
 use crate::kvm::error::{KvmError, KvmOp, kvm_op};
 use crate::kvm::vcpu::KvmVcpu;
+
+/// Pins of the in-kernel IOAPIC, which GSIs `0..IOAPIC_PINS` are wired to.
+const IOAPIC_PINS: u32 = 24;
+
+/// Pins of the two cascaded in-kernel PICs, which share the lowest GSIs with the IOAPIC.
+const PIC_PINS: u32 = 16;
+
+/// Pins of one PIC.
+const PIC_CHIP_PINS: u32 = 8;
+
+/// First GSI that no interrupt controller pin uses, and so is free for MSIs.
+pub(crate) const FIRST_MSI_GSI: Gsi = Gsi::new(IOAPIC_PINS);
+
+/// Last GSI that KVM can route (`KVM_MAX_IRQ_ROUTES` is 4096).
+pub(crate) const LAST_MSI_GSI: Gsi = Gsi::new(4095);
 
 /// Typestate: the VM exists (identity map and TSS set) but no device is registered on the KVM
 /// io bus yet.
@@ -143,6 +161,68 @@ impl KvmVm<IrqchipReady> {
             .register_irqfd(evt, gsi.raw())
             .map_err(kvm_op(KvmOp::RegisterIrqfd))
     }
+
+    /// Undoes [`Self::register_irqfd`]. Every signal before that has been injected when this
+    /// returns, and the counter of `evt` is zero; later signals add to it.
+    pub(crate) fn unregister_irqfd(&self, evt: &EventFd, gsi: Gsi) -> Result<(), KvmError> {
+        self.fd
+            .unregister_irqfd(evt, gsi.raw())
+            .map_err(kvm_op(KvmOp::UnregisterIrqfd))
+    }
+
+    /// Has each GSI in `messages` send its MSI, and no other GSI from [`FIRST_MSI_GSI`] on send
+    /// any. The GSIs below stay wired to the interrupt controllers.
+    pub(crate) fn set_msi_routes(
+        &self,
+        messages: &BTreeMap<Gsi, MsiMessage>,
+    ) -> Result<(), KvmError> {
+        let msis = messages
+            .iter()
+            .map(|(&gsi, &message)| msi_route(gsi, message));
+        let entries: Vec<_> = irqchip_routes().chain(msis).collect();
+        let routing = KvmIrqRouting::from_entries(&entries)
+            .map_err(|_| kvm_ioctls::Error::new(libc::E2BIG))
+            .map_err(kvm_op(KvmOp::SetGsiRouting))?;
+        self.fd
+            .set_gsi_routing(&routing)
+            .map_err(kvm_op(KvmOp::SetGsiRouting))
+    }
+}
+
+/// Returns the routes KVM sets up when it creates the irqchip, which setting any route replaces.
+fn irqchip_routes() -> impl Iterator<Item = kvm_irq_routing_entry> {
+    let route = |gsi, irqchip, pin| {
+        let mut entry = kvm_irq_routing_entry {
+            gsi,
+            type_: KVM_IRQ_ROUTING_IRQCHIP,
+            ..Default::default()
+        };
+        entry.u.irqchip.irqchip = irqchip;
+        entry.u.irqchip.pin = pin;
+        entry
+    };
+    let ioapic = (0..IOAPIC_PINS).map(move |gsi| route(gsi, KVM_IRQCHIP_IOAPIC, gsi));
+    let pic = (0..PIC_PINS).map(move |gsi| {
+        let chip = if gsi < PIC_CHIP_PINS {
+            KVM_IRQCHIP_PIC_MASTER
+        } else {
+            KVM_IRQCHIP_PIC_SLAVE
+        };
+        route(gsi, chip, gsi % PIC_CHIP_PINS)
+    });
+    ioapic.chain(pic)
+}
+
+fn msi_route(gsi: Gsi, message: MsiMessage) -> kvm_irq_routing_entry {
+    let mut entry = kvm_irq_routing_entry {
+        gsi: gsi.raw(),
+        type_: KVM_IRQ_ROUTING_MSI,
+        ..Default::default()
+    };
+    entry.u.msi.address_lo = message.address as u32;
+    entry.u.msi.address_hi = (message.address >> 32) as u32;
+    entry.u.msi.data = message.data;
+    entry
 }
 
 fn to_kvm_memory_region(
@@ -171,13 +251,17 @@ fn to_kvm_memory_region(
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::BTreeMap;
     use std::ptr::{self, NonNull};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    use primitive::{GpaRange, Gsi, MemslotId, VcpuId};
+    use kvm_bindings::{KVM_IRQCHIP_IOAPIC, kvm_irqchip};
+    use primitive::{GpaRange, Gsi, MemslotId, MsiMessage, VcpuId};
     use rustix::mm::{self, MapFlags, ProtFlags};
     use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-    use super::{KvmVm, MemslotFlags};
+    use super::{FIRST_MSI_GSI, KvmVm, MemslotFlags};
     use crate::kvm::context::KvmContext;
 
     pub(crate) struct TestPage {
@@ -268,5 +352,48 @@ pub(super) mod tests {
         let vm = KvmVm::create(&ctx).unwrap().create_irqchip().unwrap();
         let evt = EventFd::new(EFD_NONBLOCK).unwrap();
         vm.register_irqfd(&evt, Gsi::new(4)).unwrap();
+    }
+
+    #[test]
+    fn setting_msi_routes_leaves_the_interrupt_controllers_wired() {
+        /// Enables the local APIC, which ignores interrupts otherwise.
+        const APIC_SPURIOUS: usize = 0xf0;
+        /// Interrupts the local APIC has accepted, 32 vectors in every 16 bytes.
+        const APIC_REQUESTS: usize = 0x200;
+        const PIN: Gsi = Gsi::new(4);
+
+        let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
+        let vm = KvmVm::create(&ctx).unwrap().create_irqchip().unwrap();
+        let vcpu = vm.create_vcpu(VcpuId::new(0)).unwrap();
+        let mut lapic = vcpu.lapic().unwrap();
+        lapic.regs[APIC_SPURIOUS + 1] |= 1;
+        vcpu.set_lapic(&lapic).unwrap();
+
+        let message = MsiMessage {
+            address: 0xfee0_0000,
+            data: 0x41,
+        };
+        vm.set_msi_routes(&BTreeMap::from([(FIRST_MSI_GSI, message)]))
+            .unwrap();
+
+        // Have the IOAPIC send vector 0x34, edge-triggered and unmasked, to local APIC 0.
+        let mut chip = kvm_irqchip {
+            chip_id: KVM_IRQCHIP_IOAPIC,
+            ..Default::default()
+        };
+        vm.fd.get_irqchip(&mut chip).unwrap();
+        // SAFETY: KVM filled in the IOAPIC state, as asked for by `chip_id`.
+        unsafe { chip.chip.ioapic.redirtbl[PIN.raw() as usize].bits = 0x34 };
+        vm.fd.set_irqchip(&chip).unwrap();
+
+        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        vm.register_irqfd(&evt, PIN).unwrap();
+        evt.write(1).unwrap();
+        let requested = || vcpu.lapic().unwrap().regs[APIC_REQUESTS + 0x10 + 2] as u8;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while requested() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(requested(), 1 << 4);
     }
 }

@@ -16,3 +16,10 @@ impl Gsi {
         self.0
     }
 }
+
+/// Memory write that a device sends to interrupt a CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MsiMessage {
+    pub address: u64,
+    pub data: u32,
+}

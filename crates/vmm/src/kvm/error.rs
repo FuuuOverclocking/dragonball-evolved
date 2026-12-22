@@ -22,6 +22,10 @@ pub(crate) enum KvmOp {
     CreatePit2,
     /// KVM_IRQFD
     RegisterIrqfd,
+    /// KVM_IRQFD (deassign)
+    UnregisterIrqfd,
+    /// KVM_SET_GSI_ROUTING
+    SetGsiRouting,
     /// KVM_SET_USER_MEMORY_REGION
     SetUserMemoryRegion,
     /// KVM_ENABLE_CAP
