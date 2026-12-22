@@ -585,8 +585,8 @@ RecvFailed(m) ==
   /\ dev' = [dev EXCEPT ![m] = IF @ = "On" THEN "Failed" ELSE @]
   /\ UNCHANGED <<ctlVars, vcpuVars, waiterVars, reqVars, lendVars, ws, work, bell, memVars>>
 
-\* A Worker is gone. If it was not told to exit, it panicked and took the Core along; only its
-\* device is lost. Its projections went with it.
+\* A Worker is gone. If it was not told to exit, it panicked, and its device is lost, even if
+\* vmm-main has the Core. Its projections went with it.
 RecvWorkerExited(m) ==
   /\ Live
   /\ HeadRep(m, "Exited")
@@ -702,7 +702,7 @@ WorkerFail(m) ==
 
 WorkerPanic(m) ==
   /\ Live
-  /\ ws[m] = "Busy"
+  /\ ws[m] \in {"Idle", "Active", "Busy", "Asleep", "Failed"}
   /\ ws' = [ws EXCEPT ![m] = "Panicked"]
   /\ Report(m, Rep("Exited"))
   /\ UNCHANGED <<cmd, work, bell, workerFrame>>
@@ -781,7 +781,8 @@ WorkerNext(m) == WorkerCommand(m) \/ WorkerServe(m) \/ WorkerDone(m) \/ WorkerWa
 RecvReport(m) ==
   RecvCore(m) \/ RecvFailed(m) \/ RecvWorkerExited(m) \/ RecvRetire(m) \/ RecvRevoked(m)
 
-\* Steps of the protocol itself (threads, vmm-main, timers): no request, no guest choice.
+\* Steps of the protocol itself (threads, vmm-main, waiter timers): no request, no guest
+\* choice, and not the stopping timer, which could always end Stopping.
 ProtocolNext ==
   \/ \E v \in Vcpus :
        \/ DeliverKick(v) \/ Interrupt(v) \/ Reenter(v) \/ ReadTarget(v) \/ Wake(v) \/ HeldExit(v)
@@ -790,9 +791,8 @@ ProtocolNext ==
   \/ \E i \in Retires : RetireClear(i) \/ RetireDone(i)
   \/ Stage2
   \/ \E w \in Waiters : WaiterTimeout(w)
-  \/ StoppingTimeout
 
-Next == Environment \/ GuestNext \/ ProtocolNext \/ Rest
+Next == Environment \/ GuestNext \/ ProtocolNext \/ StoppingTimeout \/ Rest
 
 \* Threads, vmm-main and timers are weakly fair; the guest and the environment are not.
 \* A Worker has at most one of its steps enabled at a time (other than faults).
@@ -834,8 +834,8 @@ C3_ConvergedAtEintr ==
   \A v \in Vcpus : vs[v] \in {"Interrupted", "Parked", "Exited"} => frags[v] = 0
 
 \* C4: entering and staying in Paused, every vCPU is parked in the current epoch with no
-\* in-flight KVM_RUN, userspace I/O completion or slow exit; every Worker is idle or dead, with
-\* nothing in its channels; and no retire is in flight.
+\* in-flight KVM_RUN, userspace I/O completion or slow exit; every Worker is idle, with nothing
+\* in its channels, or dead (vmm-main may not know yet); and no retire is in flight.
 C4_AllParked ==
   vm = "Paused" =>
     \A v \in Vcpus :
@@ -846,8 +846,9 @@ C4_AllReturned ==
   vm = "Paused" =>
     /\ \A m \in Workers :
          /\ ws[m] \in {"Idle", "Panicked"}
-         /\ held[m] # "None" /\ (ws[m] = "Panicked" => held[m] = "Lost")
-         /\ rep[m] = <<>> /\ (ws[m] = "Idle" => cmd[m] = <<>>)
+         /\ held[m] # "None"
+         /\ IF ws[m] = "Idle" THEN cmd[m] = <<>> /\ rep[m] = <<>>
+                             ELSE \A i \in 1..Len(rep[m]) : rep[m][i].t = "Exited"
     /\ \A i \in Retires : retire[i] \in {"Unused", "Done"}
 
 \* C5: once every Core is back, a pause has no new retires to wait for.
@@ -888,10 +889,12 @@ C9_ReplyOnce ==
        /\ wStatus[w] = "Waiting" => vm = "Pausing"
   /\ \A k \in ReqKinds \ {"Signal"} : replied[k] = sent[k]
 
-\* C10: while Pausing, a Core that is back stays back.
+\* C10: while Pausing, a Core that is back stays back, and none is lent on arrival either.
+Lending(m) == \E i \in 1..Len(cmd[m]) : cmd[m][i].t = "Activate"
 C10_CoresStay ==
   [][(vm = "Pausing" /\ vm' = "Pausing") =>
-       \A m \in Workers : held[m] # "None" => held'[m] # "None"]_vars
+       \A m \in Workers : /\ held[m] # "None" => held'[m] # "None"
+                          /\ Lending(m)' => Lending(m)]_vars
 
 \* C11: a waiter timeout answers only that waiter; machine state and slots are unchanged.
 \* Stated over the timeout step itself, since the reply kind is not a variable.
@@ -916,7 +919,7 @@ C14_RunningTargets ==
     /\ \A m \in Workers : ~(held[m] = "Core" /\ dev[m] = "On")
 
 \* C15: whenever every executor exits, every backend was flushed by its Worker, except those
-\* that Workers took along when they panicked.
+\* whose Worker panicked. The flush itself may fail, which is only logged.
 C15_Flushed ==
   exitKind = "AllExited" => \A m \in Workers : ws[m] \in {"Flushed", "Panicked"}
 
@@ -927,7 +930,7 @@ C16_NoLostRequest ==
 \* C17: a Worker only reads commands that make sense to it, which the code relies on.
 C17_CommandsFit ==
   \A m \in Workers : cmd[m] # <<>> =>
-    /\ (ws[m] = "Idle") => Head(cmd[m]).t # "Return"
+    /\ (ws[m] = "Idle") => Head(cmd[m]).t \notin {"Return", "Exit"}
     /\ (ws[m] \in {"Active", "Busy", "Asleep", "Failed"}) =>
          Head(cmd[m]).t \notin {"Activate", "ExitWith"}
 
@@ -946,5 +949,5 @@ Lc_StoppingEnds == vm = "Stopping" ~> vm = "Exited"
 Ld_ResetEnds == \A m \in Workers :
   dev[m] = "Resetting" ~> (dev[m] # "Resetting" \/ vm \in {"Stopping", "Exited"})
 Le_RetireEnds == \A i \in Retires :
-  InFlight(i) ~> (retire[i] = "Done" \/ vm \in {"Stopping", "Exited"})
+  (retire[i] = "Asked" \/ InFlight(i)) ~> (retire[i] = "Done" \/ vm \in {"Stopping", "Exited"})
 =============================================================================

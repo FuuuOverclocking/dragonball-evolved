@@ -66,7 +66,7 @@
 
 | TLA+ 性质 | LC 编号 | 形式 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `C1_NoStuck` | C1 | 不变量 | 除合法静止 (`Paused`、已退出、guest 正常运行且无待处理事项) 外, 总有一个协议动作 (`ProtocolNext`: 线程、`vmm-main`、定时器, 不含环境请求与 guest 行为) 可执行. 见建模简化 6 |
+| `C1_NoStuck` | C1 | 不变量 | 除合法静止 (`Paused`、已退出、guest 正常运行且无待处理事项) 外, 总有一个协议动作 (`ProtocolNext`: 线程、`vmm-main`、等待者的定时器, 不含环境请求, guest 行为与停机定时器) 可执行. 见建模简化 6 |
 | `C2_ExitAbsorbing` | C2 | 动作性质 | `target[v] = Exit` 后永不改变 |
 | `C3_ConvergedAtEintr` | C3 (安全部分) | 不变量 | 读 `RunTarget`、停靠或退出时当前指令已无剩余分段 |
 | `C4_AllParked` | C4 (vCPU) | 不变量 | `Paused` 下全部 vCPU `Parked` 于当前 `epoch`, 无在途分段、应答或慢路径回执 |
@@ -84,10 +84,10 @@
 
 | TLA+ 性质 | LC 编号 | 形式 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `C4_AllReturned` | C4 (Worker 与 retire) | 不变量 | `Paused` 下每个 Worker 空闲或已 panic, 其 `Core` 不在外, 两个方向的通道都为空, 没有在途 retire |
+| `C4_AllReturned` | C4 (Worker 与 retire) | 不变量 | `Paused` 下每个 Worker 空闲或已 panic, 其 `Core` 不在外, 通道中没有未处理的命令与报告 (panic 的 Worker 可能还有 `Exited`), 没有在途 retire |
 | `C5_NoNewRetire` | C5 | 动作性质 | `Pausing` 中全部 `Core` 归还之后, 不再有新的 retire |
-| `C10_CoresStay` | C10 | 动作性质 | `Pausing` 中已归还的 `Core` 不再借出 |
-| `C15_Flushed` | C15 (新) | 不变量 | 以 `AllExited` 结束时, 每个后端都由它的 Worker 落过盘, 除非该 Worker panic |
+| `C10_CoresStay` | C10 | 动作性质 | `Pausing` 中已归还的 `Core` 不再借出, 刚到达的也不立即再借出 |
+| `C15_Flushed` | C15 (新) | 不变量 | 以 `AllExited` 结束时, 每个后端都由它的 Worker 落过盘, 除非该 Worker panic. 落盘本身可能失败, 代码只记日志 |
 | `C16_NoLostRequest` | C16 (新) | 不变量 | Worker 不会在有请求, 却没有任何东西会叫醒它时睡眠 |
 | `C17_CommandsFit` | C17 (新) | 不变量 | Worker 只会读到当前状态下有意义的命令. 实现中这些分支可以写 `unreachable!` |
 | `Ld_ResetEnds` | - | 活性 | 复位总会完成, 除非 VM 先停机 |
@@ -166,7 +166,7 @@ cd docs/specs/lifecycle
 - **工具版本**: `TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)` (tla2tools v1.8.0), OpenJDK `21.0.13.1`, Linux `7.0.0-44-generic` x86_64, 192 个 worker 线程.
 - **规模**: `Vcpus = {v1, v2}`, `Waiters = {w1, w2}`, `MaxFrags = 2`, `MaxResumes = 2` (环境上限见 §3 第 1 条). 这是 vCPU 部分的配置, `Workers` 与 `Retires` 为空.
 - **Worker 部分的规模**: `Vcpus = {v1}`, `Waiters = {w1, w2}`, `Workers = {m1}`, `Retires = {i1}`, `MaxFrags = 1`, 停机请求只有 `PowerOffVm` (guest 退出仍可在任意状态触发停机); 各配置的差别见下表. 两个 vCPU 与两个 Worker 不同时出现, 否则状态太多.
-- 全部 26 个配置共约 1.5 分钟.
+- 全部 26 个配置共约 2 分钟.
 
 | 配置 | 改动的开关 | 预期 | 实际 | 不同状态数 | 耗时 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -186,21 +186,21 @@ Worker 与内存部分 (2026-12-22):
 
 | 配置 | 改动 | 预期 | 实际 | 不同状态数 | 耗时 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `WorkerSafety.cfg` | - (全部不变量与动作性质) | 通过 | 无错通过 | 4,287,007 | 14s |
-| `WorkerTwoVcpus.cfg` | 2 个 vCPU, 1 个等待者, 无 retire | 通过 | 无错通过 | 3,067,553 | 11s |
-| `WorkerTwoWorkers.cfg` | 2 个 Worker, 1 个等待者, 无 retire | 通过 | 无错通过 | 8,204,949 | 26s |
-| `WorkerLiveness.cfg` | 无 retire (活性 a/b/c/d) | 通过 | 无错通过 | 259,231 | 12s |
-| `WorkerLivenessRetire.cfg` | 1 个等待者 (活性 b/c/d/e) | 通过 | 无错通过 | 800,574 | 47s |
-| `WorkerLivenessStuck.cfg` | `FairWorkers = FALSE` (活性 a/c) | 通过 | 无错通过 | 800,574 | 44s |
-| `WorkerLivenessNoStopTimer.cfg` | `FairStoppingTimeout = FALSE` (活性 c) | 通过 | 无错通过 | 259,231 | 11s |
-| `NegLendInPausing.cfg` | `LendInPausing = TRUE` (LC §7.2 负例 b) | 违反 C10 | 违反 `C10_CoresStay` | 408 | 0s |
-| `NegIdleIgnoresRevoke.cfg` | `IdleAnswersRevoke = FALSE` (负例 d) | 死锁 (C1) | 违反 `C1_NoStuck` | 463,422 | 2s |
-| `NegIdleIgnoresRevokeLiveness.cfg` | 同上, 只查活性 | 违反活性 (b) | 违反 `Lb_PausingEnds` | 746,182 | 16s |
-| `NegKeepLateCore.cfg` | `RelendLateCore = FALSE` | 违反 C14 | 违反 `C14_RunningTargets` | 11,465 | 1s |
-| `NegNoScan.cfg` | `ScanOnActivate = FALSE` | 违反 C16 | 违反 `C16_NoLostRequest` | 57,816 | 1s |
-| `NegExitWithoutCore.cfg` | `ExitWaitsForCore = FALSE` | 违反 C15 | 违反 `C15_Flushed` | 179,000 | 2s |
-| `NegPauseIgnoresRetires.cfg` | `PauseWaitsForRetires = FALSE` | 违反 C4 | 违反 `C4_AllReturned` | 747,186 | 3s |
-| `NegDeadWorkerRevokes.cfg` | `DeadWorkerRevokes = FALSE` | 死锁 (C1) | 违反 `C1_NoStuck` | 76,956 | 1s |
+| `WorkerSafety.cfg` | - (全部不变量与动作性质) | 通过 | 无错通过 | 6,860,460 | 23s |
+| `WorkerTwoVcpus.cfg` | 2 个 vCPU, 1 个等待者, 无 retire | 通过 | 无错通过 | 4,907,507 | 14s |
+| `WorkerTwoWorkers.cfg` | 2 个 Worker, 1 个等待者, 无 retire | 通过 | 无错通过 | 20,611,301 | 1min 05s |
+| `WorkerLiveness.cfg` | 无 retire (活性 a/b/c/d) | 通过 | 无错通过 | 415,209 | 19s |
+| `WorkerLivenessRetire.cfg` | 1 个等待者 (活性 b/c/d/e) | 通过 | 无错通过 | 1,255,251 | 1min 10s |
+| `WorkerLivenessStuck.cfg` | `FairWorkers = FALSE` (活性 a/c) | 通过 | 无错通过 | 1,255,251 | 1min 09s |
+| `WorkerLivenessNoStopTimer.cfg` | `FairStoppingTimeout = FALSE` (活性 c) | 通过 | 无错通过 | 415,209 | 17s |
+| `NegLendInPausing.cfg` | `LendInPausing = TRUE` (LC §7.2 负例 b) | 违反 C10 | 违反 `C10_CoresStay` | 470 | 0s |
+| `NegIdleIgnoresRevoke.cfg` | `IdleAnswersRevoke = FALSE` (负例 d) | 死锁 (C1) | 违反 `C1_NoStuck` | 678,946 | 3s |
+| `NegIdleIgnoresRevokeLiveness.cfg` | 同上, 只查活性 | 违反活性 (b) | 违反 `Lb_PausingEnds` | 1,155,723 | 22s |
+| `NegKeepLateCore.cfg` | `RelendLateCore = FALSE` | 违反 C14 | 违反 `C14_RunningTargets` | 20,051 | 1s |
+| `NegNoScan.cfg` | `ScanOnActivate = FALSE` | 违反 C16 | 违反 `C16_NoLostRequest` | 117,013 | 1s |
+| `NegExitWithoutCore.cfg` | `ExitWaitsForCore = FALSE` | 违反 C15 | 违反 `C15_Flushed` | 295,177 | 2s |
+| `NegPauseIgnoresRetires.cfg` | `PauseWaitsForRetires = FALSE` | 违反 C4 | 违反 `C4_AllReturned` | 982,595 | 4s |
+| `NegDeadWorkerRevokes.cfg` | `DeadWorkerRevokes = FALSE` | 死锁 (C1) | 违反 `C1_NoStuck` | 135,525 | 1s |
 
 `Workers` 与 `Retires` 为空时, `Safety.cfg` 的状态数与加入 Worker 之前完全相同 (1,674,402), 说明 vCPU 部分没有被改动.
 
@@ -209,6 +209,7 @@ Worker 与内存部分 (2026-12-22):
 ### 证明力的边界
 
 - C11、C13, 以及 C9 中非 `Pause` 请求的部分, 在正例中由动作的写法直接成立. 规约只是写明约定, 并能识别违反它的写法; 代码是否遵守, 由 §2 所述的测试检查.
+- `C1_NoStuck` 只要求有某个动作可执行, 所以一个执行体可能掩盖另一个已卡住的. 单个复位, retire 与暂停是否结束, 由活性性质检查.
 - 用 TLC 的 `-coverage` 确认过 `Safety.cfg` 中每个协议动作都执行过, 不是因为动作走不到而通过 (2026-12-18). `WorkerSafety.cfg` 同样如此 (不启用的 `ReqShutdownVmm` 与 `HostSignal` 除外), 并另外确认了几种少见的状态能够到达, 例如带着已丢失的设备进入 `Paused`, 第 2 轮暂停时收到第 1 轮要回的 `Core` (2026-12-22).
 
 ### 反例摘要
@@ -248,10 +249,11 @@ Worker 与内存部分 (2026-12-22):
 11. **设备出错时 `Core` 留在 Worker**: 若出错时主动归还, `vmm-main` 可能同时发出 `Exit`, 又回到第 10 条的问题. 规定只在收到 `Return` 时归还后, 每个到达的 `Core` 都是要来的.
 12. **Worker panic 时的 retire**: 投影随它的 `io_uring` 一起消失, 应算作已撤销, 否则 retire 与暂停都会卡住 (`NegDeadWorkerRevokes`).
 13. **C5 的前提**: LC §5.3 的理由是全部 Worker 停靠后没有人能发起 retire. 这只在 retire 由 Worker 发起时成立. 若以后 vCPU 的访问也能发起 (如 ACPI 弹出内存条), 尚未停靠的 vCPU 会使它不成立; 届时应像 `DRIVER_OK` 一样把它推迟到 `Resume`.
+14. **独立评审 (Gemini Neon, 2026-12-22)**: 没有发现协议错误. 据其意见, `WorkerPanic` 放宽到任何尚未退出的状态 (原来只在处理请求时), 并收紧了 C1 (不再计入停机定时器), C10, C17 与 `Le_RetireEnds`; 改后全部重新检查通过. 空闲的 Worker panic 时, 即使后端在 `vmm-main` 手上, 设备也算丢失, 不再落盘.
 
 ## 7. 实现 Worker 停靠时要做的事
 
-- `worker.rs`: `Command::Reset` 改为 `Return`, 归还整个 `Core`; `Exit` 可以带上后端; 空闲时收到 `Exit` 也要落盘. `Revoke` 等有使用者时再加.
+- `worker.rs`: `Command::Reset` 改为 `Return`, 归还整个 `Core`; `Exit` 可以带上后端; 空闲时收到 `Exit` 也要落盘. `Revoke` 等有使用者时再加; 届时 `vmm-main` 还需要定时查看宽限期是否结束, 因为 Worker 不会通知它.
 - `devices/virtio.rs`: `BackendOwner` 能持有 `Core`; `RecvCore` 的判断写成纯函数.
 - `Pausing` 除 vCPU 外还等待全部 `Core`; 超时答复列出还没归还的设备.
 - **现有代码不满足 C15**: 后端在 `vmm-main` 手上时停机 (从未启用, 或 guest 复位设备之后) 不会落盘. 影响有限: 数据已在宿主页缓存中, 只有宿主随后崩溃才会丢失.
