@@ -10,17 +10,19 @@
 
 ## 2. 模型与实现的对应关系
 
-"未实现" 指还没有对应代码 (Step 2 T3 的决策层部分). vCPU 侧的停靠已实现 (2026-12-21).
+除 Stage 2 的时间锚点与 PIT 停表外, 第 1 步规约的动作都已有对应代码 (2026-12-21).
+
+规约证明的是协议, 不是代码. `lifecycle/exhaustive_tests.rs` 用真实的决策层代码配上与本规约相同的 vCPU 模型 (不含分段 I/O 与信号投递), 跑遍 2 个 vCPU 与有限次请求的全部顺序, 逐步检查 C2、C4、C7、C8、C13、C14, 以及 C9 中 "每个请求要么立即答复一次, 要么开始等待进行中的暂停". C9 的其余部分 (等待者恰好被答复一次) 与 C11 归外壳的 `pause_waiters.rs`, 由它自己的测试检查.
 
 ### 变量映射
 
 | TLA+ 变量 | 含义 | 对应代码 |
 | :--- | :--- | :--- |
-| `vm` | `"Running"` / `"Pausing"` / `"Paused"` / `"Stopping"` / `"Exited"` | `lifecycle/vmm.rs` `Vmm::{Running, Stopping}`; `"Exited"` 即 `Next::Exit`, 之后 `vmm_main::run` 返回 `VmmExit`. `Pausing`/`Paused` 未实现 |
-| `epoch` | 当前或上一轮 `park_epoch` | 未实现 |
+| `vm` | `"Running"` / `"Pausing"` / `"Paused"` / `"Stopping"` / `"Exited"` | `lifecycle/vmm.rs` `Vmm::{Running, Pausing, Paused, Stopping}`; `"Exited"` 即 `Next::Exit`, 之后 `vmm_main::run` 返回 `VmmExit` |
+| `epoch` | 当前或上一轮 `park_epoch` | `lifecycle/running.rs` `Live::epoch` |
 | `target` | 每核 `RunTarget` 槽 (`Run` / `Park(e)` / `Exit`) | `vcpu/run_target.rs` `RunTarget` |
 | `kickPending` | 已调用 `VcpuKicker::kick()`, 信号尚未投递 | `kvm/kick.rs`; 由 `RunningMachine::set_target` 发出, vCPU 启动较晚时在处理 `Started` 时补发 |
-| `parkedSeen` | 本轮已收到 `Parked(epoch)` 回执的 vCPU | 未实现 (`VcpuReport::Parked` 已有, 尚未计数) |
+| `parkedSeen` | 本轮已收到 `Parked(epoch)` 回执的 vCPU | `lifecycle/pausing.rs` `Pausing::pending` 的补集 |
 | `exitedSeen` | 已收到 `Exited` 回执的 vCPU | `lifecycle/stopping.rs` `Stopping::pending` 的补集 |
 | `facts` | `ExitFacts` (退出原因集合) | `lifecycle/facts.rs` `ExitFacts` |
 | `exitKind` | `Stopping` 如何结束 | `Effect::Teardown(Some(AllExited))` 或 `Effect::Teardown(None)` |
@@ -31,16 +33,16 @@
 | `parkedAt` | vCPU 停靠时读到的 `Park(e)` 中的 `e` | `vcpu/thread.rs` `follow_target` 的 `current` |
 | `slowReplied` | 在途慢路径的单槽应答已写入 | `vcpu/mod.rs` `SlowExit::reply` (oneshot) |
 | `chan` | 每个 vCPU 发往 `vmm-main` 的回执 FIFO | `VcpuReport` 的 mpsc 通道 (`SlowExit` / `Parked` / `Stop` / `Exited`) |
-| `wStatus`, `wReplies` | 每个 `Pause` 请求 (等待者) 的状态与回复次数. 回复种类 (`Ok`、`PauseTimedOut`、`PauseAborted`、`InterruptedByShutdown`) 不建变量, 因为没有任何步骤读它, 建了会让状态数增加约 5 倍 (9.0M 对 1.7M) | `ReplyToken` (`crates/api`); `PauseVm` 未实现 |
+| `wStatus`, `wReplies` | 每个 `Pause` 请求 (等待者) 的状态与回复次数. 回复种类 (`Ok`、`PauseTimedOut`、`PauseAborted`、`InterruptedByShutdown`) 不建变量, 因为没有任何步骤读它, 建了会让状态数增加约 5 倍 (9.0M 对 1.7M) | `pause_waiters.rs` `PauseWaiters`; 后三种回复即 `ApiErrorKind::{TimedOut, Aborted, ShuttingDown}` |
 | `sent`, `replied` | 其它请求 (`Resume` / `PowerOff` / `Shutdown`) 的发送与回复计数, 以及信号次数 | `lifecycle/vmm.rs` `Vmm::on_request` 产生的 `Effect::Reply` / `Effect::Reject` |
 
 ### 动作映射
 
 | TLA+ 动作 | 含义 | 对应代码 |
 | :--- | :--- | :--- |
-| `ReqPause(w)` | `Running` 发起 `Pausing` (先写 `Park(epoch+1)` 再 kick); `Pausing` 中挂为新等待者; `Paused` 中立即回 `Ok`; `Stopping` 中拒绝 | 未实现 (`PauseVm`) |
-| `ReqResume` | `Paused` 恢复; `Pausing` 中显式中止并回复剩余等待者 `PauseAborted`; 其它状态只回复 | 未实现 (`ResumeVm`) |
-| `ReqPowerOff` | `Running`/`Paused` 进入 `Stopping`; `Pausing` 中回 `Err(Busy)` 不改状态; `Stopping` 中拒绝 | `lifecycle/vmm.rs` `Vmm::on_request` `PowerOffVm` (`Pausing` 分支未实现) |
+| `ReqPause(w)` | `Running` 发起 `Pausing` (先写 `Park(epoch+1)` 再 kick); `Pausing` 中挂为新等待者; `Paused` 中立即回 `Ok`; `Stopping` 中拒绝 | `lifecycle/vmm.rs` `Vmm::on_request` `PauseVm` -> `Running::pause`, 等待者经 `Effect::AwaitPause` 交给外壳 |
+| `ReqResume` | `Paused` 恢复; `Pausing` 中显式中止并回复剩余等待者 `PauseAborted`; 其它状态只回复 | `lifecycle/vmm.rs` `Vmm::on_request` `ResumeVm` -> `Live::run`; 等待者由 `PauseWaiters::settle` 答复 |
+| `ReqPowerOff` | `Running`/`Paused` 进入 `Stopping`; `Pausing` 中回 `Err(Busy)` 不改状态; `Stopping` 中拒绝 | `lifecycle/vmm.rs` `Vmm::on_request` `PowerOffVm` |
 | `ReqShutdownVmm` | 任意状态抢占或合并 | `lifecycle/vmm.rs` `Vmm::on_request` `ShutdownVmm` -> `Vmm::stop` |
 | `HostSignal` | 同上, 无回复 | `lifecycle/vmm.rs` `Vmm::on_input` `Input::Signals` |
 | `GuestSlowExit(v)` | guest 执行一条分 `k` 段 (`1..MaxFrags`) 的 I/O 指令, 转发第 1 段 | `vcpu/thread.rs` `IoIn`/`IoOut`/`MmioRead`/`MmioWrite` 分支 `forward_slow_exit` |
@@ -52,12 +54,12 @@
 | `Wake(v)` | 停靠的 vCPU 在 `RunTarget # Park(parkedAt)` 时醒来并按新目标处理 | `vcpu/run_target.rs` `RunTargetReader::wait_for_change`, 之后由 `follow_target` 的循环处理新目标 |
 | `HeldExit(v)` | 上报 guest 退出的 vCPU 看到 `Exit` 后退出 | `vcpu/thread.rs` `wait_for_exit` + `ExitedGuard` |
 | `ServeSlow(v)` | 服务慢路径并写应答; 访问本身可能是 guest 退出 (先停机再应答) | `machine/run.rs` `on_report` `SlowExit` (`dispatch::handle_slow_access`) -> `Effect::CompleteSlowExit` |
-| `RecvParked(v)` | 只计入本轮 `epoch` 的 `Parked` 回执 | 未实现 |
+| `RecvParked(v)` | 只计入本轮 `epoch` 的 `Parked` 回执 | `machine/run.rs` `on_report` `Parked` -> `Pausing::parked` |
 | `RecvStop(v)` | guest 退出事实: 抢占或合并 | `machine/run.rs` `on_report` `Stop` -> `MachineInput::Stop` -> `Vmm::stop` |
 | `RecvExited(v)` | 回收线程; `Stopping` 中最后一个时签发 `AllExited`, munmap 后退出 | `machine/run.rs` `on_report` `Exited` -> `Stopping::exited` -> `Effect::Teardown` |
-| `StopWith(cause)` (辅助) | 合并事实; 从 `Running`/`Pausing`/`Paused` 抢占: 全部槽写 `Exit`、kick、剩余等待者回 `InterruptedByShutdown` | `Running::stop` -> `Stopping::enter` (`Effect::ExitAll`), 已在停机则 `Stopping::stop` (等待者部分未实现) |
-| `Stage2` | Stage 1 完成后原子地采集时间锚点、PIT 停表, 进入 `Paused`, 剩余等待者回 `Ok` | 未实现 |
-| `WaiterTimeout(w)` | 某等待者到期: 只回复它 `PauseTimedOut` | 未实现 (step2.md M3) |
+| `StopWith(cause)` (辅助) | 合并事实; 从 `Running`/`Pausing`/`Paused` 抢占: 全部槽写 `Exit`、kick、剩余等待者回 `InterruptedByShutdown` | `Live::stop` -> `Stopping::enter` (`Effect::ExitAll`), 等待者由 `PauseWaiters::settle` 答复, VMM 直接退出时由 `vmm_main::wind_down` 答复; 已在停机则 `Stopping::stop` |
+| `Stage2` | Stage 1 完成后原子地采集时间锚点、PIT 停表, 进入 `Paused`, 剩余等待者回 `Ok` | `Pausing::parked` 收到最后一个回执时 (与 `RecvParked` 合成一步); 时间锚点与 PIT 停表未实现, 归时钟专题 |
+| `WaiterTimeout(w)` | 某等待者到期: 只回复它 `PauseTimedOut` | `vmm_main::drive` 等到 `PauseWaiters::deadline` -> `Shell::observe` -> `PauseWaiters::settle`, 不经过决策层 |
 | `StoppingTimeout` | 停机超时: 记 `StoppingTimeout`, 不 munmap, 退出 | `Input::Deadline` -> `Stopping::on_deadline` -> `Stopping::time_out` -> `Effect::Teardown(None)` |
 | `Rest` | `Paused` 或已退出时的空转 (避免把合法静止报成死锁) | - |
 

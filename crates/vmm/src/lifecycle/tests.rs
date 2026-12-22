@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use api::boot::{BootConfig, SetBoot};
 use api::disk::{AddDisk, DiskConfig};
 use api::instance_info::{GetInstanceInfo, InstanceInfo, VmState};
-use api::lifecycle::{BuildVm, PowerOffVm, ShutdownVmm, StartVm};
+use api::lifecycle::{BuildVm, PauseVm, PowerOffVm, ResumeVm, ShutdownVmm, StartVm};
 use api::live_upgrade::HandoverState;
 use api::logger::{LoggerConfig, UpdateLogger};
 use api::machine::{ConsoleConfig, SetConsole, SetCpus, SetMemoryMib};
@@ -16,17 +16,18 @@ use primitive::VcpuId;
 use proptest::prelude::*;
 
 use crate::lifecycle::facts::{
-    Executor, ExitFacts, FaultFact, GuestExitEvent, HostSignal, HostStopTrigger, StopCause,
+    ExitFacts, FaultFact, GuestExitEvent, HostSignal, HostStopTrigger, StopCause,
 };
-use crate::lifecycle::running::{Running, Spawned};
+use crate::lifecycle::running::Spawned;
 use crate::lifecycle::step::{Effect, Next, Step};
 use crate::lifecycle::stopping::STOPPING_TIMEOUT;
+use crate::lifecycle::testing::{RESET, paused, pausing, running, spawned, stopping, vcpu};
 use crate::lifecycle::vmm::{Input, MachineInput, Vmm};
 use crate::machine::MachineSpecDraft;
-use crate::vcpu::SlowReply;
+use crate::vcpu::{ParkEpoch, SlowReply};
 
-/// The client side of a request: what the VMM has answered so far.
-struct Answer(Box<dyn Fn() -> Option<Result<(), ApiErrorKind>>>);
+/// The client side of a request: what the VMM has answered.
+pub(super) struct Answer(Box<dyn Fn() -> Option<Result<(), ApiErrorKind>>>);
 
 impl Answer {
     /// Takes the answer, asserting that the VMM gave one deliberately.
@@ -37,7 +38,7 @@ impl Answer {
     }
 }
 
-fn request<Op, T>(op: Op) -> (VmmRequest, Answer)
+pub(super) fn request<Op, T>(op: Op) -> (VmmRequest, Answer)
 where
     Op: RawVmmOp<Response = ApiResult<T>>,
     T: 'static,
@@ -69,22 +70,25 @@ fn disk() -> DiskConfig {
 
 /// What a step did outside the state, in order, as plain data.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Done {
-    Answered,
+pub(super) enum Done {
+    Answered(Result<(), ApiErrorKind>),
+    AwaitsPause,
     Described(VmState),
+    ParkAll(ParkEpoch),
+    RunAll,
     ExitAll,
     SlowExitCompleted,
     TornDown { unmapped: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome {
+pub(super) enum Outcome {
     Continue(Vmm),
     Exit(ExitFacts),
 }
 
 impl Outcome {
-    fn state(self) -> Vmm {
+    pub(super) fn state(self) -> Vmm {
         match self {
             Self::Continue(vmm) => vmm,
             Self::Exit(facts) => panic!("the VMM exited: {facts:?}"),
@@ -92,7 +96,8 @@ impl Outcome {
     }
 }
 
-/// Executes `step` as the shell would, except that `built` stands in for building a machine.
+/// Executes `step` as the shell would, except that `built` stands in for building a machine, and
+/// that whoever awaits a pause is told at once that it completed.
 fn execute(mut step: Step, now: Instant, built: ApiResult<Spawned>) -> (Outcome, Vec<Done>) {
     let mut built = Some(built);
     let mut done = Vec::new();
@@ -109,12 +114,18 @@ fn execute(mut step: Step, now: Instant, built: ApiResult<Spawned>) -> (Outcome,
 fn apply(effect: Effect) -> Done {
     match effect {
         Effect::Reply(reply, result) => {
+            let kind = result.as_ref().copied().map_err(ApiError::kind);
             reply.send(result);
-            Done::Answered
+            Done::Answered(kind)
+        }
+        Effect::AwaitPause(reply) => {
+            reply.send(Ok(()));
+            Done::AwaitsPause
         }
         Effect::Reject(request, error) => {
+            let kind = error.kind();
             request.reject(error);
-            Done::Answered
+            Done::Answered(Err(kind))
         }
         Effect::DescribeInstance(reply, state) => {
             reply.send(Ok(InstanceInfo::default()));
@@ -122,8 +133,10 @@ fn apply(effect: Effect) -> Done {
         }
         Effect::UpdateLogger(_, reply) => {
             reply.send(Ok(()));
-            Done::Answered
+            Done::Answered(Ok(()))
         }
+        Effect::ParkAll(epoch) => Done::ParkAll(epoch),
+        Effect::RunAll => Done::RunAll,
         Effect::ExitAll => Done::ExitAll,
         Effect::CompleteSlowExit(reply) => {
             reply.send();
@@ -136,17 +149,13 @@ fn apply(effect: Effect) -> Done {
 }
 
 /// Feeds an input that must not launch a machine.
-fn feed(vmm: Vmm, now: Instant, input: Input) -> (Outcome, Vec<Done>) {
+pub(super) fn feed(vmm: Vmm, now: Instant, input: Input) -> (Outcome, Vec<Done>) {
     let unused = Err(ApiError::new(ApiErrorKind::Internal, "no build expected"));
     execute(vmm.on_input(now, input), now, unused)
 }
 
 fn feed_machine(vmm: Vmm, now: Instant, input: MachineInput) -> (Outcome, Vec<Done>) {
     feed(vmm, now, Input::Machine(input))
-}
-
-fn vcpu(id: u32) -> Executor {
-    Executor::Vcpu(VcpuId::new(id))
 }
 
 fn exited(id: u32) -> MachineInput {
@@ -156,47 +165,39 @@ fn exited(id: u32) -> MachineInput {
     }
 }
 
-fn spawned(n: u32) -> Spawned {
-    Spawned {
-        executors: (0..n).map(vcpu).collect(),
-        faults: ExitFacts::default(),
+fn parked(id: u32, epoch: ParkEpoch) -> MachineInput {
+    MachineInput::Parked {
+        executor: vcpu(id),
+        epoch,
     }
-}
-
-fn running(n: u32) -> Vmm {
-    let now = Instant::now();
-    let unused = Ok(Spawned::default());
-    execute(Running::start(now, spawned(n)), now, unused)
-        .0
-        .state()
 }
 
 const POWER_OFF: StopCause = StopCause::Host(HostStopTrigger::PowerOffVm);
 const SHUTDOWN: StopCause = StopCause::Host(HostStopTrigger::ShutdownVmm);
-const RESET: StopCause = StopCause::Guest(GuestExitEvent::Reset);
 
 fn signal(signal: HostSignal) -> StopCause {
     StopCause::Host(HostStopTrigger::Signal(signal))
 }
 
-fn stopping(n: u32, now: Instant) -> Vmm {
-    let (outcome, done) = feed_machine(running(n), now, MachineInput::Stop(RESET));
-    assert_eq!(done, [Done::ExitAll]);
-    outcome.state()
-}
-
 #[test]
 fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
-    use ApiErrorKind::{InvalidState, ShuttingDown, Unsupported};
-    type Case = (fn() -> (VmmRequest, Answer), [Result<(), ApiErrorKind>; 3]);
+    use ApiErrorKind::{Busy, InvalidState, ShuttingDown, Unsupported};
+    type Case = (fn() -> (VmmRequest, Answer), [Result<(), ApiErrorKind>; 5]);
 
-    let edit = [Ok(()), Err(InvalidState), Err(ShuttingDown)];
-    // Columns: configuring, running, stopping.
-    let table: [Case; 12] = [
-        (|| request(GetInstanceInfo), [Ok(()); 3]),
+    let edit = [
+        Ok(()),
+        Err(InvalidState),
+        Err(InvalidState),
+        Err(InvalidState),
+        Err(ShuttingDown),
+    ];
+    let machine = [Err(InvalidState), Ok(()), Ok(()), Ok(()), Err(ShuttingDown)];
+    // Columns: configuring, running, pausing, paused, stopping.
+    let table: [Case; 14] = [
+        (|| request(GetInstanceInfo), [Ok(()); 5]),
         (
             || request(UpdateLogger(LoggerConfig::default())),
-            [Ok(()); 3],
+            [Ok(()); 5],
         ),
         (|| request(SetCpus(2)), edit),
         (|| request(SetMemoryMib(256)), edit),
@@ -204,16 +205,30 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
         (|| request(SetBoot(boot())), edit),
         (|| request(AddDisk(disk())), edit),
         (|| request(StartVm), edit),
+        (|| request(PauseVm), machine),
+        (|| request(ResumeVm), machine),
         (
             || request(PowerOffVm),
-            [Err(InvalidState), Ok(()), Err(ShuttingDown)],
+            [
+                Err(InvalidState),
+                Ok(()),
+                Err(Busy),
+                Ok(()),
+                Err(ShuttingDown),
+            ],
         ),
-        (|| request(ShutdownVmm), [Ok(()); 3]),
-        (|| request(BuildVm), [Err(Unsupported); 3]),
-        (|| request(HandoverState {}), [Err(Unsupported); 3]),
+        (|| request(ShutdownVmm), [Ok(()); 5]),
+        (|| request(BuildVm), [Err(Unsupported); 5]),
+        (|| request(HandoverState {}), [Err(Unsupported); 5]),
     ];
     let now = Instant::now();
-    let states = [Vmm::default(), running(2), stopping(2, now)];
+    let states = [
+        Vmm::default(),
+        running(2),
+        pausing(2),
+        paused(2),
+        stopping(2, now),
+    ];
     for (make, expected) in table {
         for (vmm, expected) in states.iter().zip(expected) {
             let (request, answer) = make();
@@ -222,9 +237,9 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
             let (outcome, done) = execute(step, now, Ok(spawned(1)));
 
             assert_eq!(answer.take(), expected, "{case}");
-            if expected.is_err() {
+            if let Err(kind) = expected {
                 assert_eq!(outcome, Outcome::Continue(vmm.clone()), "{case}");
-                assert_eq!(done, [Done::Answered], "{case}");
+                assert_eq!(done, [Done::Answered(Err(kind))], "{case}");
             }
         }
     }
@@ -233,11 +248,81 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
 #[test]
 fn describing_reports_the_current_state() {
     let now = Instant::now();
-    for vmm in [Vmm::default(), running(1), stopping(1, now)] {
+    for (vmm, state) in [
+        (Vmm::default(), VmState::Configuring),
+        (running(1), VmState::Running),
+        (pausing(1), VmState::Pausing),
+        (paused(1), VmState::Paused),
+        (stopping(1, now), VmState::Stopping),
+    ] {
         let (request, _answer) = request(GetInstanceInfo);
         let (outcome, done) = feed(vmm.clone(), now, Input::Request(request));
-        assert_eq!(done, [Done::Described(vmm.vm_state())]);
+        assert_eq!(done, [Done::Described(state)]);
         assert_eq!(outcome, Outcome::Continue(vmm));
+    }
+}
+
+#[test]
+fn a_pause_completes_when_the_last_vcpu_has_parked() {
+    let now = Instant::now();
+    let epoch = ParkEpoch::default().next();
+    let (first, _answer) = request(PauseVm);
+    let (outcome, done) = feed(running(2), now, Input::Request(first));
+    assert_eq!(done, [Done::ParkAll(epoch), Done::AwaitsPause]);
+    // Another request waits for the same pause.
+    let (second, _answer) = request(PauseVm);
+    let (outcome, done) = feed(outcome.state(), now, Input::Request(second));
+    assert_eq!(done, [Done::AwaitsPause]);
+    assert_eq!(outcome, Outcome::Continue(pausing(2)));
+
+    // A vCPU that reports twice does not stand in for the other.
+    let (outcome, _) = feed_machine(outcome.state(), now, parked(1, epoch));
+    let (outcome, _) = feed_machine(outcome.state(), now, parked(1, epoch));
+    let vmm = outcome.state();
+    let Vmm::Pausing(state) = &vmm else {
+        panic!("a vCPU has not parked yet: {vmm:?}");
+    };
+    assert_eq!(*state.pending(), BTreeSet::from([vcpu(0)]));
+    let (outcome, done) = feed_machine(vmm, now, parked(0, epoch));
+    assert_eq!((outcome, done), (Outcome::Continue(paused(2)), vec![]));
+
+    let (resume, _answer) = request(ResumeVm);
+    let (outcome, done) = feed(paused(2), now, Input::Request(resume));
+    assert_eq!(done, [Done::RunAll, Done::Answered(Ok(()))]);
+    assert_eq!(outcome.state().vm_state(), VmState::Running);
+}
+
+#[test]
+fn reports_of_a_pause_that_was_called_off_do_not_count_for_the_next() {
+    let now = Instant::now();
+    let first = ParkEpoch::default().next();
+    let (resume, _answer) = request(ResumeVm);
+    let (outcome, done) = feed(pausing(1), now, Input::Request(resume));
+    assert_eq!(done, [Done::RunAll, Done::Answered(Ok(()))]);
+
+    let (pause, _answer) = request(PauseVm);
+    let (outcome, done) = feed(outcome.state(), now, Input::Request(pause));
+    assert_eq!(done, [Done::ParkAll(first.next()), Done::AwaitsPause]);
+    let (outcome, _) = feed_machine(outcome.state(), now, parked(0, first));
+    let vmm = outcome.state();
+    assert_eq!(vmm.vm_state(), VmState::Pausing);
+    let (outcome, _) = feed_machine(vmm, now, parked(0, first.next()));
+    assert_eq!(outcome.state().vm_state(), VmState::Paused);
+}
+
+#[test]
+fn a_stop_preempts_a_pause() {
+    let now = Instant::now();
+    for input in [
+        MachineInput::Stop(RESET),
+        MachineInput::Exited {
+            executor: vcpu(0),
+            panicked: true,
+        },
+    ] {
+        let (outcome, done) = feed_machine(pausing(2), now, input);
+        assert_eq!(done, [Done::ExitAll]);
+        assert_eq!(outcome.state().vm_state(), VmState::Stopping);
     }
 }
 
@@ -260,8 +345,9 @@ fn failed_start_keeps_every_edit() {
     let (start, answer) = request(StartVm);
     let failed = Err(ApiError::new(ApiErrorKind::InvalidArgument, "bad kernel"));
     let (outcome, done) = execute(vmm.on_input(now, Input::Request(start)), now, failed);
-    assert_eq!(done, [Done::Answered]);
-    assert_eq!(answer.take(), Err(ApiErrorKind::InvalidArgument));
+    let failed = Err(ApiErrorKind::InvalidArgument);
+    assert_eq!(done, [Done::Answered(failed)]);
+    assert_eq!(answer.take(), failed);
 
     let Vmm::Configuring(configuring) = outcome.state() else {
         panic!("a failed start must go back to configuring");
@@ -292,14 +378,18 @@ fn spawn_faults_stop_a_machine_that_started_only_in_part() {
 
     let (outcome, done, answer) = start(BTreeSet::from([vcpu(0)]), fault(1).into());
     assert_eq!(outcome.state().vm_state(), VmState::Stopping);
-    assert_eq!(done, [Done::ExitAll, Done::Answered]);
+    assert_eq!(done, [Done::ExitAll, Done::Answered(Ok(()))]);
     assert_eq!(answer, Ok(()));
 
     let faults: ExitFacts = [fault(0), fault(1)].into_iter().collect();
     let (outcome, done, answer) = start(BTreeSet::new(), faults.clone());
     assert_eq!(outcome, Outcome::Exit(faults));
-    assert_eq!(done, [Done::TornDown { unmapped: true }, Done::Answered]);
-    assert_eq!(answer, Err(ApiErrorKind::Internal));
+    let failed = Err(ApiErrorKind::Internal);
+    assert_eq!(
+        done,
+        [Done::TornDown { unmapped: true }, Done::Answered(failed)]
+    );
+    assert_eq!(answer, failed);
 }
 
 #[test]
@@ -355,7 +445,7 @@ fn stop_causes_merge_and_never_move_the_deadline() {
     let t1 = t0 + Duration::from_secs(1);
     let (power_off, answer) = request(PowerOffVm);
     let (outcome, done) = feed(running(2), t0, Input::Request(power_off));
-    assert_eq!(done, [Done::ExitAll, Done::Answered]);
+    assert_eq!(done, [Done::ExitAll, Done::Answered(Ok(()))]);
     assert_eq!(answer.take(), Ok(()));
 
     let (shutdown, _answer) = request(ShutdownVmm);

@@ -16,6 +16,12 @@ pub enum ApiErrorKind {
     Unsupported,
     /// The request is not accepted in the current VMM state.
     InvalidState,
+    /// The request cannot run until an operation in progress has ended.
+    Busy,
+    /// The request stopped waiting for its operation, which goes on.
+    TimedOut,
+    /// A later request called the operation off.
+    Aborted,
     /// The VMM request queue is full; the request was not queued.
     Overloaded,
     /// The VMM is shutting down and no longer runs the request.

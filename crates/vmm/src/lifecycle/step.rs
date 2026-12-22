@@ -9,7 +9,7 @@ use crate::lifecycle::configuring::Launch;
 use crate::lifecycle::facts::ExitFacts;
 use crate::lifecycle::stopping::AllExited;
 use crate::lifecycle::vmm::Vmm;
-use crate::vcpu::SlowReply;
+use crate::vcpu::{ParkEpoch, SlowReply};
 
 /// Side effect a transition asks the `vmm-main` shell to execute.
 ///
@@ -19,12 +19,18 @@ use crate::vcpu::SlowReply;
 pub(crate) enum Effect {
     /// Answer a request with `result`.
     Reply(ReplyToken<ApiResult<()>>, ApiResult<()>),
+    /// Answer `PauseVm` once the pause in progress has ended, or has taken too long.
+    AwaitPause(ReplyToken<ApiResult<()>>),
     /// Refuse a request that the current state does not accept.
     Reject(VmmRequest, ApiError),
     /// Answer `GetInstanceInfo`; the shell adds the identity it holds.
     DescribeInstance(ReplyToken<ApiResult<InstanceInfo>>, VmState),
     /// Reconfigure the process logger and answer with the outcome.
     UpdateLogger(LoggerConfig, ReplyToken<ApiResult<()>>),
+    /// Have every vCPU leave the guest and report that it parked in this round.
+    ParkAll(ParkEpoch),
+    /// Have every vCPU run, including the ones that have parked.
+    RunAll,
     /// Have every vCPU leave the guest and exit.
     ExitAll,
     /// Answer a vCPU waiting on a slow-path access.

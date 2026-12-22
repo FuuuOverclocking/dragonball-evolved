@@ -5,10 +5,15 @@
 //! reads the clock, or holds a thread, file descriptor or mapping.
 
 mod configuring;
+#[cfg(test)]
+mod exhaustive_tests;
 mod facts;
+mod pausing;
 mod running;
 mod step;
 mod stopping;
+#[cfg(test)]
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 mod vmm;

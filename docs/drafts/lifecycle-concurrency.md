@@ -241,8 +241,8 @@ loop {
    - 全部 `M` 个 Worker 已归还 `Core` (说明全部在途 `io_uring` 与租约均已排空并完成标脏);
    - `pending_retires == 0` (全部在途内存 retire 已完成或回滚).
 6. **超时与显式中止策略 (决定, 2026-12-14)**:
-   - **默认超时 1 分钟, 仅报告不取消**: 在 `Busy(Pausing)` 中收到某个等待者的 `Fact::Timeout` 时, 机器状态与各执行体目标槽均不变 (见 §6 C11), 决策层产生的唯一动作是用该到期等待者的 `ReplyToken` 回复 `Err(PauseTimedOut { lagging })`, 诊断信息列出滞后的 vCPU、Worker 与 retire. 不提供单次请求的超时覆盖 (调用侧已有 `VmmClient::call_timeout`, 语义与 `crates/vmm/src/vmm_server.rs:64-73` 的 "timeout does not cancel the operation" 完全一致), 暂不提供可替换的超时策略.
-   - **多等待者模型**: `Busy(Pausing)` 持有一组 `(ReplyToken, deadline)`. 暂停期间重复收到 `Pause` 时, 挂到同一次暂停上作为新的等待者, 每个等待者各自维护独立的 1 分钟截止时间.
+   - **默认超时 1 分钟, 仅报告不取消**: 在 `Busy(Pausing)` 中收到某个等待者的 `Fact::Timeout` 时, 机器状态与各执行体目标槽均不变 (见 §6 C11), 唯一的动作是用该到期等待者的 `ReplyToken` 回复 `Err(PauseTimedOut { lagging })`, 诊断信息列出滞后的 vCPU、Worker 与 retire. 不提供单次请求的超时覆盖 (调用侧已有 `VmmClient::call_timeout`, 语义与 `crates/vmm/src/vmm_server.rs:64-73` 的 "timeout does not cancel the operation" 完全一致), 暂不提供可替换的超时策略.
+   - **多等待者模型**: 外壳持有一组 `(ReplyToken, deadline)` (2026-12-21 修订, 原先放在 `Busy(Pausing)` 中). 等待者不影响状态转移, 该回复什么由转移后的状态决定, 所以外壳在每次转移之后统一答复, 状态本身保持为纯数据. 暂停期间重复收到 `Pause` 时, 挂到同一次暂停上作为新的等待者, 每个等待者各自维护独立的 1 分钟截止时间.
    - **后续观测与代价**: 到期等待者的 token 在超时时刻已被消耗; 待后续 Stage 1 与 Stage 2 真正完成后 VM 进入 `Paused`, 已超时的调用方通过 `GetInstanceInfo` 观察到 `Pausing -> Paused` 的状态迁移. 停滞等待期间, 已停靠的 vCPU 保持冻结, guest 处于停顿状态.
    - **离开 `Busy(Pausing)` 的出口与全部剩余等待者的回复**:
      - (a) 收敛完成进入 `Paused`: 全部剩余等待者回复 `Ok(())`;
@@ -269,7 +269,7 @@ loop {
 **幂等请求与状态不匹配 (2026-12-19 决定)**: `Paused` 中的 `PauseVm` 与 `Running` 中的 `ResumeVm` 立即回复 `Ok`, 便于调用方重试; 二者在 `Stopping` 中回复 `ShuttingDown`, 在 `Configuring` 中回复 `InvalidState`. 均不改变状态.
 
 - **抢占合流 (`ShutdownVmm` / 信号 / guest 退出)**: 当 `Guest::Busy(Pausing | Resetting)` 尚未收敛时, 若收到 `ShutdownVmm` (含 `SIGINT`/`SIGTERM`/`SIGHUP`)、guest 致命退出 (triple fault、`InternalError`、`FailEntry`、crash/pvpanic)、guest 正常退出 (ACPI S5) 或 guest 复位 (`RebootPolicy::Exit` 策略下), 立即单调抢占并直接合流进入 `Vmm::Stopping`, 不先回滚也不先恢复:
-  1. **全部挂起等待者确定性应答**: `Busy` 中持有的全部剩余等待者 (`ReplyToken`) 立即回复 `Err(InterruptedByShutdown)`, 绝不静默丢弃.
+  1. **全部挂起等待者确定性应答**: 全部剩余等待者 (`ReplyToken`) 立即回复 `Err(InterruptedByShutdown)`, 绝不静默丢弃.
   2. **合并退出事实**: 将触发本次抢占的 `HostStopTrigger`、`GuestExitEvent` 或 `FaultFact` 并入 `ExitFacts` 并半格 (`docs/lifecycle.md` §4.2).
   3. **执行体直接合流**:
      - 已处于 `Parked` 的 vCPU 直接将 `RunTarget` 改写为 `Exit` 并唤醒退出, 绝不先恢复 `Run` 再停;
@@ -352,7 +352,7 @@ loop {
 | C8 | `AllExited` 门控 `HostMemory` 释放 | 仅当全部 vCPU 与 Worker 线程已退出并回收 (签发 `AllExited`) 且设备与 `KvmVm` 已释放后, 才允许对 `HostMemory` 执行 `munmap`; 触发 `StoppingTimeout` 时严禁 `munmap` | L4 细化 | Rust typestate / 证明令牌 (`AllExited`) + TLA+ 安全性 |
 | C9 | 请求必有且仅有一次应答 | 每个进入 `vmm-main` 的 `VmmRequest` (含正常完成、准入拒绝、`Busy` 被关机打断、中止、超时报告、故障中止) 必经 `ReplyToken` 精确回复一次, 绝不漏回或双回; `Busy(Pausing)` 的每个等待者在完成、抢占、中止或自身超时中恰好收到一次回复, 且在超时上界内必然得到应答 | L6 细化 | TLA+ 安全性与活性 (`QuiesceAndStop.tla`) + 线性 `ReplyToken` 类型 + 单元测试 |
 | C10 | 停靠后 Worker 不被重新激活 | 在 `Busy(Pausing)` 内, 某个 Worker 一旦归还 `Core`, 在离开 `Pausing` 之前 `core_owner` 保持为 `VmmMain`; 期间慢路径产生的设备副作用只以纯数据形式挂起待 `Resume` 生效 | 新增 | TLA+ 安全性不变量 |
-| C11 | `Pausing` 超时不改变状态 | 在 `Busy(Pausing)` 中收到 `Fact::Timeout`, 只回复该到期的等待者, 机器状态与各执行体的目标槽均保持不变 | 新增 | TLA+ 安全性不变量 + 纯决策层 `proptest` |
+| C11 | `Pausing` 超时不改变状态 | 在 `Busy(Pausing)` 中收到 `Fact::Timeout`, 只回复该到期的等待者, 机器状态与各执行体的目标槽均保持不变 | 新增 | TLA+ 安全性不变量; 代码中由结构保证: 等待者的超时不进入决策层 |
 | C12 | 停靠的 Worker 仍响应投影撤销 | Worker 处于 `Idle` 时, 收到投影撤销命令 (如 `RevokeFixedBuffers`) 后最终完成撤销并回报 `vmm-main`, 避免与在途 retire 死锁 | 新增 | TLA+ 活性 (弱公平) + 负例配置 |
 | C13 | 被拒绝的请求不改变状态 | `Busy(*)` 中的 `PowerOffVm` (以及其他被准入表拒绝的请求) 只产生一次拒绝回复, 机器状态与各执行体目标槽均保持不变 | 新增 | TLA+ 安全性不变量 + 纯决策层 `proptest` |
 | C14 | `Resume` 中止的完整性 | 从 `Busy(Pausing)` 经 `Resume` 显式中止回到 `Running` 后, 全部 vCPU 目标槽为 `Run`, 已停靠 Worker 的 `Core` 均已借出 (仍在排空的 Worker 目标槽为 `Active`), 被延迟的副作用全部生效 | 新增 | TLA+ 安全性不变量 |

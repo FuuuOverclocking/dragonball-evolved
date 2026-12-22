@@ -85,7 +85,7 @@ T1 与 T2 互不依赖, 可以并行; T3 依赖二者.
 
 - **M1 决策返回效果**: 顶层决策 `on_input(state, input) -> (state, Vec<Effect>)` (或 `ControlFlow` 变体), 外壳按顺序执行 `Effect` (回复、写 `RunTarget`、kick、记日志、建机). 与 `lifecycle::step` 同构. 目的是让决策可以脱离 KVM 测试, 并与规约动作一一对应, 不是为了异步.
 - **M2 输入源用类型表达开关**: 接收端放进 `Option`, 关闭后置 `None`, 去掉 `requests_open`/`signals_open`/`reports_open`.
-- **M3 截止时间作为状态数据**: 停机超时、各等待者超时都记在纯状态里; 循环取最早的截止时间 `sleep_until`, 到期作为 `Input::Deadline(now)` 送入. 决策层只从输入拿到当前时间, 不读时钟.
+- **M3 截止时间作为状态数据**: 会改变状态的截止时间 (停机超时) 记在纯状态里, 循环 `sleep_until`, 到期作为 `Input::Deadline` 送入. 决策层只从输入拿到当前时间, 不读时钟. 只影响答复的截止时间 (暂停的等待者) 归外壳的 `PauseWaiters`, 不进入决策层 (2026-12-21 修订, 见 §8).
 - **M4 准入与分发是同一张表**: 不单设 `admit` 函数, `Vmm::on_request` 是对 (状态, 请求) 的一个穷举 match, 每一格要么给出转移, 要么给出拒绝. 新增状态或请求时, 未决定准入就无法编译, 也不可能出现 "准入了却没有转移". 拒绝只产生一个 `Effect::Reject`, 状态不变 (C13).
 - **M5 确定性测试**: 决策层不碰 KVM, 用脚本化的输入序列测试 (对应 LC 的 C 系列与 lifecycle-research L1-L7); `QuiesceAndStop.tla` 的每个动作在 T1 的 README 中对应到一个 `Input` 或 `Effect`.
 - **小改动**: `KickSignal::install` 与 `HostCapabilities::probe` 移到建机路径, `vmm::start` 只创建线程.
@@ -189,6 +189,8 @@ E1 与 E2 可以并行由后台 sub-agent 推进; E2 的两个变体也可以各
 | 2026-12-21 | slow exit | 采纳 `slow-exit.md` §6: 设备状态仍由 `vmm-main` 独占, vCPU 经通道转发; C1 扩大到日志/控制台线程与外部进程. 以后推荐用户减少使用 `ttyS0` (`console.md` §2.2) |
 | 2026-12-21 | T3 错误类型 | `ApiErrorKind` 新增 `Busy`, `TimedOut`, `Aborted`; 暂停被关机打断时回 `ShuttingDown` |
 | 2026-12-21 | T3 PIT | 暂停时不停 PIT, 与时钟修正一起留给时钟专题; 做快照前必须解决 |
+| 2026-12-21 | T3 等待者 | 暂停的等待者从 `Pausing` 移到外壳的 `PauseWaiters`: 答复由转移后的状态决定, 外壳在每次转移后统一 `settle`. 换来 `Vmm` 仍是可复制、可比较的纯数据, C11 由结构保证. 只适合结果能从状态看出的等待, 不做成通用框架; 自带结果的操作 (如快照) 另行设计 |
+| 2026-12-21 | 何时答复 | 答复成功时, 请求要的状态已经成立, 或者已经不可撤销. `PauseVm` 要等到 `Paused`, 因为 `Pausing` 还可能被中止; `PowerOffVm`/`ShutdownVmm` 在进入 `Stopping` (或 VMM 直接退出) 时答复, 完成与否以进程退出为准. 若以后 VMM 在 `PowerOffVm` 之后继续存活, `PowerOffVm` 改为等停机完成再答复 |
 | 2026-12-21 | T3 验证 | 第 2 步加穷举测试: 2 个 vCPU, 限定步数内跑遍输入顺序, 每步检查 C4, C9, C11, C13, C14 |
 
 ## 9. 进展
@@ -201,6 +203,7 @@ E1 与 E2 可以并行由后台 sub-agent 推进; E2 的两个变体也可以各
 - 2026-12-20: T2 在分支 `vmm-main-typestate` 上实现, 审过并合入 `main`. 与 §6.1 的建议相比又多做了两处简化: 准入与分发合并 (M4); `Launch` 作为 `Next` 的一种, 所有转移统一返回 `Step`.
 - 2026-12-21: 收尾 T3 之前的旁支问题: 控制台与日志不再阻塞 `vmm-main`, FADT 声明没有 RTC, 采纳 `slow-exit.md` 的建议 (§8, §10). 下一步 T3.
 - 2026-12-21: T3 分三步: (1) vCPU 侧停靠, (2) 决策层与 API, (3) 端到端测试. 第 1 步在分支 `pause-resume` 上实现, 待审. 补 kick (S7) 移到 `RunningMachine`, 对任何非 `Run` 目标生效, 因此决策层不再需要 `Started` 与 `Effect::Kick`.
+- 2026-12-21: Kani 证明合入 `main`; T3 第 1 步已提交. 第 2 步审过并合入 `main`: `Pausing`/`Paused` 两个状态类型, API `PauseVm`/`ResumeVm`, 三种新错误 (`Busy` 与 `Aborted` 对应 HTTP 409, `TimedOut` 对应 504), 以及在真实决策层代码上的穷举测试. 审阅后把等待者移到外壳 (§8), 穷举的状态从约 8.7 万个降到约 2.5 万个, 耗时不到 1 秒; 答复规则与到期顺序由 `pause_waiters.rs` 的测试覆盖. 状态变化与暂停超时记日志. 下一步: 第 3 步端到端测试.
 
 ## 10. 旁支问题
 

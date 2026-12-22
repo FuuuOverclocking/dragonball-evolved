@@ -8,14 +8,34 @@ pub struct BuildVm;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartVm;
 
+/// Pauses the VM: every vCPU completes its current instruction and leaves the guest.
+///
+/// Answered once the VM is paused, at once if it already is. After a minute the request fails with
+/// `timed_out`, but the VM keeps pausing. `ResumeVm` calls that off, and then the request fails with
+/// `aborted`.
+#[api_macros::api_type]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PauseVm;
+
+/// Lets a paused VM run again, or calls off a pause in progress.
+#[api_macros::api_type]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumeVm;
+
 /// Cuts the VM's power: stops every vCPU and device, then the VMM process exits.
 ///
-/// Accepted only while the VMM owns a running or paused VM.
+/// Accepted only while the VMM owns a running or paused VM; `busy` while it is pausing.
+///
+/// Answered once the VM is stopping, which cannot be undone. Wait for the process to exit to know
+/// that it has stopped; the exit code tells whether there was a fault.
 #[api_macros::api_type]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PowerOffVm;
 
 /// Shuts down the VMM process from any state; `SIGINT`, `SIGTERM` and `SIGHUP` do the same.
+///
+/// Answered once the shutdown has begun, which cannot be undone. Wait for the process to exit to
+/// know that it is complete; the exit code tells whether there was a fault.
 #[api_macros::api_type]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShutdownVmm;

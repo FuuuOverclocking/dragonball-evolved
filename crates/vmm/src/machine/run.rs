@@ -147,8 +147,10 @@ impl RunningMachine {
                 }
                 return None;
             }
-            // Nothing asks the vCPUs to park yet.
-            VcpuReport::Parked { .. } => return None,
+            VcpuReport::Parked { vcpu, epoch } => MachineInput::Parked {
+                executor: Executor::Vcpu(vcpu),
+                epoch,
+            },
             VcpuReport::SlowExit(slow) => {
                 let outcome = dispatch::handle_slow_access(&mut self.serial, &slow.access);
                 MachineInput::SlowExit {
@@ -231,8 +233,8 @@ mod tests {
             }
             match machine.on_report(report) {
                 Some(MachineInput::SlowExit { reply, .. }) => reply.send(),
+                Some(MachineInput::Parked { .. }) | None => {}
                 Some(_) => panic!("the guest must not stop"),
-                None => {}
             }
         }
     }

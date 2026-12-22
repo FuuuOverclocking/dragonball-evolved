@@ -4,36 +4,21 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::lifecycle::facts::{Executor, ExitFacts, FaultFact, StopCause};
-use crate::lifecycle::step::Step;
+use crate::lifecycle::pausing::Pausing;
+use crate::lifecycle::step::{Effect, Step};
 use crate::lifecycle::stopping::Stopping;
 use crate::lifecycle::vmm::Vmm;
+use crate::vcpu::ParkEpoch;
 
-/// The machine runs; every tracked executor is live.
+/// The executors of a machine that is not stopping, all of them live.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Running {
-    executors: BTreeSet<Executor>,
-}
-
-/// What launching a machine produced.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Spawned {
+pub(crate) struct Live {
     pub executors: BTreeSet<Executor>,
-    /// Faults of the executors that could not be spawned.
-    pub faults: ExitFacts,
+    /// The current round of parking, or the last one while the machine runs.
+    pub epoch: ParkEpoch,
 }
 
-impl Running {
-    /// Tracks a freshly spawned machine; any spawn fault stops it at once.
-    pub(crate) fn start(now: Instant, spawned: Spawned) -> Step {
-        let Spawned { executors, faults } = spawned;
-        let running = Self { executors };
-        if faults == ExitFacts::default() {
-            Step::to(Vmm::Running(running))
-        } else {
-            running.stop(now, faults)
-        }
-    }
-
+impl Live {
     /// Stops the machine because of `facts`.
     pub(crate) fn stop(self, now: Instant, facts: ExitFacts) -> Step {
         Stopping::enter(self.executors, now, facts)
@@ -48,5 +33,47 @@ impl Running {
             FaultFact::ExecutorExitedEarly(executor)
         };
         self.stop(now, ExitFacts::from(StopCause::Fault(fault)))
+    }
+
+    /// Lets every executor run, whether or not it has parked.
+    pub(crate) fn run(self) -> Step {
+        Step::to(Vmm::Running(Running(self))).then(Effect::RunAll)
+    }
+}
+
+/// The machine runs; every executor is told to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Running(Live);
+
+/// What launching a machine produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Spawned {
+    pub executors: BTreeSet<Executor>,
+    /// Faults of the executors that could not be spawned.
+    pub faults: ExitFacts,
+}
+
+impl Running {
+    /// Tracks a freshly spawned machine; any spawn fault stops it at once.
+    pub(crate) fn start(now: Instant, spawned: Spawned) -> Step {
+        let Spawned { executors, faults } = spawned;
+        let live = Live {
+            executors,
+            epoch: ParkEpoch::default(),
+        };
+        if faults == ExitFacts::default() {
+            Step::to(Vmm::Running(Self(live)))
+        } else {
+            live.stop(now, faults)
+        }
+    }
+
+    pub(crate) fn into_live(self) -> Live {
+        self.0
+    }
+
+    /// Starts a new round of parking.
+    pub(crate) fn pause(self) -> Step {
+        Pausing::enter(self.0)
     }
 }

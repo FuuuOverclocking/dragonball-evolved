@@ -111,7 +111,10 @@ fn json_response(status: StatusCode, body: Body) -> Response<Body> {
 fn status_of(kind: ApiErrorKind) -> StatusCode {
     match kind {
         ApiErrorKind::InvalidArgument | ApiErrorKind::Unsupported => StatusCode::BAD_REQUEST,
-        ApiErrorKind::InvalidState => StatusCode::CONFLICT,
+        ApiErrorKind::InvalidState | ApiErrorKind::Busy | ApiErrorKind::Aborted => {
+            StatusCode::CONFLICT
+        }
+        ApiErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
         ApiErrorKind::Overloaded | ApiErrorKind::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
         ApiErrorKind::ReplyDropped | ApiErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }

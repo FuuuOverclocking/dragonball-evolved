@@ -12,7 +12,7 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 use std::{future, io};
 
-use api::instance_info::InstanceInfo;
+use api::instance_info::{InstanceInfo, VmState};
 use api::{ApiError, ApiErrorKind, ApiResult, VmmRequest};
 use logger::{error_unlimited, info_unlimited, warn_unlimited};
 use tokio::sync::{mpsc, watch};
@@ -26,6 +26,7 @@ use crate::lifecycle::{
     Effect, ExitFacts, HostSignal, Input, MachineInput, Next, Spawned, Step, Vmm, VmmExit,
 };
 use crate::machine::{self, BuildError, MachineSpec, MachineSpecDraft, RunningMachine};
+use crate::pause_waiters::PauseWaiters;
 use crate::process_ctx::UpdateLoggerFn;
 use crate::vcpu::RunTarget;
 use crate::vmm_server::VmmServer;
@@ -46,8 +47,11 @@ struct Shell {
     kvm_ctx: KvmContext,
     update_logger: UpdateLoggerFn,
     /// `Some` from a successful launch until teardown, which is as long as the decision layer is
-    /// running or stopping.
+    /// past configuring.
     machine: Option<RunningMachine>,
+    /// The state [`Self::observe`] saw last.
+    state: VmState,
+    pause_waiters: PauseWaiters,
     /// Writes out the console of the launched machine, and outlives it.
     console: Option<ConsoleThread>,
 }
@@ -65,11 +69,13 @@ pub(crate) async fn run(server: VmmServer, ctx: ProcessContext) -> VmmExit {
         kvm_ctx: ctx.kvm_ctx,
         update_logger: ctx.update_logger,
         machine: None,
+        state: VmState::default(),
+        pause_waiters: PauseWaiters::default(),
         console: None,
     };
     let facts = drive(Vmm::default(), &mut shell, &mut sources).await;
 
-    wind_down(sources.requests, shell.console).await;
+    wind_down(sources.requests, shell.pause_waiters, shell.console).await;
 
     let exit = VmmExit::new(facts);
     if exit.code() == 0 {
@@ -80,9 +86,14 @@ pub(crate) async fn run(server: VmmServer, ctx: ProcessContext) -> VmmExit {
     exit
 }
 
-/// Answers the requests still queued, then gives the `console` thread time to write out the guest's
-/// last output.
-async fn wind_down(requests: Option<mpsc::Receiver<VmmRequest>>, console: Option<ConsoleThread>) {
+/// Answers the requests still waiting or queued, then gives the `console` thread time to write out
+/// the guest's last output.
+async fn wind_down(
+    requests: Option<mpsc::Receiver<VmmRequest>>,
+    mut pause_waiters: PauseWaiters,
+    console: Option<ConsoleThread>,
+) {
+    pause_waiters.preempt();
     if let Some(mut requests) = requests {
         requests.close();
         while let Some(request) = requests.recv().await {
@@ -99,12 +110,16 @@ async fn wind_down(requests: Option<mpsc::Receiver<VmmRequest>>, console: Option
 /// Feeds inputs to `vmm` until it decides to exit.
 async fn drive(mut vmm: Vmm, shell: &mut Shell, sources: &mut Sources) -> ExitFacts {
     loop {
+        // Every transition leads back here before the next input, except the one that exits, after
+        // which `wind_down` answers.
+        shell.observe(&vmm);
         let input = tokio::select! {
             biased;
             input = next_request(&mut sources.requests) => input,
             input = next_signals(&mut sources.signals) => input,
             input = next_machine_input(&mut shell.machine) => Input::Machine(input),
             () = sleep_until(vmm.deadline()) => Input::Deadline,
+            () = sleep_until(shell.pause_waiters.deadline()) => continue,
         };
         match shell.execute(vmm.on_input(Instant::now(), input)) {
             ControlFlow::Continue(next) => vmm = next,
@@ -152,6 +167,22 @@ async fn sleep_until(deadline: Option<Instant>) {
 }
 
 impl Shell {
+    /// Does what follows from the current state alone, however the VMM got there.
+    fn observe(&mut self, vmm: &Vmm) {
+        let state = vmm.vm_state();
+        if state != self.state {
+            let from = &self.state;
+            match vmm {
+                Vmm::Stopping(stopping) => {
+                    info_unlimited!("VM state: {from:?} -> {state:?}, {:?}", stopping.facts());
+                }
+                _ => info_unlimited!("VM state: {from:?} -> {state:?}"),
+            }
+            self.state = state;
+        }
+        self.pause_waiters.settle(Instant::now(), vmm);
+    }
+
     /// Executes `step`, and the launch it leads to if any, until the next input is needed.
     fn execute(&mut self, mut step: Step) -> ControlFlow<ExitFacts, Vmm> {
         loop {
@@ -174,6 +205,7 @@ impl Shell {
     fn apply(&mut self, effect: Effect) {
         match effect {
             Effect::Reply(reply, result) => reply.send(result),
+            Effect::AwaitPause(reply) => self.pause_waiters.add(Instant::now(), reply),
             Effect::Reject(request, error) => request.reject(error),
             Effect::DescribeInstance(reply, state) => reply.send(Ok(InstanceInfo {
                 id: self.id.clone(),
@@ -185,6 +217,8 @@ impl Shell {
                     .map_err(|error| ApiError::new(ApiErrorKind::InvalidArgument, error));
                 reply.send(result);
             }
+            Effect::ParkAll(epoch) => self.machine().set_target(RunTarget::Park(epoch)),
+            Effect::RunAll => self.machine().set_target(RunTarget::Run),
             Effect::ExitAll => self.machine().set_target(RunTarget::Exit),
             Effect::CompleteSlowExit(reply) => reply.send(),
             Effect::Teardown(proof) => self
@@ -237,18 +271,25 @@ impl Shell {
 mod tests {
     use std::collections::BTreeSet;
     use std::ops::ControlFlow;
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
+    use api::ApiErrorKind;
     use api::boot::BootConfig;
+    use api::instance_info::VmState;
     use tokio::sync::watch;
+    use tokio::time;
 
-    use super::{Shell, Sources, drive};
+    use super::{Shell, Sources, drive, wind_down};
     use crate::arch::x86_64::pvh;
     use crate::devices::serial::testing::CaptureConsole;
     use crate::host::HostCapabilities;
     use crate::kvm::{KickSignal, KvmContext};
-    use crate::lifecycle::{self, ExitFacts, GuestExitEvent, HostSignal, HostStopTrigger, Running};
+    use crate::lifecycle::{
+        self, ExitFacts, GuestExitEvent, HostSignal, HostStopTrigger, Running, testing,
+    };
     use crate::machine::{self, MachineSpec, MachineSpecDraft, RunningMachine};
+    use crate::pause_waiters::{PAUSE_TIMEOUT, PauseWaiters};
 
     const GUEST_MEMORY_MIB: u32 = 256;
 
@@ -293,6 +334,8 @@ mod tests {
                 kvm_ctx: ctx,
                 update_logger: |_| Ok(()),
                 machine: Some(machine),
+                state: VmState::default(),
+                pause_waiters: PauseWaiters::default(),
                 console: None,
             };
             let (signals_tx, signals) = watch::channel(BTreeSet::new());
@@ -307,7 +350,7 @@ mod tests {
             if let Some(signal) = pre_stop {
                 signals_tx.send(BTreeSet::from([signal])).unwrap();
             }
-            tokio::time::timeout(
+            time::timeout(
                 Duration::from_secs(30),
                 drive(vmm, &mut shell, &mut sources),
             )
@@ -315,6 +358,50 @@ mod tests {
             .expect("machine did not converge within 30s")
         });
         Some((facts, console.contents(), start.elapsed()))
+    }
+
+    /// With a vCPU that never parks, only the time limit gets the client an answer.
+    #[tokio::test]
+    async fn a_pause_that_takes_too_long_wakes_the_loop() {
+        if !Path::new("/dev/kvm").exists() {
+            eprintln!("skipping vmm_main test: /dev/kvm is not available");
+            return;
+        }
+        let mut shell = Shell {
+            id: String::new(),
+            version: String::new(),
+            kvm_ctx: KvmContext::from_dev_path("/dev/kvm").unwrap(),
+            update_logger: |_| Ok(()),
+            machine: None,
+            state: VmState::default(),
+            pause_waiters: PauseWaiters::default(),
+            console: None,
+        };
+        let mut sources = Sources {
+            requests: None,
+            signals: None,
+        };
+        let (sender, receiver) = oneshot::channel();
+        let nearly_due = Instant::now() - PAUSE_TIMEOUT + Duration::from_millis(50);
+        shell.pause_waiters.add(nearly_due, sender.into());
+
+        let answer = tokio::select! {
+            answer = receiver => answer.unwrap(),
+            _ = drive(testing::pausing(1), &mut shell, &mut sources) => panic!("the VMM exited"),
+            () = time::sleep(Duration::from_secs(5)) => panic!("nobody answered"),
+        };
+        assert_eq!(answer.unwrap_err().kind(), ApiErrorKind::TimedOut);
+    }
+
+    /// The last vCPU exiting on its own ends the VMM at once, even in the middle of a pause.
+    #[tokio::test]
+    async fn an_exiting_vmm_answers_whoever_waits_for_a_pause() {
+        let mut pause_waiters = PauseWaiters::default();
+        let (sender, receiver) = oneshot::channel();
+        pause_waiters.add(Instant::now(), sender.into());
+        wind_down(None, pause_waiters, None).await;
+        let answer = receiver.try_recv().unwrap();
+        assert_eq!(answer.unwrap_err().kind(), ApiErrorKind::ShuttingDown);
     }
 
     #[test]

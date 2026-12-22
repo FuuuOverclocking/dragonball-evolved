@@ -23,16 +23,19 @@ use api::{ApiError, ApiErrorKind, VmmOp, VmmRequest};
 
 use crate::lifecycle::configuring::Configuring;
 use crate::lifecycle::facts::{Executor, ExitFacts, HostSignal, HostStopTrigger, StopCause};
+use crate::lifecycle::pausing::{Paused, Pausing};
 use crate::lifecycle::running::Running;
 use crate::lifecycle::step::{Effect, Step};
 use crate::lifecycle::stopping::Stopping;
-use crate::vcpu::SlowReply;
+use crate::vcpu::{ParkEpoch, SlowReply};
 
 /// The VMM in its current lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Vmm {
     Configuring(Configuring),
     Running(Running),
+    Pausing(Pausing),
+    Paused(Paused),
     Stopping(Stopping),
 }
 
@@ -61,6 +64,11 @@ pub(crate) enum MachineInput {
         stop: Option<StopCause>,
         reply: SlowReply,
     },
+    /// An executor left the guest for this round of parking, with nothing of its own in flight.
+    Parked {
+        executor: Executor,
+        epoch: ParkEpoch,
+    },
     Stop(StopCause),
     /// An executor thread exited and has been joined.
     Exited {
@@ -77,6 +85,8 @@ impl Vmm {
         match self {
             Self::Configuring(_) => VmState::Configuring,
             Self::Running(_) => VmState::Running,
+            Self::Pausing(_) => VmState::Pausing,
+            Self::Paused(_) => VmState::Paused,
             Self::Stopping(_) => VmState::Stopping,
         }
     }
@@ -84,7 +94,7 @@ impl Vmm {
     /// Returns when the shell must feed [`Input::Deadline`], if ever.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         match self {
-            Self::Configuring(_) | Self::Running(_) => None,
+            Self::Configuring(_) | Self::Running(_) | Self::Pausing(_) | Self::Paused(_) => None,
             Self::Stopping(state) => Some(state.deadline()),
         }
     }
@@ -101,9 +111,13 @@ impl Vmm {
             }
             // Nobody can configure or start the VM anymore.
             (Self::Configuring(state), Input::RequestsClosed) => state.stop(ExitFacts::default()),
-            (vmm @ (Self::Running(_) | Self::Stopping(_)), Input::RequestsClosed) => Step::to(vmm),
+            (vmm, Input::RequestsClosed) => Step::to(vmm),
             (Self::Stopping(state), Input::Deadline) => state.on_deadline(now),
-            (vmm @ (Self::Configuring(_) | Self::Running(_)), Input::Deadline) => Step::to(vmm),
+            (
+                vmm
+                @ (Self::Configuring(_) | Self::Running(_) | Self::Pausing(_) | Self::Paused(_)),
+                Input::Deadline,
+            ) => Step::to(vmm),
         }
     }
 
@@ -111,7 +125,9 @@ impl Vmm {
     fn stop(self, now: Instant, facts: ExitFacts) -> Step {
         match self {
             Self::Configuring(state) => state.stop(facts),
-            Self::Running(state) => state.stop(now, facts),
+            Self::Running(state) => state.into_live().stop(now, facts),
+            Self::Pausing(state) => state.into_live().stop(now, facts),
+            Self::Paused(state) => state.into_live().stop(now, facts),
             Self::Stopping(state) => state.stop(facts),
         }
     }
@@ -142,7 +158,7 @@ impl Vmm {
                 state.edit(reply, |draft| draft.disks.push(disk.0))
             }
             (
-                vmm @ (Self::Running(_) | Self::Stopping(_)),
+                vmm @ (Self::Running(_) | Self::Pausing(_) | Self::Paused(_) | Self::Stopping(_)),
                 request @ (VmmOp::SetCpus(..)
                 | VmmOp::SetMemoryMib(..)
                 | VmmOp::SetConsole(..)
@@ -151,17 +167,45 @@ impl Vmm {
             ) => vmm.not_now(request, "the VM can only be configured before it starts"),
 
             (Self::Configuring(state), VmmOp::StartVm(_, reply)) => state.start(reply),
-            (vmm @ (Self::Running(_) | Self::Stopping(_)), request @ VmmOp::StartVm(..)) => {
-                vmm.not_now(request, "the VM has already started")
+            (
+                vmm @ (Self::Running(_) | Self::Pausing(_) | Self::Paused(_) | Self::Stopping(_)),
+                request @ VmmOp::StartVm(..),
+            ) => vmm.not_now(request, "the VM has already started"),
+
+            // Asking for the state the VM is in already succeeds, so that clients can retry.
+            (Self::Running(state), VmmOp::PauseVm(_, reply)) => {
+                state.pause().then(Effect::AwaitPause(reply))
             }
+            (vmm @ Self::Pausing(_), VmmOp::PauseVm(_, reply)) => {
+                Step::to(vmm).then(Effect::AwaitPause(reply))
+            }
+            (vmm @ Self::Paused(_), VmmOp::PauseVm(_, reply))
+            | (vmm @ Self::Running(_), VmmOp::ResumeVm(_, reply)) => {
+                Step::to(vmm).then(Effect::Reply(reply, Ok(())))
+            }
+            // Executors that have parked run again, and the others never stop.
+            (Self::Pausing(state), VmmOp::ResumeVm(_, reply)) => {
+                state.into_live().run().then(Effect::Reply(reply, Ok(())))
+            }
+            (Self::Paused(state), VmmOp::ResumeVm(_, reply)) => {
+                state.into_live().run().then(Effect::Reply(reply, Ok(())))
+            }
+            (
+                vmm @ (Self::Configuring(_) | Self::Stopping(_)),
+                request @ (VmmOp::PauseVm(..) | VmmOp::ResumeVm(..)),
+            ) => vmm.not_now(request, "there is no running VM to pause or resume"),
 
             // Stopping requests are answered once the stop has been issued, not once it converges.
-            (Self::Running(state), VmmOp::PowerOffVm(_, reply)) => {
+            (vmm @ (Self::Running(_) | Self::Paused(_)), VmmOp::PowerOffVm(_, reply)) => {
                 let cause = StopCause::Host(HostStopTrigger::PowerOffVm);
-                state
-                    .stop(now, ExitFacts::from(cause))
+                vmm.stop(now, ExitFacts::from(cause))
                     .then(Effect::Reply(reply, Ok(())))
             }
+            (vmm @ Self::Pausing(_), request @ VmmOp::PowerOffVm(..)) => vmm.reject(
+                request,
+                ApiErrorKind::Busy,
+                "the VM is pausing; resume it first, or shut down the VMM",
+            ),
             (vmm @ (Self::Configuring(_) | Self::Stopping(_)), request @ VmmOp::PowerOffVm(..)) => {
                 vmm.not_now(request, "there is no running VM to power off")
             }
@@ -194,22 +238,41 @@ impl Vmm {
                 None => Step::to(vmm),
             }
             .then(Effect::CompleteSlowExit(reply)),
+            (Self::Pausing(state), MachineInput::Parked { executor, epoch }) => {
+                state.parked(executor, epoch)
+            }
+            // A report of a round that is already over.
+            (
+                vmm @ (Self::Running(_) | Self::Paused(_) | Self::Stopping(_)),
+                MachineInput::Parked { .. },
+            ) => Step::to(vmm),
             (vmm, MachineInput::Stop(cause)) => vmm.stop(now, ExitFacts::from(cause)),
             (Self::Running(state), MachineInput::Exited { executor, panicked }) => {
-                state.exited(now, executor, panicked)
+                state.into_live().exited(now, executor, panicked)
+            }
+            (Self::Pausing(state), MachineInput::Exited { executor, panicked }) => {
+                state.into_live().exited(now, executor, panicked)
+            }
+            (Self::Paused(state), MachineInput::Exited { executor, panicked }) => {
+                state.into_live().exited(now, executor, panicked)
             }
             (Self::Stopping(state), MachineInput::Exited { executor, panicked }) => {
                 state.exited(executor, panicked)
             }
-            (vmm @ Self::Running(_), MachineInput::ReportsClosed) => Step::to(vmm),
             (Self::Stopping(state), MachineInput::ReportsClosed) => state.time_out(),
+            (
+                vmm @ (Self::Running(_) | Self::Pausing(_) | Self::Paused(_)),
+                MachineInput::ReportsClosed,
+            ) => Step::to(vmm),
         }
     }
 
     /// Refuses a request that another state would accept.
     fn not_now(self, request: VmmRequest, message: &str) -> Step {
         let kind = match self {
-            Self::Configuring(_) | Self::Running(_) => ApiErrorKind::InvalidState,
+            Self::Configuring(_) | Self::Running(_) | Self::Pausing(_) | Self::Paused(_) => {
+                ApiErrorKind::InvalidState
+            }
             Self::Stopping(_) => ApiErrorKind::ShuttingDown,
         };
         self.reject(request, kind, message)

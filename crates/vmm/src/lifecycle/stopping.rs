@@ -52,6 +52,11 @@ impl Stopping {
         }
     }
 
+    /// Returns the causes to stop recorded so far.
+    pub(crate) fn facts(&self) -> &ExitFacts {
+        &self.facts
+    }
+
     /// Returns when stopping gives up waiting for the pending executors.
     pub(crate) fn deadline(&self) -> Instant {
         self.deadline

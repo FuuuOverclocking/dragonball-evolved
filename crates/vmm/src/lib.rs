@@ -11,6 +11,7 @@ mod lifecycle;
 mod machine;
 #[cfg(test)]
 mod memlab;
+mod pause_waiters;
 mod process_ctx;
 #[cfg(test)]
 mod smoke;
