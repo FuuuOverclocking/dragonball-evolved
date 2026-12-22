@@ -1,6 +1,6 @@
 # vCPU slow exit 应该在哪里处理 (调研草案)
 
-> 状态: 调研草案 (2026-12-20); §6 的建议已采纳 (2026-12-21, 见 `step2.md` §8), §6.1 的步骤 1, 2, 4 已完成, 步骤 3 未做. 关联: `threading.md` §2.1, `lifecycle-concurrency.md` (下称 LC), `pci.md`, `virtio.md`, `docs/specs/lifecycle/`.
+> 状态: 调研草案 (2026-12-20); §6 的建议已采纳 (2026-12-21), §6.1 的步骤 1, 2, 4 已完成, 步骤 3 未做. 关联: `threading.md` §2.1, `lifecycle-concurrency.md` (下称 LC), `pci.md`, `virtio.md`, `docs/specs/lifecycle/`.
 >
 > 更新 (2026-12-21): 本文的测量和行号基于 2026-12-20 的工作区. §1 的问题 1 (stdout 阻塞, 即 §6.1 步骤 1) 此后已在工作区实现修复, 见 `console.md` §2.1; 本文未复测.
 >

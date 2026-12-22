@@ -335,7 +335,7 @@ loop {
 
 ## 7. 第 2 步规约范围 (`QuiesceAndStop.tla`)
 
-下一步在 `docs/specs/lifecycle/QuiesceAndStop.tla` 编写 TLA+ 并发协议规约并用 TLC 做穷尽模型检验 (方法论对齐 `docs/specs/q5/Q5Retire.tla`).
+规约为 `docs/specs/lifecycle/QuiesceAndStop.tla`, 用 TLC 做穷尽模型检验 (方法论对齐 `docs/specs/q5/Q5Retire.tla`). vCPU 与等待者部分已完成, 结果见 `docs/specs/lifecycle/README.md`; Worker 与内存 retire 部分在 virtio 之后做.
 
 ### 7.1 建模参与方与状态变量
 
@@ -369,7 +369,7 @@ loop {
 
 ## 8. 对 `docs/lifecycle.md` 的修订建议
 
-已于 2026-12-21 合入 (`docs/drafts/step2.md` T4). 内容去向:
+已于 2026-12-21 合入. 内容去向:
 
 | 主题 | `docs/lifecycle.md` |
 | :--- | :--- |
@@ -405,7 +405,7 @@ loop {
 | `Pausing` 默认超时 | 默认超时 1 分钟; 不提供单个请求的超时覆盖 (调用侧已有 `VmmClient::call_timeout`) | 2026-12-14 |
 | `Pausing` 超时策略 | 暂不提供可替换的超时策略 | 2026-12-14 |
 | fixed buffer `memlab` 探针 | `io_uring` fixed buffer 的 `memlab` 探针推后到后续性能优化阶段 | 2026-12-14 |
-| S1-S8 | 规约第 1 步发现的 8 处歧义按 `docs/drafts/step2.md` §6.2 的建议确定, 已改入本文 §2.2、§4 与 §7.1 | 2026-12-19 |
+| S1-S8 | 规约第 1 步发现的 8 处歧义已确定, 见 `docs/specs/lifecycle/README.md` §6, 已改入本文 §2.2、§4 与 §7.1 | 2026-12-19 |
 | M-a / M-b / M-c / fixed buffer | 内存侧决定: 基线 vCPU 不注册 QSBR 读者; `online` 态不得等待/轮询 grace; 全 Worker 停靠后 retire 单调递减; fixed buffer 建模为长期 pin 投影纳入统一 retire (`Idle` Worker 仍响应撤销) | 2026-12-14 |
 
 ### 9.2 仍待确认

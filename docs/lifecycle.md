@@ -66,7 +66,9 @@ pub enum Guest {
 
 由于不可逆的停机拆到了顶层 `Vmm::Stopping`, `Guest::Busy` 的职责保持纯粹: 它只表达**完成后仍留在 `Owned` 内的互斥变更**.
 
-`Busy` 只用于推进依赖其他执行体 (§2.3) 的操作, 例如 `Pausing` 要等每个 vCPU 停靠. 只依赖宿主内核且耗时有界的操作 (例如建机) 同步执行, 不设 `Busy` 状态: 期间到达的请求与信号只是推迟, 不会丢失. 恢复也没有 `Busy` 状态, 因为它的每一步都不需要等待.
+`Busy` 只用于推进依赖其他执行体 (§2.3) 的操作, 例如 `Pausing` 要等每个 vCPU 停靠. 只依赖宿主内核且耗时有界的操作 (例如建机) 同步执行, 不设 `Busy` 状态: 期间到达的请求与信号只是推迟, 不会丢失. 建机实测 11-17 ms (1 到 128 个 vCPU). 恢复也没有 `Busy` 状态, 因为它的每一步都不需要等待.
+
+宿主操作可能耗时到秒级或无限挂起时, 就不能再同步执行, 需要交给后台任务并增加对应的 `Busy` 状态. 已知的候选: 大内存预分配或 hugetlb 预留, VFIO DMA 映射, 快照内存读写, 打开可能挂起的存储 (如 NFS). 后台任务的执行方式待定, 见 `docs/drafts/threading.md` §5.
 
 "已构建但从未运行" 与 "冷恢复完成" 不单设状态, 统一为 `Guest::Paused`.
 
@@ -113,6 +115,8 @@ stateDiagram-v2
 - **`vmm-main` 的主循环从不等待其他执行体或外部进程**. 其他执行体可以等待它, 所以等待关系不会成环 (C1). 主循环结束后的收尾可以等待, 但必须有时限.
 - **`vmm-main` 下发目标, 而不是命令**. 每个 vCPU 有一个 `RunTarget` 槽 (`Run`, `Park(epoch)`, `Exit`), vCPU 总是按最新的值行动, 被覆盖的旧目标不需要撤销. `Exit` 是最终值, 写入后不再改变 (C2). `epoch` 标识是哪一轮暂停, 使上一轮迟到的停靠回执不会算进这一轮.
 - **决策与副作用分开**. 状态转移是纯函数, 产出效果列表, 由外壳依次执行. 答复请求也是一种效果, 或者由转移后的状态决定 (§3.5).
+  - **准入与分发是同一张表**: `Vmm::on_request` 对 (状态, 请求) 穷举匹配, 每一格要么转移, 要么拒绝. 新增状态或请求时, 没有决定准入就无法编译.
+  - **决策层不读时钟**: 当前时间随输入传入. 会改变状态的期限 (停机超时) 记在状态里, 到期作为输入送回; 只影响答复的期限 (暂停的等待者) 归外壳.
 
 ## 3. 操作分类
 
@@ -225,6 +229,7 @@ pub struct ExitFacts {
 - **等待集合与完成证明**: `Stopping` 维护待退出的执行体集合 (`vCPU` 与异步设备任务), 全部回收后产生 `AllExited` 证明令牌; 若到达停机超时仍未收齐, 则向 `ExitFacts` 记入 `StoppingTimeout` 事实并结束等待.
 - **`AllExited` 把守 guest 内存的释放 (C8)**: 只有持有该证明才能 `munmap` guest 内存, 并且要先释放设备与 `KvmVm`. 停机超时后拿不到证明, 可能仍有线程持有 guest 内存的地址, 此时跳过 `munmap`, 由内核在进程退出时回收.
 - **停机不可逆 (C7)**: 停机期间到达的其他原因只并入 `ExitFacts`, 不重置期限, 也不离开 `Stopping`.
+- **`vmm-main` 自己 panic 时, 整个进程退出**: 记日志后以非零码退出, 不由其他线程接管. 此时没有 `AllExited`, 所以 guest 内存不会被提前释放.
 - **终结分流纯函数化**:
   - 决策层通过纯函数 `should_error_hold(&facts, &policy) -> bool` 判断去向: 仅当开启了 `error_hold` 且存在异常事实时进入 `Vmm::ErrorHeld`, 否则将完整 `ExitFacts` 记录到日志并由纯函数 `derive_exit_code(&facts)` 决定进程退出码.
   - 注意运行期致命错误若命中 `error_hold` (目的是保留内存与寄存器现场供 GDB/dump 排查), 应仅踢停 vCPU 冻结执行并直接转入 `ErrorHeld`, 避免经由 `Stopping` 释放内存映射与 `VmFd`.
@@ -280,4 +285,13 @@ pub struct GracefulShutdown {
 | guest 复位后退出 | 已实现; 还没有 `RebootPolicy` 配置项 | `lifecycle/facts.rs` |
 | `Importing`, `ErrorHeld`, `PressPowerButton`, `ResetVm`, `ShutdownWithStrategy` | 未实现 | - |
 
-代码没有 `Owned` 与 `Guest` 这两层嵌套: `Running`, `Pausing`, `Paused` 直接是 `Vmm` 的变体, 共有的数据放在 `Live` 中. 嵌套在本文中表达的约束 (只有持有机器时才有运行状态) 仍然成立, 因为只有这几个状态类型持有 `Live`.
+代码中每个状态是一个类型, 转移按值消耗旧状态, 统一返回 `Step` (效果与后继状态). 代码没有 `Owned` 与 `Guest` 这两层嵌套: `Running`, `Pausing`, `Paused` 直接是 `Vmm` 的变体, 共有的数据放在 `Live` 中. 嵌套在本文中表达的约束 (只有持有机器时才有运行状态) 仍然成立, 因为只有这几个状态类型持有 `Live`.
+
+留到以后的工作:
+
+| 工作 | 时机 | 见 |
+| :--- | :--- | :--- |
+| 规约加入 Worker 与内存 retire | virtio 之后 | `docs/specs/lifecycle/README.md` §7 |
+| 时间锚点, 停表与恢复时的时钟修正 | 快照之前 | `docs/drafts/clock-survey.md` |
+| 统计慢路径退出次数与 `vmm-main` 单次处理的最长耗时 | virtio-pci 之前 | `docs/drafts/slow-exit.md` §6 |
+| 后台任务的执行方式 | 第一次需要时 | `docs/drafts/threading.md` §5 |

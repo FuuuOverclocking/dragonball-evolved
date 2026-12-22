@@ -395,6 +395,7 @@ crates/memory/src/
 7. **`ReadZero` 前置问题**: 未来支持 DAX / GPU blob / `SHMEM_MAP` 前, 须先解决只读匿名 `MAP_FIXED` 写访问导致 `KVM_RUN` 返回 `-EFAULT`、VMA 切分撞上 `max_map_count` 以及与其他投影 retire 配合三项问题.
 8. **`virtio-queue` 短视图与后备扩展**: 待 `virtio` crate 落地后补入 `ShortView<'r>` 的 `vm_memory::GuestMemory` 适配; 后续按需支持 `File` 与 hugetlbfs 后备.
 9. **`docs/crates.md` 修订**: 待 M4 收敛时同步更新 `memory` crate 的职责描述.
+10. **guest 内存布局的归属**: 布局与体系结构和机型都相关 (例如 x86-64 的 32 位 MMIO 空洞, 超过约 3 GiB 的内存要放到 4 GiB 以上), 以后需要一个专门的模块负责. 目前由 `crates/vmm/src/machine/build.rs` 处理.
 
 ## 15. 下一步
 

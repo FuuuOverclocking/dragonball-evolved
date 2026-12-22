@@ -44,3 +44,15 @@ crates/vmm/src/
 │   └── dispatch.rs     # VcpuSlowExit 具体枚举分发 (PciEcam, PciBar, AcpiPm, Serial)
 └── vcpu/               # vCPU 线程生命周期, 慢路径转发, immediate_exit 收敛协议
 ```
+
+## 5. 后台任务的执行方式 (待定)
+
+`vmm-main` 上只同步执行耗时有界的宿主操作 (判据见 `docs/lifecycle.md` §2.2). 第一次出现不满足判据的操作时, 再从下面选一种. 三种方案的接口相同: 提交任务, 结果作为输入回到 `vmm-main` 的循环.
+
+| 方案 | 优点 | 问题 |
+| :--- | :--- | :--- |
+| A. tokio `spawn_blocking` | 不需要新代码; 任务 panic 变成 `JoinError`, 不会带走 `vmm-main` | 运行时析构会无限等待未完成的阻塞任务, 须手动构建运行时并以 `shutdown_background` 结束; 线程按需创建, 与将来禁止 `clone` 的 seccomp 规则冲突 |
+| B. 每个任务一个 `std` 线程, 用 oneshot 回传结果 | 线程名可控; 进程退出时直接回收 | 要自己处理 panic 与结果回传; seccomp 问题同 A |
+| C. 启动时创建的专用 spawner 线程 | 线程在安装 seccomp 之前创建, 两者兼容 | 代码最多; 任务串行 |
+
+倾向: 第一次需要时用 A, 安装 seccomp 时换成 C. 若届时已改用自己的运行时, 需重新比较. 读取内核镜像可以作为第一个任务, 它能与 KVM 初始化同时进行.

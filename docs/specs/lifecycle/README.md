@@ -1,12 +1,11 @@
 # 静止与停机 (`QuiesceAndStop`) TLA+ 规约与 TLC 检查记录
 
-> 规约文件: `docs/specs/lifecycle/QuiesceAndStop.tla`. 依据: `docs/drafts/lifecycle-concurrency.md` (下称 LC) §2、§4、§6、§7. 当前为第 1 步 (`docs/drafts/step2.md` §5): `vmm-main` + `N` 个 vCPU + `Pause` 等待者. Worker、`Core` 借还与内存 retire 留给第 2 步.
+> 规约文件: `docs/specs/lifecycle/QuiesceAndStop.tla`. 依据: `docs/drafts/lifecycle-concurrency.md` (下称 LC) §2、§4、§6、§7. 当前为第 1 步: `vmm-main` + `N` 个 vCPU + `Pause` 等待者. Worker、`Core` 借还与内存 retire 留给第 2 步, 在 virtio 之后做 (§7).
 
 ## 1. 范围
 
 - **包含**: vCPU 单循环收敛 (多段慢路径、`immediate_exit`、只在 `EINTR` 读 `RunTarget`、`Parked(epoch)` 回执), `Pausing` 两阶段静止 (Stage 2 为一个原子动作), 多等待者各自超时, `Resume` (从 `Paused` 恢复, 以及从 `Pausing` 显式中止), `PowerOffVm` 准入 (在 `Pausing` 中拒绝), `ShutdownVmm` / 宿主信号 / guest 退出抢占合流进入 `Stopping`, `Stopping` 收敛 (`AllExited` 门控 munmap, `StoppingTimeout` 跳过 munmap).
-- **不包含**: 建机 (同步完成, 规约从 `Running` 开始, step2.md §4.1); Worker、`Core`、retire/QSBR (C5、C6、C10、C12 与 LC §7.2 负例 b、d); `error_hold` / `ErrorHeld`; `Busy(Resuming)` (见疑点 3); Handover.
-- **为第 2 步预留的接口**: `Stage1Complete` 目前只有 `parkedSeen = Vcpus` 一个合取项, 第 2 步加上 "全部 Worker 归还 `Core`" 与 `retires = {}`; `StopWith` 在抢占时还要给 Worker 发 `Exit`; `RecvExited` 的执行体集合要加上 Worker; `C4_AllParked` 与 `C14_RunningTargets` 中已注明要补的 Worker 部分.
+- **不包含**: 建机 (同步完成, 规约从 `Running` 开始, 见 `docs/lifecycle.md` §2.2); Worker、`Core`、retire/QSBR (C5、C6、C10、C12 与 LC §7.2 负例 b、d); `error_hold` / `ErrorHeld`; `Busy(Resuming)` (见疑点 3); Handover.
 
 ## 2. 模型与实现的对应关系
 
@@ -128,6 +127,11 @@ cd docs/specs/lifecycle
 
 负例找到反例就停, 多 worker 下每次运行的状态数和反例长度会略有不同. 通过的配置状态数固定. 负例 b、d 属于第 2 步 (Worker、retire).
 
+### 证明力的边界
+
+- C11、C13, 以及 C9 中非 `Pause` 请求的部分, 在正例中由动作的写法直接成立. 规约只是写明约定, 并能识别违反它的写法; 代码是否遵守, 由 §2 所述的测试检查.
+- 用 TLC 的 `-coverage` 确认过 `Safety.cfg` 中每个协议动作都执行过, 不是因为动作走不到而通过 (2026-12-18).
+
 ### 反例摘要
 
 1. **`NegSingleReentry` (13 步)**: `w1` 发起 `Pausing(1)`; `v1` 执行跨页 MMIO, 第 1 段转为慢路径; kick 到达 (`immediate_exit = 1`); `vmm-main` 应答第 1 段; `v1` 只重入一次, 把第 2 段当作已收敛, 读到 `Park(1)` 后停靠, 此时 `frags = 1` (指令做了一半); `v2` 正常停靠; Stage 1 满足, 进入 `Paused`. `C4_AllParked` 中的 `frags = 0` 不成立. (若把 `C3_ConvergedAtEintr` 也加进这个配置, 会在 `v1` 错误收敛的那一步就报错.)
@@ -139,7 +143,7 @@ cd docs/specs/lifecycle
 
 ## 6. 疑点 (LC 中有歧义或需要补充的地方)
 
-规约在每处都取最保守的读法, 并在此列出. 以下描述的是 2026-12-19 之前的 LC 文本; 8 处均已按规约的读法确定并改入 LC (决定与编号 S1-S8 见 `docs/drafts/step2.md` §6.2). 其中第 2 条定为: `Paused` 中的 `PauseVm` 与 `Running` 中的 `ResumeVm` 回 `Ok`, `Stopping` 中回 `ShuttingDown`. 第 1 条的采集细节仍归时钟专题, 第 7 条由实现负责.
+规约在每处都取最保守的读法, 并在此列出. 以下描述的是 2026-12-19 之前的 LC 文本; 8 处均已按规约的读法确定并改入 LC (2026-12-19, 编号 S1-S8 对应下面第 1-8 条). 其中第 2 条定为: `Paused` 中的 `PauseVm` 与 `Running` 中的 `ResumeVm` 回 `Ok`; 二者在 `Stopping` 中回 `ShuttingDown`, 在 `Configuring` 中回 `InvalidState`. 第 1 条的采集细节仍归时钟专题, 第 7 条由实现负责.
 
 1. **Stage 2 的 TSC 采集由谁执行 (LC §4.1)**: 原文说 "各已停靠 vCPU 在本地线程采集 TSC". 若在 Stage 2 时才让 vCPU 采集, `vmm-main` 就要等 vCPU 回应, 既不是原子步, 也在等待图中引入了 `vmm-main -> vcpu` 的边 (违反 C1). 规约按 "vCPU 在停靠时采集并随 `Parked(epoch)` 一并上报" 处理, 使 Stage 2 保持原子且不等待. 最终方案待时钟专题决定.
 2. **不匹配状态下的请求怎么回复**: LC 没有说明 `Paused` 中收到 `Pause`、`Running` 中收到 `Resume`、`Stopping` 中收到 `Pause`/`Resume` 时如何回复. 规约一律立即回复且不改变任何状态 (`Paused` 中的 `Pause` 回 `Ok`, 其余拒绝或空操作). 性质只依赖 "恰好回复一次且不改状态", 具体错误种类需在 API 层确定.
@@ -149,3 +153,14 @@ cd docs/specs/lifecycle
 6. **epoch 必须两侧都用到**: vCPU 的等待条件应是 "`RunTarget` 不等于自己停靠时的 `Park(e)`", `vmm-main` 只计入等于当前 `epoch` 的 `Parked` 回执. `NegNoEpoch.cfg` 去掉后者的检查, 得到中止后立即再次暂停时把上一轮的旧回执算进本轮的反例 (违反 C4).
 7. **kicker 注册前发起 `Pausing` 的竞态 (实现注意, 未建模)**: 若某 vCPU 的 `Started { kicker }` 回执还没被处理就开始 `Pausing`, 对它的 kick 发不出去; 若 guest 正停在内核 `HLT`, 它永远不会返回 `EINTR`, `Pausing` 只能靠等待者超时报告, 本身无法完成. 已实现: 收到 `Started` 时, 只要目标槽不是 `Run` 就补 kick (`machine/run.rs` `VcpuHandle::started`), 由测试 `a_target_set_before_the_vcpus_report_in_reaches_them_all` 覆盖. 规约从全部 kicker 已注册的 `Running` 开始, 看不到这个窗口.
 8. **vCPU 上报 guest 退出后的状态**: LC §2.2 与 §7.1 的 vCPU 状态表没有覆盖 "已上报 `Stop`, 正在等 `Exit`" (代码中是 `wait_for_exit`). 规约加了 `Held` 状态. 在 `Pausing` 中它不会停靠, Stage 1 因此不会完成, 但 `vmm-main` 处理该回执时必然抢占进入 `Stopping`, 所以没有问题. 若以后实现 `error_hold`, 这个状态还需要能响应 `Park`.
+
+## 7. 第 2 步: Worker 与内存 retire (virtio 之后)
+
+范围见 LC §7: 新增 C5、C6、C10、C12, 补全 C4 与 C14 的 Worker 部分, 以及 LC §7.2 的负例 b、d. 现有规约要改的地方:
+
+- `Stage1Complete` 目前只有 `parkedSeen = Vcpus` 一个合取项, 加上 "全部 Worker 归还 `Core`" 与 `retires = {}`;
+- `StopWith` 在抢占时还要给 Worker 发 `Exit`;
+- `RecvExited` 的执行体集合加上 Worker;
+- `C4_AllParked` 与 `C14_RunningTargets` 中已注明要补的部分.
+
+在此之前, 代码中 Worker 的停靠, 以及它与 retire 的配合, 没有规约依据, 只能靠测试 (retire 本身的规约见 `docs/specs/q5/`).
