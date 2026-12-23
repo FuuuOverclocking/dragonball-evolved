@@ -2,7 +2,7 @@
 
 > 状态: 草案. 拆分自原 `docs/drafts/crates.md` (切面 3), 参考 Virtio 1.4 规范与 QEMU, Cloud Hypervisor, Firecracker 源码. §1-§3 已实现.
 >
-> 前置: `threading.md`; 门铃 ioeventfd 与 MSI-X 路由见 `pci.md`; 暂停时的 Worker 停靠见 `snapshot.md`.
+> 前置: `threading.md`; 门铃 ioeventfd 与 MSI-X 路由见 `pci.md`; 暂停时的 Worker 停靠见 §2 与 `lifecycle-concurrency.md` §3.3.
 
 ## 1. 传输层 (已实现, 2026-12-21)
 

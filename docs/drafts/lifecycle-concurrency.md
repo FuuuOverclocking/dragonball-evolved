@@ -123,7 +123,7 @@ loop {
 | `rep_insb_into_ram_stops_at_iteration_boundary` | `rep insb` (`ES:DI=0x1800, CX=8, DX=0x3f8`) 接 `out 0x3f9, al`, 首 exit 后置 `immediate_exit=1` | `IoIn(0x3f8, len=8)` -> `Interrupted` (`extra_exits=0`); RAM `0x1800..0x1808` 写入全部 8 字节, `completed=8, cx=0, rdi=0x1808, rip=0x1000`; 随后恢复 `run()` 直接落到 `IoOut(0x3f9)` 无重复 `IoIn` | KVM 批量提交 8 字节并在耗尽读缓冲时跳过 `RIP` 写回 (`linux/arch/x86/kvm/emulate.c:5216-5234,5542-5558`), 停在 `cx=0, rip=0x1000` 的合法架构边界 (x86 上 `CX=0` 的 `rep insb` 为空操作, 恢复即推进无重复 I/O) |
 | `kick_during_in_kernel_hlt_returns_eintr` | `hlt; jmp $`, 跨线程 `VcpuKicker::kick()` 连续 2 轮 | Round 1 与 Round 2 均返回 `Interrupted`, 两轮均保持 `mp_state=3 (KVM_MP_STATE_HALTED)`, `rip=0x1001` | 信号可随时打断内核态 `vcpu_block` 返回 `EINTR` 且不篡改 `HALTED` 状态, 重复重入与 kick 均不卡死 |
 
-- **对已有草案的修正注记**: `docs/drafts/snapshot.md:24` 原称 "必须再次进入 `KVM_RUN` (带 `immediate_exit = 1`) 收到 `-EINTR`" 的单次表述对跨页多段 MMIO 不成立 (上述前两条探针已实证第 1 次重入收到第 2 段 `MmioWrite`/`MmioRead` 而非 `Interrupted`). 本文档已将其修正为 `while` 收敛循环 (`snapshot.md` 原文暂不修改, 列入 §9).
+- **对已有草案的修正注记**: `docs/drafts/snapshot.md` 的旧版原称 "必须再次进入 `KVM_RUN` (带 `immediate_exit = 1`) 收到 `-EINTR`" 的单次表述对跨页多段 MMIO 不成立 (上述前两条探针已实证第 1 次重入收到第 2 段 `MmioWrite`/`MmioRead` 而非 `Interrupted`). 本文档已将其修正为 `while` 收敛循环 (`snapshot.md` 原文暂不修改, 列入 §9).
 
 ### 2.4 延迟应答 (2026-12-21, 尚无使用者)
 
@@ -450,5 +450,4 @@ loop {
 ### 9.3 后续清理与合入项
 
 - **已提交博客勘误**: `docs/blog/vmm-memory-6-publish-and-reclaim.md:73` 仍写道 "every vCPU thread and in-process device worker registers as a participant", 后续需按决定 M-a 修订为 "设备 Worker 与按需短暂 online 的 `vmm-main` 注册为 QSBR 读者; 基线中 vCPU 不解引用 guest HVA 故不注册".
-- **旧草案对齐**: `docs/drafts/snapshot.md:24` 的 "单次 `KVM_RUN` 收敛" 措辞需在快照阶段修订为单循环收敛.
 - **启用 `io_uring` fixed buffer 前的 `memlab` 探针 (已决定推后)**: 未来作为性能优化引入前须实测确认: (a) `memfd`/shmem 区段能以长期 pin 方式注册; (b) pin 之后执行 `PUNCH_HOLE` 是否复现视图分裂; (c) 槽位更新/注销后 pin 的精确释放时机; 届时在 `crates/memory/src/retire.rs` 的 `Projection` 枚举中增加对应变体.

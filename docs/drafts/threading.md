@@ -25,7 +25,7 @@
 ### 2.3 Typestate 与能力句柄表达生命周期与独占权
 
 - virtio 设备的 `Inactive` / `Running` / `Resetting` 分离, 见 `virtio.md`.
-- `Busy(Pausing) -> Paused` 两阶段收敛, 见 `snapshot.md`.
+- `Busy(Pausing) -> Paused` 两阶段收敛, 见 `lifecycle-concurrency.md` §4.1.
 - 宿主 stdio 最多归一个设备, 由 `MachineSpec` 检查, 见 `console.md` §1.
 
 ## 3. 不变量
