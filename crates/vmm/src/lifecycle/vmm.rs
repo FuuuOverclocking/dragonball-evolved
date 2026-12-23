@@ -6,7 +6,8 @@
 //! # Invariants
 //!
 //! - **Every request is answered exactly once:** its reply token is moved into exactly one
-//!   [`Effect`], or into the [`Launch`](super::configuring::Launch) that moves it into one.
+//!   [`Effect`], or into the [`Launch`](super::configuring::Launch) that moves it into one. What the
+//!   VMM is busy with for some time hands its token back in the [`Input`] that ends it.
 //! - **One admission table:** [`Vmm::on_request`] is a single exhaustive match over states and
 //!   requests, so a new state or request does not compile until its admission is decided, and a
 //!   request cannot be admitted without a transition to run.
@@ -19,12 +20,15 @@ use std::time::Instant;
 use api::instance_info::VmState;
 use api::logger::UpdateLogger;
 use api::machine::{SetCpus, SetMemoryMib};
-use api::{ApiError, ApiErrorKind, VmmOp, VmmRequest};
+use api::{ApiError, ApiErrorKind, ApiResult, ReplyToken, VmmOp, VmmRequest};
+use primitive::VcpuId;
 
 use crate::lifecycle::configuring::Configuring;
 use crate::lifecycle::facts::{Executor, ExitFacts, HostSignal, HostStopTrigger, StopCause};
+use crate::lifecycle::importing::Importing;
 use crate::lifecycle::pausing::{Paused, Pausing};
-use crate::lifecycle::running::Running;
+use crate::lifecycle::running::{Running, Spawned};
+use crate::lifecycle::saving::Saving;
 use crate::lifecycle::step::{Effect, Step};
 use crate::lifecycle::stopping::Stopping;
 use crate::vcpu::{ParkEpoch, SlowReply};
@@ -33,9 +37,11 @@ use crate::vcpu::{ParkEpoch, SlowReply};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Vmm {
     Configuring(Configuring),
+    Importing(Importing),
     Running(Running),
     Pausing(Pausing),
     Paused(Paused),
+    Saving(Saving),
     Stopping(Stopping),
 }
 
@@ -53,6 +59,18 @@ pub(crate) enum Input {
     /// Every host signal received so far, including ones seen before; never empty.
     Signals(BTreeSet<HostSignal>),
     Machine(MachineInput),
+    /// The machine was built from a snapshot, or why not. Comes once for each
+    /// [`Effect::StartRestore`], unless that was abandoned.
+    Restored {
+        reply: ReplyToken<ApiResult<()>>,
+        built: ApiResult<Spawned>,
+    },
+    /// Saving the machine has ended, and how. Comes once for each [`Effect::StartSave`], unless that
+    /// was abandoned.
+    Saved {
+        reply: ReplyToken<ApiResult<()>>,
+        result: ApiResult<()>,
+    },
     /// The time [`Vmm::deadline`] asked to be woken at.
     Deadline,
 }
@@ -70,6 +88,8 @@ pub(crate) enum MachineInput {
         executor: Executor,
         epoch: ParkEpoch,
     },
+    /// A vCPU reported its state, or that it cannot.
+    Captured(VcpuId),
     Stop(StopCause),
     /// An executor thread exited and has been joined.
     Exited {
@@ -85,9 +105,11 @@ impl Vmm {
     pub(crate) fn vm_state(&self) -> VmState {
         match self {
             Self::Configuring(_) => VmState::Configuring,
+            Self::Importing(_) => VmState::Importing,
             Self::Running(_) => VmState::Running,
             Self::Pausing(_) => VmState::Pausing,
             Self::Paused(_) => VmState::Paused,
+            Self::Saving(_) => VmState::Saving,
             Self::Stopping(_) => VmState::Stopping,
         }
     }
@@ -95,7 +117,12 @@ impl Vmm {
     /// Returns when the shell must feed [`Input::Deadline`], if ever.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         match self {
-            Self::Configuring(_) | Self::Running(_) | Self::Pausing(_) | Self::Paused(_) => None,
+            Self::Configuring(_)
+            | Self::Importing(_)
+            | Self::Running(_)
+            | Self::Pausing(_)
+            | Self::Paused(_)
+            | Self::Saving(_) => None,
             Self::Stopping(state) => Some(state.deadline()),
         }
     }
@@ -112,11 +139,24 @@ impl Vmm {
             }
             // Nobody can configure or start the VM anymore.
             (Self::Configuring(state), Input::RequestsClosed) => state.stop(ExitFacts::default()),
+            (Self::Importing(state), Input::RequestsClosed) => state.stop(ExitFacts::default()),
             (vmm, Input::RequestsClosed) => Step::to(vmm),
+            (Self::Importing(state), Input::Restored { reply, built }) => {
+                state.finish(now, reply, built)
+            }
+            (_, Input::Restored { .. }) => unreachable!("only a VMM that is importing gets there"),
+            (Self::Saving(state), Input::Saved { reply, result }) => {
+                state.finish().then(Effect::Reply(reply, result))
+            }
+            (_, Input::Saved { .. }) => unreachable!("only a VMM that is saving gets there"),
             (Self::Stopping(state), Input::Deadline) => state.on_deadline(now),
             (
-                vmm
-                @ (Self::Configuring(_) | Self::Running(_) | Self::Pausing(_) | Self::Paused(_)),
+                vmm @ (Self::Configuring(_)
+                | Self::Importing(_)
+                | Self::Running(_)
+                | Self::Pausing(_)
+                | Self::Paused(_)
+                | Self::Saving(_)),
                 Input::Deadline,
             ) => Step::to(vmm),
         }
@@ -126,9 +166,11 @@ impl Vmm {
     fn stop(self, now: Instant, facts: ExitFacts) -> Step {
         match self {
             Self::Configuring(state) => state.stop(facts),
+            Self::Importing(state) => state.stop(facts),
             Self::Running(state) => state.into_live().stop(now, facts),
             Self::Pausing(state) => state.into_live().stop(now, facts),
             Self::Paused(state) => state.into_live().stop(now, facts),
+            Self::Saving(state) => state.into_live().stop(now, facts).then(Effect::AbandonJob),
             Self::Stopping(state) => state.stop(facts),
         }
     }
@@ -165,7 +207,11 @@ impl Vmm {
                 state.edit(reply, |draft| draft.console = Some(console.0))
             }
             (
-                vmm @ (Self::Running(_) | Self::Pausing(_) | Self::Paused(_) | Self::Stopping(_)),
+                vmm @ (Self::Running(_)
+                | Self::Pausing(_)
+                | Self::Paused(_)
+                | Self::Saving(_)
+                | Self::Stopping(_)),
                 request @ (VmmOp::SetCpus(..)
                 | VmmOp::SetMemoryMib(..)
                 | VmmOp::SetBoot(..)
@@ -177,9 +223,46 @@ impl Vmm {
 
             (Self::Configuring(state), VmmOp::StartVm(_, reply)) => state.start(reply),
             (
-                vmm @ (Self::Running(_) | Self::Pausing(_) | Self::Paused(_) | Self::Stopping(_)),
+                vmm @ (Self::Running(_)
+                | Self::Pausing(_)
+                | Self::Paused(_)
+                | Self::Saving(_)
+                | Self::Stopping(_)),
                 request @ VmmOp::StartVm(..),
             ) => vmm.not_now(request, "the VM has already started"),
+
+            (Self::Configuring(state), VmmOp::RestoreVm(config, reply)) => {
+                state.restore(config, reply)
+            }
+            (
+                vmm @ (Self::Running(_)
+                | Self::Pausing(_)
+                | Self::Paused(_)
+                | Self::Saving(_)
+                | Self::Stopping(_)),
+                request @ VmmOp::RestoreVm(..),
+            ) => vmm.not_now(request, "the VMM has a VM already"),
+            // Any of these may be possible once it turns out whether there is a VM.
+            (
+                vmm @ Self::Importing(_),
+                request @ (VmmOp::SetCpus(..)
+                | VmmOp::SetMemoryMib(..)
+                | VmmOp::SetBoot(..)
+                | VmmOp::AddDisk(..)
+                | VmmOp::SetSerial(..)
+                | VmmOp::AddVirtioConsole(..)
+                | VmmOp::SetConsole(..)
+                | VmmOp::StartVm(..)
+                | VmmOp::RestoreVm(..)
+                | VmmOp::PauseVm(..)
+                | VmmOp::ResumeVm(..)
+                | VmmOp::SaveSnapshot(..)
+                | VmmOp::PowerOffVm(..)),
+            ) => vmm.reject(
+                request,
+                ApiErrorKind::Busy,
+                "the VM is being restored; wait until that is done, or shut down the VMM",
+            ),
 
             // Asking for the state the VM is in already succeeds, so that clients can retry.
             (Self::Running(state), VmmOp::PauseVm(_, reply)) => {
@@ -190,6 +273,10 @@ impl Vmm {
             }
             (vmm @ Self::Paused(_), VmmOp::PauseVm(_, reply))
             | (vmm @ Self::Running(_), VmmOp::ResumeVm(_, reply)) => {
+                Step::to(vmm).then(Effect::Reply(reply, Ok(())))
+            }
+            // The VM stands still all the while.
+            (vmm @ Self::Saving(_), VmmOp::PauseVm(_, reply)) => {
                 Step::to(vmm).then(Effect::Reply(reply, Ok(())))
             }
             // Executors that have parked run again, and the others never stop.
@@ -203,6 +290,25 @@ impl Vmm {
                 vmm @ (Self::Configuring(_) | Self::Stopping(_)),
                 request @ (VmmOp::PauseVm(..) | VmmOp::ResumeVm(..)),
             ) => vmm.not_now(request, "there is no running VM to pause or resume"),
+
+            (Self::Paused(state), VmmOp::SaveSnapshot(config, reply)) => {
+                state.save().then(Effect::StartSave(config, reply))
+            }
+            (vmm @ Self::Pausing(_), request @ VmmOp::SaveSnapshot(..)) => {
+                vmm.reject(request, ApiErrorKind::Busy, "the VM is still pausing")
+            }
+            (
+                vmm @ (Self::Configuring(_) | Self::Running(_) | Self::Stopping(_)),
+                request @ VmmOp::SaveSnapshot(..),
+            ) => vmm.not_now(request, "only a paused VM can be saved"),
+            (
+                vmm @ Self::Saving(_),
+                request @ (VmmOp::SaveSnapshot(..) | VmmOp::ResumeVm(..) | VmmOp::PowerOffVm(..)),
+            ) => vmm.reject(
+                request,
+                ApiErrorKind::Busy,
+                "the VM is being saved; wait until that is done, or shut down the VMM",
+            ),
 
             // Stopping requests are answered once the stop has been issued, not once it converges.
             (vmm @ (Self::Running(_) | Self::Paused(_)), VmmOp::PowerOffVm(_, reply)) => {
@@ -239,7 +345,9 @@ impl Vmm {
 
     fn on_machine(self, now: Instant, input: MachineInput) -> Step {
         match (self, input) {
-            (Self::Configuring(_), _) => unreachable!("no machine exists while configuring"),
+            (Self::Configuring(_) | Self::Importing(_), _) => {
+                unreachable!("there is no machine yet")
+            }
             // `Exit` is published before the vCPU is answered, so it observes its target the next
             // time it is interrupted.
             (vmm, MachineInput::SlowExit { stop, reply }) => match stop {
@@ -252,9 +360,14 @@ impl Vmm {
             }
             // A report of a round that is already over.
             (
-                vmm @ (Self::Running(_) | Self::Paused(_) | Self::Stopping(_)),
+                vmm @ (Self::Running(_) | Self::Paused(_) | Self::Saving(_) | Self::Stopping(_)),
                 MachineInput::Parked { .. },
             ) => Step::to(vmm),
+            (Self::Saving(state), MachineInput::Captured(vcpu)) => {
+                state.captured(Executor::Vcpu(vcpu))
+            }
+            // The stop came first.
+            (vmm, MachineInput::Captured(_)) => Step::to(vmm),
             (vmm, MachineInput::Stop(cause)) => vmm.stop(now, ExitFacts::from(cause)),
             // A device that fails takes only itself down.
             (Self::Running(state), MachineInput::Exited { executor, panicked }) => match executor {
@@ -269,12 +382,19 @@ impl Vmm {
                 Executor::Worker(_) => state.lose_worker(&executor),
                 Executor::Vcpu(_) => state.into_live().exited(now, executor, panicked),
             },
+            (Self::Saving(state), MachineInput::Exited { executor, panicked }) => match executor {
+                Executor::Worker(_) => state.lose_worker(&executor),
+                Executor::Vcpu(_) => state
+                    .into_live()
+                    .exited(now, executor, panicked)
+                    .then(Effect::AbandonJob),
+            },
             (Self::Stopping(state), MachineInput::Exited { executor, panicked }) => {
                 state.exited(executor, panicked)
             }
             (Self::Stopping(state), MachineInput::ReportsClosed) => state.time_out(),
             (
-                vmm @ (Self::Running(_) | Self::Pausing(_) | Self::Paused(_)),
+                vmm @ (Self::Running(_) | Self::Pausing(_) | Self::Paused(_) | Self::Saving(_)),
                 MachineInput::ReportsClosed,
             ) => Step::to(vmm),
         }
@@ -283,9 +403,12 @@ impl Vmm {
     /// Refuses a request that another state would accept.
     fn not_now(self, request: VmmRequest, message: &str) -> Step {
         let kind = match self {
-            Self::Configuring(_) | Self::Running(_) | Self::Pausing(_) | Self::Paused(_) => {
-                ApiErrorKind::InvalidState
-            }
+            Self::Configuring(_)
+            | Self::Running(_)
+            | Self::Pausing(_)
+            | Self::Paused(_)
+            | Self::Saving(_) => ApiErrorKind::InvalidState,
+            Self::Importing(_) => ApiErrorKind::Busy,
             Self::Stopping(_) => ApiErrorKind::ShuttingDown,
         };
         self.reject(request, kind, message)

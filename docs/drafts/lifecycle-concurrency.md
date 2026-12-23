@@ -266,7 +266,7 @@ loop {
 
 **Stage 2 (时间锚点与停表)**:
 - **必做部分 (D3(b)(c), 已实现)**: 每个 vCPU 停靠时先收回自己的 TSC deadline, 再上报 `Parked { epoch }`. Stage 1 完成后, `vmm-main` 停掉 `PIT2` (`mode = 0xff`), 记下 kvmclock 与宿主 TSC, 进入 `Paused`. 都是同步 ioctl, 不等待 vCPU (C1). 见 `crates/vmm/src/kvm/clock.rs`.
-- **完整状态提取时机 (D3(a) 决定, 2026-12-14)**: 暂停时不立即全量提取所有寄存器与设备状态, 以避免纯 `Pause -> Resume` 场景的冗余开销; 完整 `FrozenKvmState` 延迟到首次快照或移交导出时提取, 通过 typestate `Paused<Live>` -> `Paused<Frozen>` 按值转移并缓存 (`export_snapshot` 与 Handover 仅接受 `&PausedGuest<Frozen>`, 重复导出天然零 ioctl 且字节级幂等; `Resume` 按值消耗 `Paused<*>`, 缓存随之作废, 从类型上杜绝 QEMU `vcpu_dirty` 布尔标志缺陷). **LAPIC 定时器**: deadline 在停靠时已收回, 提取时用收回的值; one-shot 与 periodic 定时器在暂停期间继续倒数, 提取到的剩余计数会偏小, 恢复后提前触发 (理由见 `docs/drafts/clock-survey.md` 开头的差异表).
+- **完整状态提取时机 (D3(a) 决定, 2026-12-14)**: 暂停时不立即全量提取所有寄存器与设备状态, 以避免纯 `Pause -> Resume` 场景的冗余开销; 完整 `FrozenKvmState` 延迟到首次快照或移交导出时提取, 通过 typestate `Paused<Live>` -> `Paused<Frozen>` 按值转移并缓存 (`export_snapshot` 与 Handover 仅接受 `&PausedGuest<Frozen>`, 重复导出天然零 ioctl 且字节级幂等; `Resume` 按值消耗 `Paused<*>`, 缓存随之作废, 从类型上杜绝 QEMU `vcpu_dirty` 布尔标志缺陷). 实现时简化 (2026-12-22): 不设这两个类型, 也不缓存, 每次保存都重新提取, 见 `docs/drafts/snapshot.md` §3. **LAPIC 定时器**: deadline 在停靠时已收回, 提取时用收回的值; one-shot 与 periodic 定时器在暂停期间继续倒数, 提取到的剩余计数会偏小, 恢复后提前触发 (理由见 `docs/drafts/clock-survey.md` 开头的差异表).
 - **PIT2 停表注记**: 暂不启用 `KVM_CAP_SPLIT_IRQCHIP`. `mode = 0xff` 会销毁内核 PIT 定时器并排空 `kvm-pit` 线程, 避免 `Paused` 期间异步注入 IRQ 0 破坏静止前提.
 
 ### 4.2 `Paused -> Running` (`Resume`)
@@ -445,7 +445,7 @@ loop {
 
 ### 9.2 仍待确认
 
-1. **x86 时钟专题**: 原地暂停与恢复已实现 (2026-12-22); 冷恢复的时钟随快照实现, 见 `docs/drafts/clock-survey.md` §5.
+1. **x86 时钟专题**: 原地暂停与恢复, 以及冷恢复 (时间冻结) 都已实现 (2026-12-22). `AdvanceRealtime` 尚未实现, 见 `docs/drafts/clock-survey.md` §5.
 
 ### 9.3 后续清理与合入项
 

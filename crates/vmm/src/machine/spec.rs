@@ -1,15 +1,18 @@
 //! Machine description: edited as a draft while `Configuring`, checked into a spec to build.
 
 use std::collections::BTreeSet;
+use std::io;
 use std::num::NonZeroU8;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 
 use api::boot::BootConfig;
 use api::console::{
     ConsoleConfig, ConsoleDevice, EndpointConfig, SerialConfig, VirtioConsoleConfig,
 };
 use api::disk::DiskConfig;
+use api::snapshot::{RestoreDisk, RestoreVm};
 use api::{ApiError, ApiErrorKind};
+use serde::{Deserialize, Serialize};
 
 use crate::arch::x86_64::acpi::MAX_XAPIC_VCPUS;
 use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
@@ -65,17 +68,61 @@ pub(crate) struct MachineSpec {
     mem_size: u64,
     kernel: PathBuf,
     cmdline: String,
-    disks: Vec<DiskConfig>,
+    devices: DeviceSpec,
+}
+
+/// The devices of a machine, with their host side, which the guest does not find out about.
+///
+/// A snapshot has it too, so its form is part of the format of snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeviceSpec {
+    disks: Vec<Disk>,
     /// Of all disks, because Linux names those on the root bus first.
     disk_placement: Placement,
     /// The host side of the serial port, if there is one.
     serial: Option<Endpoint>,
-    /// The host side of each virtio console.
-    virtio_consoles: Vec<Endpoint>,
+    virtio_consoles: Vec<VirtioConsole>,
+}
+
+/// A disk and the file behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Disk {
+    pub id: String,
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
+impl From<&DiskConfig> for Disk {
+    fn from(config: &DiskConfig) -> Self {
+        Self {
+            id: config.id.clone(),
+            path: config.path.clone(),
+            read_only: config.read_only,
+        }
+    }
+}
+
+/// A virtio console and its host side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VirtioConsole {
+    pub id: String,
+    pub endpoint: Endpoint,
+}
+
+impl TryFrom<&VirtioConsoleConfig> for VirtioConsole {
+    type Error = SpecError;
+
+    fn try_from(config: &VirtioConsoleConfig) -> Result<Self, SpecError> {
+        Ok(Self {
+            id: config.id.clone(),
+            endpoint: Endpoint::try_from(&config.endpoint)?,
+        })
+    }
 }
 
 /// Host side of a character device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Endpoint {
     Stdio,
     Null,
@@ -120,6 +167,12 @@ pub(crate) enum SpecError {
     DuplicateVirtioConsole(String),
     #[error("only one device can use stdio")]
     SharedStdio,
+    #[error("the saved VM has no disk {0:?}")]
+    NoSuchDisk(String),
+    #[error("the saved VM has no serial port")]
+    NoSerial,
+    #[error("the saved VM has no virtio console {0:?}")]
+    NoSuchVirtioConsole(String),
 }
 
 impl From<SpecError> for ApiError {
@@ -134,7 +187,10 @@ impl From<SpecError> for ApiError {
             | SpecError::DuplicateDisk(_)
             | SpecError::DuplicateSerial
             | SpecError::DuplicateVirtioConsole(_)
-            | SpecError::SharedStdio => ApiErrorKind::InvalidArgument,
+            | SpecError::SharedStdio
+            | SpecError::NoSuchDisk(_)
+            | SpecError::NoSerial
+            | SpecError::NoSuchVirtioConsole(_) => ApiErrorKind::InvalidArgument,
         };
         ApiError::new(kind, error)
     }
@@ -162,24 +218,20 @@ impl MachineSpec {
                 })?;
         let cmdline = boot.cmdline.as_deref().unwrap_or(DEFAULT_CMDLINE);
         let (serial, virtio_consoles) = consoles(draft)?;
-        let mut ids = BTreeSet::new();
-        for console in &virtio_consoles {
-            if !ids.insert(&console.id) {
-                return Err(SpecError::DuplicateVirtioConsole(console.id.clone()));
-            }
-        }
         let spec = Self {
             vcpu_count,
             mem_size: u64::from(draft.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB)) * MIB,
             kernel: boot.kernel.clone(),
             cmdline: cmdline.to_owned(),
-            disks: draft.disks.clone(),
-            disk_placement: Placement::RootBus,
-            serial: serial.map(TryInto::try_into).transpose()?,
-            virtio_consoles: virtio_consoles
-                .iter()
-                .map(|console| Endpoint::try_from(&console.endpoint))
-                .collect::<Result<_, _>>()?,
+            devices: DeviceSpec {
+                disks: draft.disks.iter().map(Disk::from).collect(),
+                disk_placement: Placement::RootBus,
+                serial: serial.map(TryInto::try_into).transpose()?,
+                virtio_consoles: virtio_consoles
+                    .iter()
+                    .map(VirtioConsole::try_from)
+                    .collect::<Result<_, _>>()?,
+            },
         };
         spec.check(host)?;
         Ok(spec)
@@ -197,28 +249,7 @@ impl MachineSpec {
             mib: self.mem_size / MIB,
             source,
         })?;
-        if self.virtio_consoles.len() > MAX_VIRTIO_CONSOLES {
-            return Err(SpecError::TooManyVirtioConsoles(self.virtio_consoles.len()));
-        }
-        let virtio_devices = self.disks.len() + self.virtio_consoles.len();
-        if virtio_devices > MAX_VIRTIO_DEVICES {
-            return Err(SpecError::TooManyVirtioDevices(virtio_devices));
-        }
-        let endpoints = self.serial.iter().chain(&self.virtio_consoles);
-        if endpoints
-            .filter(|&endpoint| *endpoint == Endpoint::Stdio)
-            .count()
-            > 1
-        {
-            return Err(SpecError::SharedStdio);
-        }
-        let mut ids = BTreeSet::new();
-        for disk in &self.disks {
-            if !ids.insert(&disk.id) {
-                return Err(SpecError::DuplicateDisk(disk.id.clone()));
-            }
-        }
-        Ok(())
+        self.devices.check()
     }
 
     pub(crate) fn vcpu_count(&self) -> NonZeroU8 {
@@ -237,7 +268,102 @@ impl MachineSpec {
         &self.cmdline
     }
 
-    pub(crate) fn disks(&self) -> &[DiskConfig] {
+    pub(crate) fn devices(&self) -> &DeviceSpec {
+        &self.devices
+    }
+
+    /// Puts each disk behind a root port of its own.
+    #[cfg(test)]
+    pub(crate) fn with_disks_behind_ports(self) -> Self {
+        let devices = DeviceSpec {
+            disk_placement: Placement::BehindPort,
+            ..self.devices
+        };
+        Self { devices, ..self }
+    }
+}
+
+impl DeviceSpec {
+    /// Invariants of the devices that a machine can have, whatever the host.
+    pub(crate) fn check(&self) -> Result<(), SpecError> {
+        if self.virtio_consoles.len() > MAX_VIRTIO_CONSOLES {
+            return Err(SpecError::TooManyVirtioConsoles(self.virtio_consoles.len()));
+        }
+        let virtio_devices = self.disks.len() + self.virtio_consoles.len();
+        if virtio_devices > MAX_VIRTIO_DEVICES {
+            return Err(SpecError::TooManyVirtioDevices(virtio_devices));
+        }
+        let consoles = self.virtio_consoles.iter().map(|console| &console.endpoint);
+        let endpoints = self.serial.iter().chain(consoles);
+        if endpoints
+            .filter(|&endpoint| *endpoint == Endpoint::Stdio)
+            .count()
+            > 1
+        {
+            return Err(SpecError::SharedStdio);
+        }
+        let mut ids = BTreeSet::new();
+        for disk in &self.disks {
+            if !ids.insert(&disk.id) {
+                return Err(SpecError::DuplicateDisk(disk.id.clone()));
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for console in &self.virtio_consoles {
+            if !ids.insert(&console.id) {
+                return Err(SpecError::DuplicateVirtioConsole(console.id.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the same devices with paths that do not depend on the working directory, for a process
+    /// that may have another one.
+    pub(crate) fn with_absolute_paths(mut self) -> io::Result<Self> {
+        for disk in &mut self.disks {
+            disk.path = path::absolute(&disk.path)?;
+        }
+        let consoles = self.virtio_consoles.iter_mut();
+        let consoles = consoles.map(|console| &mut console.endpoint);
+        for endpoint in self.serial.iter_mut().chain(consoles) {
+            if let Endpoint::File(path) = endpoint {
+                *path = path::absolute(&*path)?;
+            }
+        }
+        Ok(self)
+    }
+
+    /// Returns the same devices with the host side that `config` asks for.
+    pub(crate) fn with_host_side(mut self, config: &RestoreVm) -> Result<Self, SpecError> {
+        let mut seen = BTreeSet::new();
+        for RestoreDisk { id, path } in &config.disks {
+            if !seen.insert(id) {
+                return Err(SpecError::DuplicateDisk(id.clone()));
+            }
+            let disk = self.disks.iter_mut().find(|disk| disk.id == *id);
+            let disk = disk.ok_or_else(|| SpecError::NoSuchDisk(id.clone()))?;
+            disk.path.clone_from(path);
+        }
+        if let Some(config) = &config.serial {
+            let serial = self.serial.as_mut().ok_or(SpecError::NoSerial)?;
+            *serial = Endpoint::try_from(&config.endpoint)?;
+        }
+        let mut seen = BTreeSet::new();
+        for config in &config.virtio_consoles {
+            if !seen.insert(&config.id) {
+                return Err(SpecError::DuplicateVirtioConsole(config.id.clone()));
+            }
+            let mut consoles = self.virtio_consoles.iter_mut();
+            let console = consoles.find(|console| console.id == config.id);
+            let console =
+                console.ok_or_else(|| SpecError::NoSuchVirtioConsole(config.id.clone()))?;
+            *console = VirtioConsole::try_from(config)?;
+        }
+        self.check()?;
+        Ok(self)
+    }
+
+    pub(crate) fn disks(&self) -> &[Disk] {
         &self.disks
     }
 
@@ -249,7 +375,7 @@ impl MachineSpec {
         self.serial.as_ref()
     }
 
-    pub(crate) fn virtio_consoles(&self) -> &[Endpoint] {
+    pub(crate) fn virtio_consoles(&self) -> &[VirtioConsole] {
         &self.virtio_consoles
     }
 
@@ -258,15 +384,6 @@ impl MachineSpec {
         match self.disk_placement {
             Placement::RootBus => 0,
             Placement::BehindPort => self.disks.len() as u8,
-        }
-    }
-
-    /// Puts each disk behind a root port of its own.
-    #[cfg(test)]
-    pub(crate) fn with_disks_behind_ports(self) -> Self {
-        Self {
-            disk_placement: Placement::BehindPort,
-            ..self
         }
     }
 }
@@ -399,7 +516,7 @@ mod tests {
 
     #[test]
     fn a_serial_port_exists_only_if_configured_once() {
-        assert_eq!(spec(&bootable()).unwrap().serial(), None);
+        assert_eq!(spec(&bootable()).unwrap().devices().serial(), None);
 
         let serial = MachineSpecDraft {
             serial: Some(SerialConfig {
@@ -407,7 +524,10 @@ mod tests {
             }),
             ..bootable()
         };
-        assert_eq!(spec(&serial).unwrap().serial(), Some(&Endpoint::Null));
+        assert_eq!(
+            spec(&serial).unwrap().devices().serial(),
+            Some(&Endpoint::Null)
+        );
 
         let console = Some(ConsoleConfig {
             device: ConsoleDevice::Serial,
@@ -417,7 +537,10 @@ mod tests {
             console: console.clone(),
             ..bootable()
         };
-        assert_eq!(spec(&short).unwrap().serial(), Some(&Endpoint::Stdio));
+        assert_eq!(
+            spec(&short).unwrap().devices().serial(),
+            Some(&Endpoint::Stdio)
+        );
 
         let both = MachineSpecDraft { console, ..serial };
         assert_eq!(spec(&both), Err(SpecError::DuplicateSerial));
@@ -437,7 +560,10 @@ mod tests {
         draft.disks = (0..MAX_VIRTIO_DEVICES)
             .map(|index| disk(&index.to_string()))
             .collect();
-        assert_eq!(spec(&draft).unwrap().disks().len(), MAX_VIRTIO_DEVICES);
+        assert_eq!(
+            spec(&draft).unwrap().devices().disks().len(),
+            MAX_VIRTIO_DEVICES
+        );
 
         draft.disks[1].id = "0".into();
         assert_eq!(spec(&draft), Err(SpecError::DuplicateDisk("0".into())));
@@ -458,6 +584,12 @@ mod tests {
         }
     }
 
+    fn console_endpoints(draft: &MachineSpecDraft) -> Vec<Endpoint> {
+        let spec = spec(draft).unwrap();
+        let consoles = spec.devices().virtio_consoles().iter();
+        consoles.map(|console| console.endpoint.clone()).collect()
+    }
+
     #[test]
     fn virtio_consoles_keep_their_order_after_the_short_form() {
         let mut draft = bootable();
@@ -466,18 +598,107 @@ mod tests {
             virtio_console("b", EndpointConfig::File { path: "/b".into() }),
         ];
         let expected = [Endpoint::Null, Endpoint::File("/b".into())];
-        assert_eq!(spec(&draft).unwrap().virtio_consoles(), expected);
+        assert_eq!(console_endpoints(&draft), expected);
 
         draft.console = Some(ConsoleConfig {
             device: ConsoleDevice::Virtio,
             endpoint: EndpointConfig::Stdio {},
         });
         let expected = [Endpoint::Stdio, Endpoint::Null, Endpoint::File("/b".into())];
-        assert_eq!(spec(&draft).unwrap().virtio_consoles(), expected);
+        assert_eq!(console_endpoints(&draft), expected);
 
         draft.virtio_consoles[1].id = SHORT_FORM_ID.into();
         let error = SpecError::DuplicateVirtioConsole(SHORT_FORM_ID.into());
         assert_eq!(spec(&draft), Err(error));
+    }
+
+    #[test]
+    fn a_saved_device_gets_another_host_side_but_stays_the_same() {
+        let mut draft = bootable();
+        draft.serial = Some(SerialConfig {
+            endpoint: EndpointConfig::Stdio {},
+        });
+        draft.disks = vec![disk("a"), disk("b")];
+        draft.virtio_consoles = vec![virtio_console("c", EndpointConfig::Null {})];
+        let saved = spec(&draft).unwrap().devices().clone();
+        let restore = |change: &dyn Fn(&mut RestoreVm)| {
+            let mut config = RestoreVm {
+                dir: "/snapshot".into(),
+                resume: false,
+                disks: vec![],
+                serial: None,
+                virtio_consoles: vec![],
+            };
+            change(&mut config);
+            config
+        };
+        let nothing = restore(&|_| {});
+        assert_eq!(saved.clone().with_host_side(&nothing).unwrap(), saved);
+
+        let copy = |id: &str| RestoreDisk {
+            id: id.into(),
+            path: "/copy".into(),
+        };
+        let stdio = || virtio_console("c", EndpointConfig::Stdio {});
+        let null = SerialConfig {
+            endpoint: EndpointConfig::Null {},
+        };
+        let swapped = restore(&|config| {
+            config.disks = vec![copy("b")];
+            config.serial = Some(null.clone());
+            config.virtio_consoles = vec![stdio()];
+        });
+        let mut expected = saved.clone();
+        expected.disks[1].path = "/copy".into();
+        expected.serial = Some(Endpoint::Null);
+        expected.virtio_consoles[0].endpoint = Endpoint::Stdio;
+        assert_eq!(saved.clone().with_host_side(&swapped).unwrap(), expected);
+
+        let error = |saved: &DeviceSpec, change: &dyn Fn(&mut RestoreVm)| {
+            let result = saved.clone().with_host_side(&restore(change));
+            result.unwrap_err()
+        };
+        assert_eq!(
+            error(&saved, &|config| config.disks = vec![copy("c")]),
+            SpecError::NoSuchDisk("c".into())
+        );
+        assert_eq!(
+            error(&saved, &|config| config.disks = vec![copy("a"), copy("a")]),
+            SpecError::DuplicateDisk("a".into())
+        );
+        assert_eq!(
+            error(&saved, &|config| config.virtio_consoles = vec![stdio()]),
+            SpecError::SharedStdio
+        );
+        let bare = DeviceSpec::default();
+        assert_eq!(
+            error(&bare, &|config| config.serial = Some(null.clone())),
+            SpecError::NoSerial
+        );
+        assert_eq!(
+            error(&bare, &|config| config.virtio_consoles = vec![stdio()]),
+            SpecError::NoSuchVirtioConsole("c".into())
+        );
+    }
+
+    #[test]
+    fn a_saved_path_does_not_depend_on_the_working_directory() {
+        let mut draft = bootable();
+        let relative = |name: &str| DiskConfig {
+            path: name.into(),
+            ..disk(name)
+        };
+        draft.disks = vec![disk("a"), relative("b")];
+        draft.virtio_consoles = vec![
+            virtio_console("c", EndpointConfig::File { path: "c".into() }),
+            virtio_console("d", EndpointConfig::Null {}),
+        ];
+        let devices = spec(&draft).unwrap().devices().clone();
+        let here = std::env::current_dir().unwrap();
+        let mut expected = devices.clone();
+        expected.disks[1].path = here.join("b");
+        expected.virtio_consoles[0].endpoint = Endpoint::File(here.join("c"));
+        assert_eq!(devices.with_absolute_paths().unwrap(), expected);
     }
 
     #[test]

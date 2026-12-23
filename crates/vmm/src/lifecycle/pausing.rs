@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 
 use crate::lifecycle::facts::Executor;
 use crate::lifecycle::running::Live;
+use crate::lifecycle::saving::Saving;
 use crate::lifecycle::step::{Effect, Step};
 use crate::lifecycle::vmm::Vmm;
 use crate::vcpu::ParkEpoch;
@@ -75,10 +76,23 @@ impl Pausing {
 }
 
 impl Paused {
+    pub(crate) fn executors(&self) -> &BTreeSet<Executor> {
+        &self.0.executors
+    }
+
     /// Stays paused without a worker that has exited.
-    pub(crate) fn lose_worker(mut self, worker: &Executor) -> Step {
+    pub(crate) fn lose_worker(self, worker: &Executor) -> Step {
+        Step::to(Vmm::Paused(self.without(worker)))
+    }
+
+    pub(crate) fn without(mut self, worker: &Executor) -> Self {
         self.0.executors.remove(worker);
-        Step::to(Vmm::Paused(self))
+        self
+    }
+
+    /// Starts to save the machine.
+    pub(crate) fn save(self) -> Step {
+        Saving::enter(self)
     }
 
     pub(crate) fn into_live(self) -> Live {

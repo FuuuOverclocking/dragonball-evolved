@@ -8,12 +8,13 @@
 //! inputs that arrive meanwhile are delayed, not lost.
 
 use std::collections::BTreeSet;
-use std::future;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
+use std::{future, mem};
 
 use api::instance_info::{InstanceInfo, VmState};
-use api::{ApiError, ApiErrorKind, ApiResult, VmmRequest};
+use api::snapshot::SaveSnapshot;
+use api::{ApiError, ApiErrorKind, ApiResult, ReplyToken, VmmRequest};
 use logger::{error_unlimited, info_unlimited, warn_unlimited};
 use tokio::sync::{mpsc, watch};
 use tokio::time;
@@ -23,16 +24,18 @@ use crate::ProcessContext;
 use crate::console::ConsoleThread;
 use crate::endpoint::{self, RawTerminal};
 use crate::host::HostCapabilities;
+use crate::job::{self, Job, Outcome, Work};
 use crate::kvm::{KickSignal, KvmContext};
 use crate::lifecycle::{
     Effect, ExitFacts, HostSignal, Input, MachineInput, Next, Spawned, Step, Vmm, VmmExit,
 };
 use crate::machine::{
-    self, BuildError, Consoles, Endpoint, MachineSpec, MachineSpecDraft, RunningMachine,
+    self, Consoles, DeviceSpec, Endpoint, Machine, MachineSpec, MachineSpecDraft, RunningMachine,
 };
 use crate::pause_waiters::PauseWaiters;
 use crate::process_ctx::UpdateLoggerFn;
-use crate::vcpu::RunTarget;
+use crate::snapshot::{LoadError, Loaded};
+use crate::vcpu::{ParkEpoch, RunTarget};
 use crate::vmm_server::VmmServer;
 
 /// How long an exiting VMM waits for the guest's last console output to be read.
@@ -56,6 +59,8 @@ struct Shell {
     /// The state [`Self::observe`] saw last.
     state: VmState,
     pause_waiters: PauseWaiters,
+    /// `Some` while the VMM is importing or saving.
+    job: Option<Job>,
     console_output: ConsoleOutput,
 }
 
@@ -83,9 +88,14 @@ pub(crate) async fn run(server: VmmServer, ctx: ProcessContext) -> VmmExit {
         machine: None,
         state: VmState::default(),
         pause_waiters: PauseWaiters::default(),
+        job: None,
         console_output: ConsoleOutput::default(),
     };
     let facts = drive(Vmm::default(), &mut shell, &mut sources).await;
+    debug_assert!(
+        shell.job.is_none(),
+        "whatever stops the VM abandons the job"
+    );
 
     wind_down(sources.requests, shell.pause_waiters, shell.console_output).await;
 
@@ -133,6 +143,7 @@ async fn drive(mut vmm: Vmm, shell: &mut Shell, sources: &mut Sources) -> ExitFa
             input = next_request(&mut sources.requests) => input,
             input = next_signals(&mut sources.signals) => input,
             input = next_machine_input(&mut shell.machine) => Input::Machine(input),
+            (reply, outcome) = job::ended(&mut shell.job) => shell.take_outcome(reply, outcome),
             () = sleep_until(vmm.deadline()) => Input::Deadline,
             () = sleep_until(shell.pause_waiters.deadline()) => continue,
         };
@@ -235,6 +246,23 @@ impl Shell {
             Effect::ParkAll(epoch) => self.machine().set_target(RunTarget::Park(epoch)),
             Effect::FreezeClock => self.machine().freeze_clock(),
             Effect::RunAll => self.machine().run_all(),
+            Effect::StartSave(SaveSnapshot { dir }, reply) => {
+                let work = match self.machine().begin_capture() {
+                    Ok(()) => Work::Capture(dir),
+                    Err(error) => Work::save(dir, Err(error)),
+                };
+                self.job = Some(Job { reply, work });
+            }
+            Effect::StartRestore(config, reply) => {
+                let work = Work::load(config);
+                self.job = Some(Job { reply, work });
+            }
+            Effect::WriteSnapshot => self.write_snapshot(),
+            Effect::AbandonJob => {
+                if let Some(job) = self.job.take() {
+                    job.abandon();
+                }
+            }
             Effect::ExitAll => self.machine().set_target(RunTarget::Exit),
             Effect::CompleteSlowExit(reply) => reply.send(),
             Effect::Teardown(proof) => self
@@ -245,39 +273,86 @@ impl Shell {
         }
     }
 
+    /// Turns what came of a job into the input that the decision layer waits for.
+    fn take_outcome(&mut self, reply: ReplyToken<ApiResult<()>>, outcome: Outcome) -> Input {
+        match outcome {
+            Outcome::Saved(result) => Input::Saved {
+                reply,
+                result: result
+                    .inspect_err(|error| warn_unlimited!("Failed to save the VM: {error}"))
+                    .map_err(ApiError::from),
+            },
+            Outcome::Loaded(loaded) => Input::Restored {
+                reply,
+                built: self
+                    .restore(loaded)
+                    .inspect_err(|error| warn_unlimited!("Failed to restore the VM: {error}")),
+            },
+        }
+    }
+
+    /// Starts to write out the machine, whose vCPUs have all reported their state.
+    fn write_snapshot(&mut self) {
+        let Some(job) = &mut self.job else { return };
+        let Work::Capture(dir) = &mut job.work else {
+            return;
+        };
+        let machine = self.machine.as_mut().expect("the machine is being saved");
+        let snapshot = machine.finish_capture(&self.kvm_ctx);
+        job.work = Work::save(mem::take(dir), snapshot);
+    }
+
     fn machine(&mut self) -> &mut RunningMachine {
         self.machine
             .as_mut()
             .expect("machine effects are decided only while there is a machine")
     }
 
-    /// Builds the machine `draft` describes and starts its vCPU threads.
+    /// Builds the machine `draft` describes and starts its threads.
     fn launch(&mut self, draft: &MachineSpecDraft) -> ApiResult<Spawned> {
-        let kick =
-            KickSignal::install().map_err(|error| ApiError::new(ApiErrorKind::Internal, error))?;
         let host = HostCapabilities::probe();
         let spec = MachineSpec::from_draft(draft, &host)?;
-        let (consoles, threads) = open_consoles(&spec)?;
-        if spec.serial().is_none() && spec.virtio_consoles().is_empty() {
+        if spec.devices().serial().is_none() && spec.devices().virtio_consoles().is_empty() {
             warn_unlimited!("The VM has no console, so nobody sees what it prints");
         }
+        let (consoles, threads) = open_consoles(spec.devices())?;
         let machine =
             machine::build_machine(&self.kvm_ctx, &host, &spec, consoles).map_err(|error| {
-                let kind = match error {
-                    BuildError::BootKernel(_) | BuildError::OpenDisk { .. } => {
-                        ApiErrorKind::InvalidArgument
-                    }
-                    _ => ApiErrorKind::Internal,
-                };
-                ApiError::new(kind, format_args!("build the VM: {error}"))
+                ApiError::new(error.api_kind(), format_args!("build the VM: {error}"))
             })?;
+        self.start(machine, threads, RunTarget::default())
+    }
+
+    /// Builds the machine that was saved and starts its threads, but does not let it run yet.
+    fn restore(&mut self, loaded: Result<Box<Loaded>, LoadError>) -> ApiResult<Spawned> {
+        let loaded = loaded?;
+        let (consoles, threads) = open_consoles(&loaded.machine.spec)?;
+        let machine = machine::restore_machine(&self.kvm_ctx, *loaded, consoles)?;
+        // No round of parking has this epoch.
+        self.start(machine, threads, RunTarget::Park(ParkEpoch::default()))
+    }
+
+    /// Starts the threads of `machine` with `target`. Those in `consoles` write out what it prints.
+    fn start(
+        &mut self,
+        machine: Machine,
+        consoles: Vec<ConsoleThread>,
+        target: RunTarget,
+    ) -> ApiResult<Spawned> {
+        let kick =
+            KickSignal::install().map_err(|error| ApiError::new(ApiErrorKind::Internal, error))?;
         info_unlimited!(
             "Starting the VM with {} vCPUs and {} MiB of memory",
-            spec.vcpu_count(),
-            spec.mem_size() >> 20
+            machine.vcpus.len(),
+            machine
+                .memory
+                .regions()
+                .map(|(range, _)| range.len() >> 20)
+                .sum::<u64>()
         );
         // Only a virtio console has input.
-        let terminal = if spec.virtio_consoles().contains(&Endpoint::Stdio) {
+        let mut consoles_with_input = machine.spec.virtio_consoles().iter();
+        let terminal = if consoles_with_input.any(|console| console.endpoint == Endpoint::Stdio) {
             RawTerminal::enter().unwrap_or_else(|error| {
                 warn_unlimited!("Failed to set up the terminal for the guest: {error}");
                 None
@@ -285,16 +360,19 @@ impl Shell {
         } else {
             None
         };
-        let (machine, spawned) = RunningMachine::start(machine, kick);
+        let (machine, spawned) = RunningMachine::start(machine, kick, target);
         self.machine = Some(machine);
-        self.console_output = ConsoleOutput { threads, terminal };
+        self.console_output = ConsoleOutput {
+            threads: consoles,
+            terminal,
+        };
         Ok(spawned)
     }
 }
 
 /// Opens the host side of the character devices `spec` describes. Also returns the threads that
 /// write out what they print.
-fn open_consoles(spec: &MachineSpec) -> ApiResult<(Consoles, Vec<ConsoleThread>)> {
+fn open_consoles(spec: &DeviceSpec) -> ApiResult<(Consoles, Vec<ConsoleThread>)> {
     let open = |endpoint: &Endpoint| {
         endpoint::open(endpoint).map_err(|error| {
             let message = format_args!("open the console endpoint {endpoint:?}: {error}");
@@ -308,8 +386,8 @@ fn open_consoles(spec: &MachineSpec) -> ApiResult<(Consoles, Vec<ConsoleThread>)
         consoles.serial = Some(streams.output);
         threads.extend(streams.thread);
     }
-    for endpoint in spec.virtio_consoles() {
-        let streams = open(endpoint)?;
+    for console in spec.virtio_consoles() {
+        let streams = open(&console.endpoint)?;
         let console = ConsoleBackend::new(streams.input, streams.output);
         consoles.virtio.push(console);
         threads.extend(streams.thread);
@@ -342,6 +420,7 @@ mod tests {
     use crate::machine::{self, Consoles, MachineSpec, MachineSpecDraft, RunningMachine};
     use crate::pause_waiters::{PAUSE_TIMEOUT, PauseWaiters};
     use crate::root_disk;
+    use crate::vcpu::RunTarget;
 
     const GUEST_MEMORY_MIB: u32 = 256;
 
@@ -393,7 +472,7 @@ mod tests {
             .unwrap();
         let start = Instant::now();
         let facts = rt.block_on(async {
-            let (machine, spawned) = RunningMachine::start(machine, signal);
+            let (machine, spawned) = RunningMachine::start(machine, signal, RunTarget::default());
             let mut shell = Shell {
                 id: String::new(),
                 version: String::new(),
@@ -402,6 +481,7 @@ mod tests {
                 machine: Some(machine),
                 state: VmState::default(),
                 pause_waiters: PauseWaiters::default(),
+                job: None,
                 console_output: ConsoleOutput::default(),
             };
             let (signals_tx, signals) = watch::channel(BTreeSet::new());
@@ -437,6 +517,7 @@ mod tests {
             machine: None,
             state: VmState::default(),
             pause_waiters: PauseWaiters::default(),
+            job: None,
             console_output: ConsoleOutput::default(),
         };
         let mut sources = Sources {

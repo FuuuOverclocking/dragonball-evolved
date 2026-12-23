@@ -18,7 +18,7 @@ pub enum VmState {
     #[default]
     Configuring,
 
-    /// Receiving snapshot or live-upgrade state; the VM does not run yet.
+    /// Reading a snapshot, or receiving live-upgrade state; the VM does not run yet.
     Importing,
 
     /// The guest is running.
@@ -29,6 +29,9 @@ pub enum VmState {
 
     /// The VM is built and its vCPUs do not run: either never started or quiesced.
     Paused,
+
+    /// Writing a snapshot of the paused VM, which is paused again after that.
+    Saving,
 
     /// Resetting the machine in place. Reserved; no VMM enters it yet.
     Resetting,

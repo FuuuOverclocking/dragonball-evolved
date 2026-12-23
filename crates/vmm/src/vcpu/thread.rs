@@ -1,9 +1,9 @@
 //! Dedicated vCPU thread runner with single-loop convergence and slow-path forwarding.
 
-use std::io;
 use std::ops::ControlFlow;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
+use std::{io, mem};
 
 use kvm_bindings::{KVM_SYSTEM_EVENT_CRASH, KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN};
 use primitive::VcpuId;
@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use crate::duration_tally::DurationTally;
 use crate::kvm::{KickSignal, KvmError, KvmVcpu, VcpuExit};
 use crate::lifecycle::{FaultFact, GuestExitEvent, StopCause};
-use crate::vcpu::run_target::{RunTarget, RunTargetReader};
+use crate::vcpu::run_target::{RunTarget, RunTargetReader, Wake};
 use crate::vcpu::{SlowAccess, SlowExit, VcpuReport};
 
 struct ExitedGuard {
@@ -113,8 +113,8 @@ fn fill_read_reply(data: &mut [u8], reply: Result<Vec<u8>, oneshot::RecvError>) 
     }
 }
 
-/// Does what the target asks of an interrupted vCPU, parking it for as long as that takes. Returns
-/// whether to enter the guest again.
+/// Does what the target asks of a vCPU that is new or was interrupted, parking it for as long as
+/// that takes. Returns whether to enter the guest.
 ///
 /// KVM interrupts a vCPU only after completing its current instruction, so a vCPU that gets here
 /// has no slow-path access in flight.
@@ -140,7 +140,20 @@ fn follow_target(
                 if reports.blocking_send(parked).is_err() {
                     return Ok(ControlFlow::Break(()));
                 }
-                target.wait_for_change(current)
+                loop {
+                    match target.wait_parked(current) {
+                        Wake::Target(next) => break next,
+                        Wake::Capture(frozen) => {
+                            let captured = VcpuReport::Captured {
+                                vcpu: vcpu.id(),
+                                state: Box::new(vcpu.capture(frozen)),
+                            };
+                            if reports.blocking_send(captured).is_err() {
+                                return Ok(ControlFlow::Break(()));
+                            }
+                        }
+                    }
+                }
             }
         };
     }
@@ -176,8 +189,15 @@ fn run_vcpu_thread(
     }
 
     let waits = &mut exited_guard.slow_exit_waits;
+    // The target may be to stand still from the start.
+    let mut is_new = true;
     loop {
-        let cause = match bound.run() {
+        let exit = if mem::take(&mut is_new) {
+            Ok(VcpuExit::Interrupted)
+        } else {
+            bound.run()
+        };
+        let cause = match exit {
             Ok(VcpuExit::IoIn { port, data }) => {
                 let access = SlowAccess::PioRead {
                     port,
@@ -303,7 +323,7 @@ mod tests {
         // mov dx, 0x3f8; mov al, 'A'; out dx, al; hlt
         let code = [0xba, 0xf8, 0x03, 0xb0, 0x41, 0xee, 0xf4];
         let (_vm, _page, vcpu) = kvm::setup_real_mode_vcpu(&code);
-        let (writer, reader) = vcpu::run_target_slot();
+        let (writer, reader) = vcpu::run_target_slot(RunTarget::default());
         let (tx, mut rx) = mpsc::channel(REPORTS_PER_VCPU);
         let handle = spawn_vcpu(vcpu, KickSignal::install().unwrap(), reader, tx).unwrap();
 
@@ -329,7 +349,7 @@ mod tests {
         // mov dx, 0x3f8; in al, dx; mov dx, 0x3f9; out dx, al; hlt
         let code = [0xba, 0xf8, 0x03, 0xec, 0xba, 0xf9, 0x03, 0xee, 0xf4];
         let (_vm, _page, vcpu) = kvm::setup_real_mode_vcpu(&code);
-        let (writer, reader) = vcpu::run_target_slot();
+        let (writer, reader) = vcpu::run_target_slot(RunTarget::default());
         let (tx, mut rx) = mpsc::channel(REPORTS_PER_VCPU);
         let handle = spawn_vcpu(vcpu, KickSignal::install().unwrap(), reader, tx).unwrap();
 
@@ -377,7 +397,7 @@ mod tests {
             0x66, 0xb8, 0x44, 0x33, 0x22, 0x11, 0x66, 0xa3, 0xfe, 0x2f, 0xeb, 0xfe,
         ];
         let (_vm, _page, vcpu) = kvm::setup_real_mode_vcpu(&code);
-        let (writer, reader) = vcpu::run_target_slot();
+        let (writer, reader) = vcpu::run_target_slot(RunTarget::default());
         let (tx, mut rx) = mpsc::channel(REPORTS_PER_VCPU);
         let handle = spawn_vcpu(vcpu, KickSignal::install().unwrap(), reader, tx).unwrap();
         let kicker = recv_started(&mut rx);
@@ -410,7 +430,7 @@ mod tests {
         // mov dx, 0x3f8; mov al, 'A'; l: out dx, al; jmp l
         let code = [0xba, 0xf8, 0x03, 0xb0, 0x41, 0xee, 0xeb, 0xfd];
         let (_vm, _page, vcpu) = kvm::setup_real_mode_vcpu(&code);
-        let (writer, reader) = vcpu::run_target_slot();
+        let (writer, reader) = vcpu::run_target_slot(RunTarget::default());
         let (tx, mut rx) = mpsc::channel(REPORTS_PER_VCPU);
         let handle = spawn_vcpu(vcpu, KickSignal::install().unwrap(), reader, tx).unwrap();
         let kicker = recv_started(&mut rx);

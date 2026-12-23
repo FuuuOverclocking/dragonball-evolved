@@ -85,6 +85,11 @@ impl BlockBackend {
         })
     }
 
+    /// Returns the file with the contents of the disk.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
     /// Describes the device for a [`Transport`](crate::Transport).
     pub fn description(&self) -> DeviceDescription {
         let mut features = FEATURE_SEG_MAX | FEATURE_FLUSH | FEATURE_EVENT_IDX;
@@ -256,6 +261,10 @@ impl BlockCore {
     }
 
     /// Gives up serving the disk.
+    pub(crate) fn backend(&self) -> &BlockBackend {
+        &self.backend
+    }
+
     pub(crate) fn into_backend(self) -> BlockBackend {
         self.backend
     }

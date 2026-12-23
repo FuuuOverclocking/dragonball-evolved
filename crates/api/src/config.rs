@@ -140,4 +140,17 @@ mod tests {
         ];
         assert_eq!(commands, expected);
     }
+
+    /// See the order of the operations in [`crate::VmmOp`].
+    #[test]
+    fn restoring_comes_after_whatever_does_not_go_with_it() {
+        let config = Config::parse(serde_json::json!({
+            "restore": { "dir": "/snapshot", "resume": true },
+            "machine": { "cpus": 2, "console": "serial,stdio" },
+        }))
+        .unwrap();
+        assert_eq!(config.commands.len(), 3);
+        let last = config.commands.last();
+        assert!(matches!(last, Some(VmmCommand::RestoreVm(..))));
+    }
 }

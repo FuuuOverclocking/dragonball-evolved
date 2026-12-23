@@ -62,7 +62,7 @@ impl PauseWaiters {
                     ))
                 });
             }
-            Vmm::Paused(_) => self.answer(self.0.len(), || Ok(())),
+            Vmm::Paused(_) | Vmm::Saving(_) => self.answer(self.0.len(), || Ok(())),
             Vmm::Running(_) => self.answer(self.0.len(), || {
                 Err(ApiError::new(
                     ApiErrorKind::Aborted,
@@ -70,7 +70,9 @@ impl PauseWaiters {
                 ))
             }),
             Vmm::Stopping(_) => self.preempt(),
-            Vmm::Configuring(_) => debug_assert!(self.0.is_empty(), "there is nothing to pause"),
+            Vmm::Configuring(_) | Vmm::Importing(_) => {
+                debug_assert!(self.0.is_empty(), "there is nothing to pause");
+            }
         }
     }
 

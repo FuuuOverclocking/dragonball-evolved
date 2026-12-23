@@ -2,10 +2,12 @@
 //!
 //! `vmm-main` publishes what it wants and the vCPU thread acts on whatever is current when it looks,
 //! so a target that is replaced before the vCPU sees it needs no undoing.
+//!
+//! Besides that, a parked vCPU can be asked for its state, once per request.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use crate::kvm::PausedCycles;
+use crate::kvm::{FrozenTsc, PausedCycles};
 
 /// Identifies one round of parking the vCPUs.
 ///
@@ -45,21 +47,35 @@ impl Default for RunTarget {
     }
 }
 
+/// Why a parked vCPU stops waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// There is another target.
+    Target(RunTarget),
+    /// `vmm-main` wants the state of the vCPU, whose clock stopped at this time.
+    Capture(FrozenTsc),
+}
+
+#[derive(Default)]
+struct Content {
+    target: RunTarget,
+    capture: Option<FrozenTsc>,
+}
+
 struct Slot {
-    target: Mutex<RunTarget>,
+    content: Mutex<Content>,
     changed: Condvar,
 }
 
 impl Slot {
-    fn lock(&self) -> MutexGuard<'_, RunTarget> {
-        self.target.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Content> {
+        self.content.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Blocks while `unwanted` holds for the target, and returns the one that ends the wait.
-    fn wait_while(&self, unwanted: impl Fn(RunTarget) -> bool) -> RunTarget {
-        *self
-            .changed
-            .wait_while(self.lock(), |target| unwanted(*target))
+    /// Blocks while `unwanted` holds, and returns what ends the wait.
+    fn wait_while(&self, unwanted: impl Fn(&Content) -> bool) -> MutexGuard<'_, Content> {
+        self.changed
+            .wait_while(self.lock(), |content| unwanted(content))
             .unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -74,11 +90,14 @@ pub(crate) struct RunTargetReader {
     slot: Arc<Slot>,
 }
 
-/// Creates a paired `(writer, reader)` [`RunTarget`] slot initialized to a [`RunTarget::Run`]
-/// that nothing has paused yet.
-pub(crate) fn run_target_slot() -> (RunTargetWriter, RunTargetReader) {
+/// Creates a paired `(writer, reader)` [`RunTarget`] slot that starts with `target`.
+pub(crate) fn run_target_slot(target: RunTarget) -> (RunTargetWriter, RunTargetReader) {
+    let content = Content {
+        target,
+        capture: None,
+    };
     let slot = Arc::new(Slot {
-        target: Mutex::new(RunTarget::default()),
+        content: Mutex::new(content),
         changed: Condvar::new(),
     });
     (
@@ -93,34 +112,50 @@ impl RunTargetWriter {
     /// Publishes `target` and wakes the vCPU thread if it waits for a change. [`RunTarget::Exit`]
     /// is final: later targets are ignored.
     pub(crate) fn set(&self, target: RunTarget) {
-        let mut current = self.slot.lock();
-        if *current != RunTarget::Exit {
-            *current = target;
+        let mut content = self.slot.lock();
+        if content.target != RunTarget::Exit {
+            content.target = target;
         }
-        drop(current);
+        drop(content);
+        self.slot.changed.notify_all();
+    }
+
+    /// Asks a vCPU that has parked for its state, given when the clocks stopped.
+    pub(crate) fn capture(&self, frozen: FrozenTsc) {
+        self.slot.lock().capture = Some(frozen);
         self.slot.changed.notify_all();
     }
 
     /// Reads the current target value.
     pub(crate) fn get(&self) -> RunTarget {
-        *self.slot.lock()
+        self.slot.lock().target
     }
 }
 
 impl RunTargetReader {
     /// Reads the current target value without blocking.
     pub(crate) fn get(&self) -> RunTarget {
-        *self.slot.lock()
+        self.slot.lock().target
     }
 
-    /// Blocks while the target is `seen`, and returns the one that replaced it.
-    pub(crate) fn wait_for_change(&self, seen: RunTarget) -> RunTarget {
-        self.slot.wait_while(|target| target == seen)
+    /// Blocks while the target is `seen` and nobody asks for the state of the vCPU. Another target
+    /// comes first.
+    pub(crate) fn wait_parked(&self, seen: RunTarget) -> Wake {
+        let mut content = self
+            .slot
+            .wait_while(|content| content.target == seen && content.capture.is_none());
+        let capture = content.capture.take();
+        match capture {
+            Some(frozen) if content.target == seen => Wake::Capture(frozen),
+            _ => Wake::Target(content.target),
+        }
     }
 
     /// Blocks until the slot reaches [`RunTarget::Exit`].
     pub(crate) fn wait_for_exit(&self) {
-        self.slot.wait_while(|target| target != RunTarget::Exit);
+        let _content = self
+            .slot
+            .wait_while(|content| content.target != RunTarget::Exit);
     }
 }
 
@@ -130,11 +165,12 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{ParkEpoch, RunTarget, run_target_slot};
+    use super::{ParkEpoch, RunTarget, Wake, run_target_slot};
+    use crate::kvm::FrozenTsc;
 
     #[test]
     fn the_latest_target_wins_until_exit_which_is_final() {
-        let (writer, reader) = run_target_slot();
+        let (writer, reader) = run_target_slot(RunTarget::default());
         let park = RunTarget::Park(ParkEpoch::default());
         assert_eq!(reader.get(), RunTarget::default());
 
@@ -151,7 +187,7 @@ mod tests {
 
     #[test]
     fn waiting_ends_only_at_the_awaited_target() {
-        let (writer, reader) = run_target_slot();
+        let (writer, reader) = run_target_slot(RunTarget::default());
         let first = ParkEpoch::default();
         let second = RunTarget::Park(first.next());
         let first = RunTarget::Park(first);
@@ -160,22 +196,36 @@ mod tests {
 
         thread::scope(|scope| {
             scope.spawn(move || {
-                woke_tx.send(reader.wait_for_change(first)).unwrap();
+                woke_tx.send(reader.wait_parked(first)).unwrap();
                 reader.wait_for_exit();
-                woke_tx.send(reader.get()).unwrap();
+                woke_tx.send(Wake::Target(reader.get())).unwrap();
             });
 
             writer.set(first);
             assert!(woke.recv_timeout(Duration::from_millis(50)).is_err());
             writer.set(second);
-            assert_eq!(woke.recv_timeout(Duration::from_secs(5)), Ok(second));
+            let woken = woke.recv_timeout(Duration::from_secs(5));
+            assert_eq!(woken, Ok(Wake::Target(second)));
             writer.set(RunTarget::default());
             assert!(woke.recv_timeout(Duration::from_millis(50)).is_err());
             writer.set(RunTarget::Exit);
-            assert_eq!(
-                woke.recv_timeout(Duration::from_secs(5)),
-                Ok(RunTarget::Exit)
-            );
+            let woken = woke.recv_timeout(Duration::from_secs(5));
+            assert_eq!(woken, Ok(Wake::Target(RunTarget::Exit)));
         });
+    }
+
+    #[test]
+    fn a_parked_vcpu_is_asked_for_its_state_once_per_request() {
+        let park = RunTarget::Park(ParkEpoch::default());
+        let (writer, reader) = run_target_slot(park);
+        let frozen = FrozenTsc::default();
+        for _ in 0..2 {
+            writer.capture(frozen);
+            assert_eq!(reader.wait_parked(park), Wake::Capture(frozen));
+        }
+        // Whoever has to go does not answer anymore.
+        writer.capture(frozen);
+        writer.set(RunTarget::Exit);
+        assert_eq!(reader.wait_parked(park), Wake::Target(RunTarget::Exit));
     }
 }

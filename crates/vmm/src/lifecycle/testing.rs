@@ -5,6 +5,7 @@ use std::time::Instant;
 use primitive::VcpuId;
 
 use crate::lifecycle::facts::{Executor, ExitFacts, GuestExitEvent, StopCause};
+use crate::lifecycle::importing::Importing;
 use crate::lifecycle::running::{Running, Spawned};
 use crate::lifecycle::step::{Next, Step};
 use crate::lifecycle::vmm::Vmm;
@@ -50,6 +51,18 @@ pub(crate) fn paused(vcpus: u32) -> Vmm {
         };
         next(state.parked(vcpu(id), epoch))
     })
+}
+
+/// Being saved, but no vCPU has reported its state yet.
+pub(crate) fn saving(vcpus: u32) -> Vmm {
+    let Vmm::Paused(state) = paused(vcpus) else {
+        unreachable!("every vCPU has parked");
+    };
+    next(state.save())
+}
+
+pub(crate) fn importing(resume: bool) -> Vmm {
+    Vmm::Importing(Importing { resume })
 }
 
 /// Stopping since `now`, because the guest asked for a reset.

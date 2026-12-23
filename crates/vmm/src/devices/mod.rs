@@ -9,13 +9,16 @@ pub(crate) mod serial;
 pub(crate) mod virtio;
 
 use std::collections::BTreeMap;
+use std::fs::File;
 
+use ::pci::BusMismatchError;
 use primitive::{Bdf, FunctionPath, Gpa};
+use serde::{Deserialize, Serialize};
 
-use self::pci::PciHost;
-use self::serial::SerialPort;
-use self::virtio::VirtioDevice;
-use crate::kvm::KvmVm;
+use self::pci::{PciHost, PciState};
+use self::serial::{SerialError, SerialPort, SerialPortState};
+use self::virtio::{DeviceLostError, RestoreVirtioError, VirtioDevice, VirtioDeviceState};
+use crate::kvm::{KvmError, KvmVm};
 use crate::vcpu::{ParkEpoch, RunTarget};
 use crate::worker::WorkerReport;
 
@@ -26,7 +29,87 @@ pub(crate) struct Devices {
     pub virtio: BTreeMap<FunctionPath, VirtioDevice>,
 }
 
+/// What the guest knows of the devices of a machine that stands still.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DevicesState {
+    serial: Option<SerialPortState>,
+    pci: PciState,
+    virtio: Vec<(FunctionPath, VirtioDeviceState)>,
+}
+
+/// Why devices cannot go on from the state of others.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RestoreDevicesError {
+    #[error(transparent)]
+    Bus(#[from] BusMismatchError),
+    #[error("restore the serial port: {0}")]
+    Serial(#[from] SerialError),
+    #[error("restore the device at {path}: {source}")]
+    Virtio {
+        path: FunctionPath,
+        source: RestoreVirtioError,
+    },
+    #[error("the machine has other devices than the saved one")]
+    OtherDevices,
+}
+
 impl Devices {
+    /// Returns the state of the devices, which must have parked.
+    pub(crate) fn save(&self) -> Result<DevicesState, DeviceLostError> {
+        let virtio = self.virtio.iter();
+        Ok(DevicesState {
+            serial: self.serial.as_ref().map(SerialPort::save),
+            pci: self.pci.save(),
+            virtio: virtio
+                .map(|(&path, device)| Ok((path, device.save()?)))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Has new devices go on from `saved`, once they get a target. The interrupt controllers of
+    /// `vm` must have their state already, because this may raise interrupts.
+    pub(crate) fn restore(
+        &mut self,
+        vm: &KvmVm,
+        saved: DevicesState,
+    ) -> Result<(), RestoreDevicesError> {
+        self.serial = match (self.serial.take(), saved.serial) {
+            (Some(serial), Some(saved)) => Some(serial.with_saved(saved)?),
+            (None, None) => None,
+            _ => return Err(RestoreDevicesError::OtherDevices),
+        };
+        if !self
+            .virtio
+            .keys()
+            .eq(saved.virtio.iter().map(|(path, _)| path))
+        {
+            return Err(RestoreDevicesError::OtherDevices);
+        }
+        for ((&path, device), (_, saved)) in self.virtio.iter_mut().zip(saved.virtio) {
+            device
+                .restore(saved)
+                .map_err(|source| RestoreDevicesError::Virtio { path, source })?;
+        }
+        self.pci.restore(vm, &saved.pci)?;
+        Ok(())
+    }
+
+    /// Returns the files behind the disks, which must have parked, in the order the disks were added:
+    /// each device gets a place after those before it.
+    pub(crate) fn disks(&self) -> impl Iterator<Item = &File> {
+        self.virtio.values().filter_map(VirtioDevice::disk)
+    }
+
+    /// Returns when `vm` has passed on all interrupts that devices have raised and the guest
+    /// accepts, so that they are part of its state.
+    pub(crate) fn flush_interrupts(&mut self, vm: &KvmVm) -> Result<(), KvmError> {
+        if let Some(serial) = &self.serial {
+            serial.flush_interrupts(vm)?;
+        }
+        self.pci.flush_interrupts(vm);
+        Ok(())
+    }
+
     /// Writes to the configuration registers at `offset` of the function at `bdf`.
     pub(crate) fn write_config(&mut self, vm: &KvmVm, bdf: Bdf, offset: u16, data: &[u8]) {
         if let Some(reset) = self.pci.write_config(vm, bdf, offset, data)

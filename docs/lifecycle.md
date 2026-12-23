@@ -30,7 +30,8 @@
 pub enum Vmm {
     /// Initial phase: accepting configuration edits before building the VM.
     Configuring(..),
-    /// Receiving incoming migration or live-upgrade state; does not own execution yet.
+    /// Reading a snapshot, or receiving incoming migration or live-upgrade state; does not own
+    /// execution yet.
     Importing(..),
     /// Exclusively owns the VM execution and backend resources.
     Owned { guest: Guest, .. },
@@ -58,7 +59,7 @@ pub enum Guest {
     /// vCPUs and device DMA are quiesced; memory and device states stay resident
     /// and ready to resume, snapshot, or export.
     Paused { machine: Machine, .. },
-    /// Executing a machine-wide mutually exclusive transition (e.g. Pausing, Resetting)
+    /// Executing a machine-wide mutually exclusive transition (e.g. Pausing, Saving, Resetting)
     /// that will return to Running or Paused; main loop only accepts a subset of requests.
     Busy(..),
 }
@@ -66,9 +67,9 @@ pub enum Guest {
 
 由于不可逆的停机拆到了顶层 `Vmm::Stopping`, `Guest::Busy` 的职责保持纯粹: 它只表达**完成后仍留在 `Owned` 内的互斥变更**.
 
-`Busy` 只用于推进依赖其他执行体 (§2.3) 的操作, 例如 `Pausing` 要等每个 vCPU 停靠. 只依赖宿主内核且耗时有界的操作 (例如建机) 同步执行, 不设 `Busy` 状态: 期间到达的请求与信号只是推迟, 不会丢失. 建机实测 11-17 ms (1 到 128 个 vCPU). 恢复也没有 `Busy` 状态, 因为它的每一步都不需要等待.
+`Busy` 只用于推进依赖其他执行体 (§2.3) 的操作, 例如 `Pausing` 要等每个 vCPU 停靠. 只依赖宿主内核且耗时有界的操作 (例如建机) 同步执行, 不设 `Busy` 状态: 期间到达的请求与信号只是推迟, 不会丢失. 建机实测 11-17 ms (1 到 128 个 vCPU). 恢复运行 (`ResumeVm`) 也没有 `Busy` 状态, 因为它的每一步都不需要等待.
 
-宿主操作可能耗时到秒级或无限挂起时, 就不能再同步执行, 需要交给后台任务并增加对应的 `Busy` 状态. 已知的候选: 大内存预分配或 hugetlb 预留, VFIO DMA 映射, 快照内存读写, 打开可能挂起的存储 (如 NFS). 后台任务的执行方式待定, 见 `docs/drafts/threading.md` §5.
+宿主操作可能耗时到秒级或无限挂起时, 就不能再同步执行, 需要交给后台任务并增加对应的 `Busy` 状态. 已知的候选: 大内存预分配或 hugetlb 预留, VFIO DMA 映射, 打开可能挂起的存储 (如 NFS). 快照的读写已经这样做, 对应的状态是 `Saving` 与 `Importing`, 执行方式见 `docs/drafts/threading.md` §5.
 
 "已构建但从未运行" 与 "冷恢复完成" 不单设状态, 统一为 `Guest::Paused`.
 
@@ -79,13 +80,15 @@ stateDiagram-v2
     Configuring --> [*]: ShutdownVmm
 
     [*] --> Importing
-    Importing --> Owned: Takeover committed
+    Configuring --> Importing: RestoreVm
+    Importing --> Configuring: Restore failed
+    Importing --> Owned: Restored / Takeover committed
     Importing --> [*]: Abort / ShutdownVmm
 
     state Owned {
         Running --> Busy: PauseVm / ResetVm
-        Paused --> Busy: ResetVm
-        Busy --> Paused: Quiesced
+        Paused --> Busy: SaveSnapshot / ResetVm
+        Busy --> Paused: Quiesced / Saved or failed to
         Busy --> Running: ResumeVm (calls off a pause) / Reset done
         Paused --> Running: ResumeVm
     }
@@ -98,7 +101,7 @@ stateDiagram-v2
     ErrorHeld --> [*]: ShutdownVmm
 ```
 
-对外的 `VmState` 是上述状态的扁平投影: `Configuring`, `Importing`, `Running`, `Pausing`, `Paused`, `Resetting`, `Stopping`, `ErrorHeld`. `Busy` 按正在进行的操作显示为 `Pausing` 或 `Resetting`.
+对外的 `VmState` 是上述状态的扁平投影: `Configuring`, `Importing`, `Running`, `Pausing`, `Paused`, `Saving`, `Resetting`, `Stopping`, `ErrorHeld`. `Busy` 按正在进行的操作显示为 `Pausing`, `Saving` 或 `Resetting`.
 
 ### 2.3 谁在推进状态
 
@@ -111,6 +114,7 @@ stateDiagram-v2
 | `worker-M` | 驱动设备的异步 I/O | 运行期借入的设备 `Core`, 停靠时交还 |
 | `api-server`, `signals` | 把请求与信号送给 `vmm-main` | 请求与信号的发送端, 以及 API 连接; 不持有机器的任何部分 |
 | `console`, `logger` | 执行可能阻塞的写 | 各自的输出 |
+| `snapshot` | 读写快照文件, 只在保存或恢复期间存在 | 保存: guest 内存的 memfd 与磁盘 fd 的副本, 以及机器状态的数据; 恢复: 正在建立的内存 |
 
 - **`vmm-main` 的主循环从不等待其他执行体或外部进程**. 其他执行体可以等待它, 所以等待关系不会成环 (C1). 主循环结束后的收尾可以等待, 但必须有时限.
 - **`vmm-main` 向 vCPU 下发目标, 而不是命令**. 每个 vCPU 有一个 `RunTarget` 槽 (`Run(paused)`, `Park(epoch)`, `Exit`), vCPU 总是按最新的值行动, 被覆盖的旧目标不需要撤销. `Exit` 是最终值, 写入后不再改变 (C2). `epoch` 标识是哪一轮暂停, 使上一轮迟到的停靠回执不会算进这一轮. `paused` 是 guest 的 TSC 应略去的周期总数.
@@ -125,7 +129,7 @@ stateDiagram-v2
 
 ### 3.1 整机层面互斥级变更
 
-例如: `Pause`, 本地快照生成准备, `ResetVm` (硬复位).
+例如: `Pause`, `SaveSnapshot`, `ResetVm` (硬复位).
 
 - **在等什么**: 等待 Host 侧受控执行体静止或完成重建. 以 `PauseVm` 为例分两步:
   1. **静止**, 需要等待, 三项全部满足才算完成:
@@ -182,11 +186,14 @@ guest 可能永远不响应, 不阻塞 `Pause`/快照等. 例如: `PressPowerBut
 | :--- | :--- |
 | `StartVm`, `ResumeVm` | 已经是 `Running`; 只要有 vCPU 线程创建失败, `StartVm` 就答复 `internal`, 并停机 |
 | `PauseVm` | 已经是 `Paused`; 不能提前答复, 因为 `Pausing` 还可能被中止或抢占 |
+| `SaveSnapshot` | 快照已经完整落盘, VM 又是 `Paused` |
+| `RestoreVm` | 已经是 `Paused`, 若要求了 `resume` 则是 `Running`; 失败则回到 `Configuring`, 只有 vCPU 线程创建失败时才停机 |
 | `PowerOffVm`, `ShutdownVmm` | 已经是 `Stopping` (没有机器时 VMM 直接退出); 停机是否完成以进程退出为准, 有无故障看退出码 |
 
 - **重复请求可以安全重试**: `Paused` 时的 `PauseVm` 与 `Running` 时的 `ResumeVm` 立即成功.
 - **不适用的请求立即失败**: 对 `PauseVm`, `ResumeVm`, `PowerOffVm`, 还没有机器时答复 `invalid_state`, 停机期间答复 `shutting_down`, 都不改变状态.
-- **等待者不属于状态**: 等待答复的请求不影响状态转移, 该答复什么由转移后的状态决定, 所以由外壳保管. 这只适合结果能从状态看出的操作; 自带结果的操作 (如快照) 需要另行设计.
+- **等待者不属于状态**: 等待答复的请求不影响状态转移, 该答复什么由转移后的状态决定, 所以由外壳保管.
+- **自带结果的操作由后台任务的结果答复**: `SaveSnapshot` 与 `RestoreVm` 的成败从状态看不出来. 外壳把请求与任务放在一起, 任务结束时, 二者作为同一个输入送回决策层, 由它答复并转移状态. 停机抢占时, 外壳取消任务并答复 `shutting_down`. 同一时刻最多一个这样的任务, 因为只有没有任务的状态才接受新的.
 - 若以后 VMM 在 `PowerOffVm` 之后继续存活, `PowerOffVm` 应改为等停机完成再答复.
 
 ## 4. 关闭与复位操作设计
@@ -276,7 +283,8 @@ pub struct GracefulShutdown {
 
 | 部分 | 状态 | 位置 |
 | :--- | :--- | :--- |
-| `Configuring`, `Running`, `Pausing`, `Paused`, `Stopping` | 已实现 | `lifecycle/` |
+| `Configuring`, `Importing`, `Running`, `Pausing`, `Paused`, `Saving`, `Stopping` | 已实现; `Importing` 只用于快照 | `lifecycle/` |
+| `SaveSnapshot`, `RestoreVm` | 已实现, 见 `docs/drafts/snapshot.md` | `snapshot/`, `job.rs`, `machine/{run,restore}.rs` |
 | 暂停的静止条件 | vCPU 与 Worker 已实现; 内存 retire 还没有使用者, 尚未接入 | `lifecycle/pausing.rs`, `devices/custody.rs` |
 | 暂停的时间锚点与停表 | 已实现: guest 的 TSC, kvmclock 与 deadline 定时器看不到暂停的时间, `CLOCK_REALTIME` 因此落后宿主一个暂停时长 | `kvm/clock.rs`, `machine/run.rs` |
 | `PauseVm` 的超时, 中止与抢占 | 已实现 | `pause_waiters.rs`, `lifecycle/vmm.rs` |
@@ -285,9 +293,9 @@ pub struct GracefulShutdown {
 | `ExitFacts`, `AllExited`, 停机超时 | 已实现, 执行体是 vCPU 与设备 Worker; Worker 退出前刷盘, 后端在 `vmm-main` 手里时也交给它刷 | `lifecycle/{facts,stopping}.rs` |
 | 设备故障隔离 | 已实现: Worker 在停机之前 panic 只损失该设备, 暂停也照常完成; 线程创建失败则启动失败 | `lifecycle/vmm.rs`, `devices/virtio.rs` |
 | guest 复位后退出 | 已实现; 还没有 `RebootPolicy` 配置项 | `lifecycle/facts.rs` |
-| `Importing`, `ErrorHeld`, `PressPowerButton`, `ResetVm`, `ShutdownWithStrategy` | 未实现 | - |
+| `ErrorHeld`, `PressPowerButton`, `ResetVm`, `ShutdownWithStrategy` | 未实现 | - |
 
-代码中每个状态是一个类型, 转移按值消耗旧状态, 统一返回 `Step` (效果与后继状态). 代码没有 `Owned` 与 `Guest` 这两层嵌套: `Running`, `Pausing`, `Paused` 直接是 `Vmm` 的变体, 共有的数据放在 `Live` 中. 嵌套在本文中表达的约束 (只有持有机器时才有运行状态) 仍然成立, 因为只有这几个状态类型持有 `Live`.
+代码中每个状态是一个类型, 转移按值消耗旧状态, 统一返回 `Step` (效果与后继状态). 代码没有 `Owned` 与 `Guest` 这两层嵌套: `Running`, `Pausing`, `Paused`, `Saving` 直接是 `Vmm` 的变体, 共有的数据放在 `Live` 中. 嵌套在本文中表达的约束 (只有持有机器时才有运行状态) 仍然成立, 因为只有这几个状态类型持有 `Live`.
 
 留到以后的工作:
 
@@ -295,4 +303,3 @@ pub struct GracefulShutdown {
 | :--- | :--- | :--- |
 | 实现中加入内存 retire 与 `Revoke` 命令 (规约已包含) | 第一次需要时 | `docs/specs/lifecycle/README.md` §7 |
 | 统计慢路径退出次数与 `vmm-main` 单次处理的最长耗时 | virtio-pci 之前 | `docs/drafts/slow-exit.md` §6 |
-| 后台任务的执行方式 | 第一次需要时 | `docs/drafts/threading.md` §5 |

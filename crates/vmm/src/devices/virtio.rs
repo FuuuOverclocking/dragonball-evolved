@@ -1,17 +1,58 @@
 //! `vmm-main`'s side of a virtio device: its registers, and its core while no worker has it.
 
+use std::fs::File;
 use std::io;
 use std::sync::Arc;
 
 use logger::{error, warn};
 use memory::ViewCell;
 use primitive::FunctionPath;
-use virtio::{Activation, Backend, Core, DeviceKind, Effect, Transport};
+use serde::{Deserialize, Serialize};
+use virtio::{
+    Activation, Backend, BackendState, Core, CoreState, DeviceError, DeviceKind,
+    DeviceMismatchError, Effect, Transport, TransportMismatchError,
+};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::devices::custody::{self, Demand, Holder, Move};
 use crate::vcpu::{ParkEpoch, RunTarget};
 use crate::worker::{WorkerHandle, WorkerReport};
+
+/// What the driver and the device know of each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VirtioDeviceState {
+    transport: Transport,
+    backend: BackendState,
+    /// `None` unless the device is working.
+    core: Option<CoreState>,
+}
+
+/// The worker of a device is gone, and took with it what the device had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the device at {0} is lost")]
+pub(crate) struct DeviceLostError(FunctionPath);
+
+/// Why a device does not start.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StartError {
+    #[error("duplicate an eventfd: {0}")]
+    EventFd(#[from] io::Error),
+    #[error(transparent)]
+    Device(#[from] DeviceError),
+}
+
+/// Why a device cannot go on from the state of another.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RestoreVirtioError {
+    #[error(transparent)]
+    Transport(#[from] TransportMismatchError),
+    #[error(transparent)]
+    Device(#[from] DeviceMismatchError),
+    #[error(transparent)]
+    Start(#[from] StartError),
+    #[error("it is not clear whether the device was working")]
+    Inconsistent,
+}
 
 pub(crate) struct VirtioDevice {
     /// What the device is and where, for messages.
@@ -57,6 +98,55 @@ impl VirtioDevice {
             self.apply(effect);
         }
         self.settle();
+    }
+
+    /// Returns the file with the contents of a disk, unless a worker has it.
+    pub(crate) fn disk(&self) -> Option<&File> {
+        match &self.holder {
+            Holder::Backend(backend) => backend.disk(),
+            Holder::Core(core) => core.disk(),
+            Holder::Lent | Holder::Recalled | Holder::Dismissed | Holder::Lost => None,
+        }
+    }
+
+    /// Returns the state of the device, which must have parked.
+    pub(crate) fn save(&self) -> Result<VirtioDeviceState, DeviceLostError> {
+        let (backend, core) = match &self.holder {
+            Holder::Backend(backend) => (backend.save(), None),
+            Holder::Core(core) => {
+                let (backend, core) = core.save();
+                // A device that has failed is only good for a reset.
+                (backend, self.transport.is_working().then_some(core))
+            }
+            Holder::Lent | Holder::Recalled | Holder::Dismissed | Holder::Lost => {
+                return Err(DeviceLostError(self.path));
+            }
+        };
+        Ok(VirtioDeviceState {
+            transport: self.transport.clone(),
+            backend,
+            core,
+        })
+    }
+
+    /// Has a new device go on from `saved`, once it gets a target.
+    pub(crate) fn restore(&mut self, saved: VirtioDeviceState) -> Result<(), RestoreVirtioError> {
+        self.transport = self.transport.clone().with_saved(saved.transport)?;
+        let Holder::Backend(mut backend) = std::mem::replace(&mut self.holder, Holder::Lost) else {
+            unreachable!("a new device has a backend");
+        };
+        backend.restore(&saved.backend)?;
+        self.holder = match (saved.core, self.transport.activation()) {
+            (Some(saved), Ok(activation)) if self.transport.is_working() => {
+                let core = self.new_core(backend, &activation);
+                let mut core = core.map_err(|(_, error)| error)?;
+                core.restore(&saved)?;
+                Holder::Core(Box::new(core))
+            }
+            (None, _) if !self.transport.is_working() => Holder::Backend(backend),
+            _ => return Err(RestoreVirtioError::Inconsistent),
+        };
+        Ok(())
     }
 
     /// Does what a reset of the PCI function does to the device behind it.
@@ -176,6 +266,21 @@ impl VirtioDevice {
                 return;
             }
         };
+        match self.new_core(backend, activation) {
+            Ok(core) => self.holder = Holder::Core(Box::new(core)),
+            Err((backend, error)) => {
+                warn!("The {} at {} cannot start: {error}", self.kind, self.path);
+                self.holder = Holder::Backend(backend);
+                self.fail();
+            }
+        }
+    }
+
+    fn new_core(
+        &self,
+        backend: Backend,
+        activation: &Activation,
+    ) -> Result<Core, (Backend, StartError)> {
         let interrupts = activation.queues.iter().map(|queue| {
             let vector = queue.as_ref()?.vector?;
             self.interrupts.get(usize::from(vector))
@@ -185,21 +290,10 @@ impl VirtioDevice {
             .collect();
         let interrupts = match interrupts {
             Ok(interrupts) => interrupts,
-            Err::<_, io::Error>(error) => {
-                warn!("The {} at {} cannot start: {error}", self.kind, self.path);
-                self.holder = Holder::Backend(backend);
-                self.fail();
-                return;
-            }
+            Err::<_, io::Error>(error) => return Err((backend, error.into())),
         };
-        match Core::new(backend, activation, interrupts, Arc::clone(&self.memory)) {
-            Ok(core) => self.holder = Holder::Core(Box::new(core)),
-            Err((backend, error)) => {
-                warn!("The {} at {} cannot start: {error}", self.kind, self.path);
-                self.holder = Holder::Backend(backend);
-                self.fail();
-            }
-        }
+        Core::new(backend, activation, interrupts, Arc::clone(&self.memory))
+            .map_err(|(backend, error)| (backend, error.into()))
     }
 
     fn fail(&mut self) {
@@ -271,6 +365,32 @@ mod tests {
             );
             let memory = Arc::new(ViewCell::new(Box::new(snapshot.unwrap())));
 
+            Self::with_memory(backend, host_mem, memory)
+        }
+
+        /// A disk that has not been used yet, with the memory and the file of this one, which it
+        /// takes the place of.
+        fn replace(self) -> Self {
+            let Self {
+                mut disk,
+                thread,
+                host_mem,
+                ..
+            } = self;
+            let memory = Arc::clone(&disk.memory);
+            let holder = std::mem::replace(&mut disk.holder, Holder::Lost);
+            // Its queue is that of the old disk until it is taken apart.
+            let backend = match holder {
+                Holder::Backend(backend) => backend,
+                Holder::Core(core) => core.into_backend(),
+                _ => panic!("the disk has parked"),
+            };
+            disk.worker.exit(None);
+            thread.join().unwrap();
+            Self::with_memory(backend, host_mem, memory)
+        }
+
+        fn with_memory(backend: Backend, host_mem: HostMemory, memory: Arc<ViewCell>) -> Self {
             let path = FunctionPath::on_root_bus(DevFn::new(1, 0).unwrap());
             let (handle, worker) =
                 worker::new_worker(path, DeviceKind::Block, Arc::new(QsbrDomain::new(1))).unwrap();
@@ -421,6 +541,54 @@ mod tests {
         // A parked disk is reset at once.
         fixture.disk.write(STATUS, &[0]);
         assert_eq!(fixture.status(), 0);
+        fixture.disk.set_target(RunTarget::Exit);
+        fixture.thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_new_disk_goes_on_where_the_old_one_was() {
+        let round = ParkEpoch::default().next();
+        let mut fixture = Fixture::new("save");
+        let disk = |fixture: Fixture, is_working: bool| {
+            let saved = fixture.disk.save().unwrap();
+            assert_eq!(saved.core.is_some(), is_working);
+            let mut new = fixture.replace();
+            new.disk.restore(saved.clone()).unwrap();
+            new.disk.set_target(RunTarget::Park(round));
+            assert_eq!(new.disk.save().unwrap(), saved);
+            new
+        };
+        // Not in use, and then with one request done and another one to do.
+        fixture.disk.set_target(RunTarget::Park(round));
+        fixture = disk(fixture, false);
+        fixture.disk.set_target(RunTarget::default());
+        fixture.start();
+        fixture.submit_flush(16);
+        assert_eq!(fixture.interrupt.read().unwrap(), 1);
+        fixture.disk.set_target(RunTarget::Park(round));
+        assert!(fixture.disk.save().is_err());
+        fixture.next_report();
+        fixture.write_memory(STATUS_BYTE, &[0xaa]);
+        fixture.write_memory(0x2002, &[2, 0]);
+        fixture = disk(fixture, true);
+        fixture.disk.set_target(RunTarget::default());
+        assert_eq!(fixture.interrupt.read().unwrap(), 1);
+        assert_eq!(fixture.read_memory(STATUS_BYTE), 0);
+
+        // Failed, which leaves it waiting for a reset.
+        fixture.write_memory(0x1008, &[3]);
+        fixture.write_memory(0x2002, &[3, 0]);
+        fixture.disk.write(DOORBELL, &[0, 0]);
+        fixture.next_report();
+        fixture.disk.set_target(RunTarget::Park(round));
+        fixture.next_report();
+        fixture = disk(fixture, false);
+        assert_ne!(fixture.status() & NEEDS_RESET, 0);
+        fixture.disk.set_target(RunTarget::default());
+        fixture.disk.write(STATUS, &[0]);
+        fixture.start();
+        fixture.submit_flush(16);
+        assert_eq!(fixture.interrupt.read().unwrap(), 1);
         fixture.disk.set_target(RunTarget::Exit);
         fixture.thread.join().unwrap();
     }

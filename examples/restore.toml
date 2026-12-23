@@ -1,0 +1,20 @@
+"$schema" = "../dist/schema/vm.schema.json"
+
+[dragonball]
+id = "fuu-vm-restored"
+api_sock = "/tmp/fuu-vm-restored/api.sock"
+
+# Instead of [machine]: the snapshot has all of that.
+[restore]
+dir = "/path/to/snapshot"
+# Without this, the VM stays paused until `resume-vm`.
+resume = true
+
+# Everything on the host is where it was, unless said otherwise.
+[[restore.disks]]
+id = "rootfs"
+path = "/path/to/copy-of-rootfs.ext4"
+
+[[restore.virtio_consoles]]
+id = "main"
+endpoint = { type = "file", path = "/tmp/fuu-vm-restored/console.log" }

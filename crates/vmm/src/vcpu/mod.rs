@@ -6,11 +6,11 @@ use primitive::{Gpa, PioPort, VcpuId};
 pub(crate) use self::run_target::{ParkEpoch, RunTarget, RunTargetWriter, run_target_slot};
 pub(crate) use self::thread::spawn_vcpu;
 use crate::duration_tally::DurationTally;
-use crate::kvm::VcpuKicker;
+use crate::kvm::{StateError, VcpuKicker, VcpuState};
 use crate::lifecycle::StopCause;
 
 /// Unread reports the `vmm-main` channel has room for per vCPU: `Started`, `Parked`, one of
-/// (`SlowExit` | `Stop`) and `Exited`.
+/// (`SlowExit` | `Stop` | `Captured`) and `Exited`.
 ///
 /// Only a vCPU told to park again and again before `vmm-main` reads its reports can have more. It
 /// then waits for room outside the guest, which cannot deadlock: `vmm-main` never waits for a vCPU
@@ -66,6 +66,11 @@ pub(crate) enum VcpuReport {
     Parked {
         vcpu: VcpuId,
         epoch: ParkEpoch,
+    },
+    /// The state of the vCPU, which has parked and was asked for it.
+    Captured {
+        vcpu: VcpuId,
+        state: Box<Result<VcpuState, StateError>>,
     },
     Stop {
         vcpu: VcpuId,

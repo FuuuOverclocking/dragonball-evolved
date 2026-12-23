@@ -438,6 +438,11 @@ fn a_pause_takes_no_time_for_the_guest() {
     let status = vmm.wait();
     let console = vmm.console();
     assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+    assert_clocks_missed(&console, PAUSE);
+}
+
+/// Checks what a guest that watched its clocks says about a time that it must not have seen.
+fn assert_clocks_missed(console: &str, time: Duration) {
     println!("{console}");
     for clock in ["monotonic", "boottime", "realtime", "tsc"] {
         let step = console
@@ -445,7 +450,7 @@ fn a_pause_takes_no_time_for_the_guest() {
             .and_then(|(_, rest)| rest.split_once(" ms"))
             .unwrap_or_else(|| panic!("no step of {clock}:\n{console}"));
         let step: u64 = step.0.parse().unwrap();
-        assert!(step < PAUSE.as_millis() as u64 / 2, "{clock}:\n{console}");
+        assert!(step < time.as_millis() as u64 / 2, "{clock}:\n{console}");
     }
     assert!(
         console.contains("clocks went backwards 0 times, clock source tsc"),
@@ -488,6 +493,273 @@ fn a_disk_works_through_many_pauses() {
     assert!(pauses > 20, "only {pauses} pauses");
     let status = vmm.wait();
     assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+}
+
+/// Starts a VMM that restores the VM in `snapshot`. `more` goes into its `[restore]` section.
+fn spawn_restored(test: &str, snapshot: &Path, more: &str) -> Vmm {
+    Vmm::spawn(test, |dir| {
+        format!(
+            "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nlogger.target = \"stderr\"\n\n\
+             [restore]\ndir = \"{}\"\n{more}\n",
+            dir.join("api.sock").display(),
+            snapshot.display()
+        )
+    })
+}
+
+/// Pauses the VM and saves it to a directory next to its files, which this returns.
+fn pause_and_save(vmm: &Vmm) -> PathBuf {
+    let sock = vmm.dir.join("api.sock");
+    let snapshot = vmm.dir.join("snapshot");
+    assert_eq!(api(&sock, "POST", "/v1/pause-vm", None).0, 200);
+    let (status, error) = save(&sock, &snapshot);
+    assert_eq!(status, 200, "{error}");
+    assert_eq!(state(&sock), "paused");
+    snapshot
+}
+
+fn save(sock: &Path, dir: &Path) -> (u16, Value) {
+    api(
+        sock,
+        "POST",
+        "/v1/save-snapshot",
+        Some(json!({ "dir": dir })),
+    )
+}
+
+/// The guest is in the middle of writing to its disk and reading back, over and over, when its VMM
+/// is gone.
+#[test]
+fn a_saved_vm_goes_on_in_another_process() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let test = "a_saved_vm_goes_on_in_another_process";
+    let mut vmm = spawn_with_root_disk(test, &kernel, b"", &["verify"]);
+    vmm.wait_for_console("init: verifying");
+    for round in 0..3 {
+        thread::sleep(Duration::from_millis(50));
+        let snapshot = pause_and_save(&vmm);
+        let console = vmm.console();
+        assert!(!console.contains("init: verified"), "too late:\n{console}");
+        // Its files are still needed.
+        vmm.signal(Signal::KILL);
+        vmm.wait();
+        vmm = spawn_restored(&format!("{test}-{round}"), &snapshot, "resume = true");
+    }
+    vmm.wait_for_console("init: verified");
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+    assert!(!vmm.console().contains("wrong"), "{}", vmm.console());
+    assert!(vmm.log().contains("Importing -> Running"), "{}", vmm.log());
+}
+
+#[test]
+fn a_saved_vm_does_not_notice_how_long_it_was_gone() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    const GONE: Duration = Duration::from_secs(1);
+    let test = "a_saved_vm_does_not_notice_how_long_it_was_gone";
+    let mut saved = spawn_with_root_disk(test, &kernel, b"", &["clocks"]);
+    saved.wait_for_console("init: watching the clocks");
+    thread::sleep(Duration::from_millis(200));
+    let snapshot = pause_and_save(&saved);
+    saved.signal(Signal::KILL);
+    saved.wait();
+    thread::sleep(GONE);
+
+    let mut vmm = spawn_restored(&format!("{test}-restored"), &snapshot, "");
+    let sock = vmm.dir.join("api.sock");
+    vmm.wait_until("the API socket", || sock.exists());
+    assert_eq!(state(&sock), "paused");
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+    assert_clocks_missed(&vmm.console(), GONE);
+}
+
+/// Restores a VM without letting it run, and saves it again: nothing may have changed.
+#[test]
+fn a_restored_vm_is_the_one_that_was_saved() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let test = "a_restored_vm_is_the_one_that_was_saved";
+    let mut saved = spawn_with_root_disk(test, &kernel, &root_disk::pattern(1 << 20), &["spin"]);
+    saved.wait_for_console("init: writing until stopped");
+    let first = pause_and_save(&saved);
+    let sock = saved.dir.join("api.sock");
+    let (status, error) = save(&sock, &first);
+    assert_eq!((status, &error["kind"]), (400, &json!("invalid_argument")));
+    // Saving once more yields the same, too.
+    let again = saved.dir.join("again");
+    assert_eq!(save(&sock, &again).0, 200);
+    let copy = saved.dir.join("copy.ext4");
+    fs::copy(saved.dir.join("root.ext4"), &copy).unwrap();
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+    thread::sleep(Duration::from_millis(100));
+    saved.signal(Signal::KILL);
+    saved.wait();
+
+    // The disk has changed since.
+    let mut refused = spawn_restored(&format!("{test}-refused"), &first, "");
+    assert_eq!(refused.wait().code(), Some(1), "{}", refused.log());
+    let reason = "disk \"root\" is not as the VM left it";
+    assert!(refused.log().contains(reason), "{}", refused.log());
+
+    let disk = format!(
+        "[[restore.disks]]\nid = \"root\"\npath = \"{}\"\n",
+        copy.display()
+    );
+    let vmm = spawn_restored(&format!("{test}-restored"), &first, &disk);
+    let sock = vmm.dir.join("api.sock");
+    vmm.wait_until("the API socket", || sock.exists());
+    let second = vmm.dir.join("snapshot");
+    let (status, error) = save(&sock, &second);
+    assert_eq!(status, 200, "{error}");
+
+    let read = |dir: &Path| {
+        let state = fs::read(dir.join("state.json")).unwrap();
+        println!("{} bytes of state", state.len());
+        let mut state: Value = serde_json::from_slice(&state).unwrap();
+        // What is meant to differ.
+        state["disks"] = Value::Null;
+        state["machine"]["spec"]["disks"][0]["path"] = Value::Null;
+        for vcpu in state["machine"]["vcpus"].as_array_mut().unwrap() {
+            let sregs = &mut vcpu["sregs"];
+            *sregs = json!(without_unused_types(sregs.as_str().unwrap()));
+        }
+        (state, fs::read(dir.join("memory")).unwrap())
+    };
+    let expected = read(&first);
+    for other in [again, second] {
+        let (state, memory) = read(&other);
+        assert_same(&state, &expected.0, "state");
+        assert!(memory == expected.1, "the memory of {other:?} differs");
+    }
+
+    // It is not just alike, it works.
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+    let before = vmm.guest_memory();
+    vmm.wait_until("the guest to go on", || before != vmm.guest_memory());
+}
+
+/// Clears the types of the segments that the guest does not use in a `kvm_sregs` in hexadecimal
+/// digits. Nobody can see them, and KVM changes them when they are written back.
+fn without_unused_types(sregs: &str) -> String {
+    const SEGMENTS: usize = 8;
+    /// `struct kvm_segment` in digits, and where in it the type and `unusable` are.
+    const SIZE: usize = 2 * 24;
+    const TYPE: usize = 2 * 14;
+    const UNUSABLE: usize = 2 * 22;
+    let mut sregs = sregs.to_owned();
+    for start in (0..SEGMENTS).map(|segment| segment * SIZE) {
+        if &sregs[start + UNUSABLE..start + UNUSABLE + 2] == "01" {
+            sregs.replace_range(start + TYPE..start + TYPE + 2, "00");
+        }
+    }
+    sregs
+}
+
+/// Like `assert_eq`, but says where in a large document the difference is.
+fn assert_same(actual: &Value, expected: &Value, path: &str) {
+    match (actual, expected) {
+        (Value::Object(actual), Value::Object(expected)) => {
+            assert!(actual.keys().eq(expected.keys()), "keys of {path}");
+            for (key, value) in actual {
+                assert_same(value, &expected[key], &format!("{path}.{key}"));
+            }
+        }
+        (Value::Array(actual), Value::Array(expected)) => {
+            assert_eq!(actual.len(), expected.len(), "length of {path}");
+            for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                assert_same(actual, expected, &format!("{path}[{i}]"));
+            }
+        }
+        _ => assert_eq!(actual, expected, "{path}"),
+    }
+}
+
+#[test]
+fn a_broken_snapshot_is_refused() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let (saved, sock) = spawn_guest("a_broken_snapshot_is_refused", &kernel);
+    let (status, error) = save(&sock, &saved.dir.join("running"));
+    assert_eq!((status, &error["kind"]), (409, &json!("invalid_state")));
+    let snapshot = pause_and_save(&saved);
+    let (status, error) = save(&sock, Path::new("/nonexistent/snapshot"));
+    assert_eq!((status, &error["kind"]), (500, &json!("internal")));
+    assert_eq!(state(&sock), "paused");
+    let state_file = snapshot.join("state.json");
+    let good = fs::read(&state_file).unwrap();
+
+    let vmm = Vmm::spawn("a_broken_snapshot_is_refused-restored", |dir| {
+        format!(
+            "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nlogger.target = \"stderr\"\n",
+            dir.join("api.sock").display()
+        )
+    });
+    let sock = vmm.dir.join("api.sock");
+    vmm.wait_until("the API socket", || sock.exists());
+    let restore = |state: &[u8]| {
+        fs::write(&state_file, state).unwrap();
+        let body = json!({ "dir": snapshot });
+        api(&sock, "POST", "/v1/restore-vm", Some(body))
+    };
+    let refuse = |state: &[u8], reason: &str| {
+        let (status, error) = restore(state);
+        assert_eq!(status, 400, "{reason}: {error}");
+        let message = error["error"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+        // Nothing is left of it.
+        assert_eq!(self::state(&sock), "configuring");
+    };
+    let change = |change: &dyn Fn(&mut Value)| {
+        let mut state: Value = serde_json::from_slice(&good).unwrap();
+        change(&mut state);
+        serde_json::to_vec(&state).unwrap()
+    };
+
+    refuse(&good[..good.len() / 2], "decode the state");
+    let state = change(&|state| state["version"] = json!(0));
+    refuse(&state, "version 0");
+    let state = change(&|state| state["machine"]["vcpus"] = json!([]));
+    refuse(&state, "0 vCPUs");
+    let state = change(&|state| {
+        // The highest leaf there is.
+        let cpuid = &mut state["machine"]["cpuid"][0];
+        *cpuid = json!("00".repeat(cpuid.as_str().unwrap().len() / 2));
+    });
+    refuse(&state, "another CPU");
+    let state = change(&|state| state["machine"]["devices"]["serial"] = Value::Null);
+    refuse(&state, "other devices");
+
+    let memory = fs::OpenOptions::new()
+        .write(true)
+        .open(snapshot.join("memory"))
+        .unwrap();
+    let len = memory.metadata().unwrap().len();
+    memory.set_len(len - 4096).unwrap();
+    refuse(&good, "the memory file has");
+    memory.set_len(len).unwrap();
+    fs::remove_file(&state_file).unwrap();
+    let (status, error) = api(
+        &sock,
+        "POST",
+        "/v1/restore-vm",
+        Some(json!({ "dir": snapshot })),
+    );
+    assert_eq!(status, 400, "{error}");
+
+    // After all that, the VMM takes a good one.
+    let (status, error) = restore(&good);
+    assert_eq!(status, 200, "{error}");
+    assert_eq!(self::state(&sock), "paused");
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+    vmm.wait_for_console("Kernel panic");
 }
 
 #[test]

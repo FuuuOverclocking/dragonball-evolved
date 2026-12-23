@@ -16,10 +16,11 @@ mod state;
 mod vcpu;
 mod vm;
 
-pub(crate) use self::clock::{FrozenClock, PausedCycles};
+pub(crate) use self::clock::{FrozenClock, FrozenTsc, PausedCycles};
 pub use self::context::KvmContext;
 pub(crate) use self::error::KvmError;
 pub(crate) use self::kick::{KickSignal, VcpuKicker};
+pub(crate) use self::state::{Raw, StateError, VcpuState, VmState};
 #[cfg(test)]
 pub(crate) use self::vcpu::tests::setup_real_mode_vcpu;
 pub(crate) use self::vcpu::{KvmVcpu, VcpuExit};

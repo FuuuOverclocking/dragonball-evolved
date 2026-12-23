@@ -53,18 +53,29 @@ pub(crate) struct Spawned {
     pub faults: ExitFacts,
 }
 
-impl Running {
-    /// Tracks a freshly spawned machine; any spawn fault stops it at once.
-    pub(crate) fn start(now: Instant, spawned: Spawned) -> Step {
-        let Spawned { executors, faults } = spawned;
+impl Spawned {
+    /// Returns the executors of a machine that started without faults, or else also the faults,
+    /// because of which it has to stop.
+    pub(crate) fn into_live(self) -> Result<Live, (Live, ExitFacts)> {
+        let Self { executors, faults } = self;
         let live = Live {
             executors,
             epoch: ParkEpoch::default(),
         };
         if faults == ExitFacts::default() {
-            Step::to(Vmm::Running(Self(live)))
+            Ok(live)
         } else {
-            live.stop(now, faults)
+            Err((live, faults))
+        }
+    }
+}
+
+impl Running {
+    /// Tracks a freshly spawned machine; any spawn fault stops it at once.
+    pub(crate) fn start(now: Instant, spawned: Spawned) -> Step {
+        match spawned.into_live() {
+            Ok(live) => Step::to(Vmm::Running(Self(live))),
+            Err((live, faults)) => live.stop(now, faults),
         }
     }
 

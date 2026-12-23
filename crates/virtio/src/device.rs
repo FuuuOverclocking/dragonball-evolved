@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
@@ -104,6 +105,14 @@ impl Backend {
         Ok(())
     }
 
+    /// Returns the file with the contents of a disk.
+    pub fn disk(&self) -> Option<&File> {
+        match self {
+            Self::Block(disk) => Some(disk.file()),
+            Self::Console(_) => None,
+        }
+    }
+
     /// Makes sure that nothing the guest was told is done gets lost.
     pub fn flush(&mut self) -> io::Result<()> {
         match self {
@@ -167,6 +176,14 @@ impl Core {
             (Self::Console(_), _) => return Err(DeviceMismatchError(DeviceKind::Console)),
         }
         Ok(())
+    }
+
+    /// Returns the file with the contents of a disk.
+    pub fn disk(&self) -> Option<&File> {
+        match self {
+            Self::Block(disk) => Some(disk.backend().file()),
+            Self::Console(_) => None,
+        }
     }
 
     /// Gives up serving the device.

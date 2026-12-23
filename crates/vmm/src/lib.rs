@@ -4,6 +4,7 @@ mod devices;
 mod duration_tally;
 mod endpoint;
 mod host;
+mod job;
 #[allow(
     dead_code,
     reason = "snapshot and memory hotplug KVM wrappers are not wired in yet"
@@ -20,6 +21,8 @@ mod process_ctx;
 mod root_disk;
 #[cfg(test)]
 mod smoke;
+mod snapshot;
+mod task;
 #[allow(dead_code, reason = "some report fields are only read by tests so far")]
 mod vcpu;
 mod vmm_main;

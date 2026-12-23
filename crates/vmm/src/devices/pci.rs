@@ -6,9 +6,10 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 
 use logger::warn;
-use pci::{BarIndex, BusFullError, Ecam, Function, RootBus};
+use pci::{BarIndex, BusFullError, BusMismatchError, BusState, Ecam, Function, RootBus};
 use primitive::{Bdf, FunctionPath, Gpa, GpaRange, Gsi, IdLedger, IdLedgerError, MsiMessage};
 use rustix::event::{self, PollFd, PollFlags, Timespec};
+use serde::{Deserialize, Serialize};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::devices::doorbells;
@@ -27,13 +28,11 @@ pub(crate) struct BarTarget {
 }
 
 /// Where to put a function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the API does not offer ports yet")
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Placement {
     /// On bus 0, as part of the root complex.
+    #[default]
     RootBus,
     /// Behind a root port of its own.
     BehindPort,
@@ -48,6 +47,15 @@ pub(crate) enum AddFunctionError {
     Gsi(#[from] IdLedgerError<Gsi>),
     #[error("create an interrupt eventfd: {0}")]
     EventFd(#[from] io::Error),
+}
+
+/// What the guest knows of the functions and their interrupts. Which GSIs these have is not part of
+/// that, and neither is what KVM was told, which follows from the registers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PciState {
+    bus: BusState,
+    /// Interrupts that were raised, but the guest does not accept right now.
+    pending: Vec<Vector>,
 }
 
 pub(crate) struct PciHost {
@@ -108,6 +116,46 @@ impl PciHost {
         self.gsis = gsis;
         self.interrupts.extend(interrupts);
         Ok((path, signals))
+    }
+
+    pub(crate) fn save(&self) -> PciState {
+        let vectors = self.gsis.records().map(|(_, &vector)| vector);
+        PciState {
+            bus: self.bus.save(),
+            pending: vectors.filter(|&vector| self.is_pending(vector)).collect(),
+        }
+    }
+
+    /// Goes on from `saved`, which must have the same functions. The interrupt controllers of `vm`
+    /// must have their state already.
+    pub(crate) fn restore(&mut self, vm: &KvmVm, saved: &PciState) -> Result<(), BusMismatchError> {
+        self.bus = self.bus.clone().with_saved(&saved.bus)?;
+        for (gsi, vector) in self.gsis.records() {
+            if saved.pending.contains(vector) {
+                let _ = self.interrupts[&gsi].write(1);
+            }
+        }
+        self.update_routes(vm);
+        self.update_doorbells(vm);
+        Ok(())
+    }
+
+    /// Returns when `vm` has passed on all interrupts that devices have raised and the guest
+    /// accepts. KVM leaves some to a kernel thread, but waits for it when an eventfd is unbound.
+    pub(crate) fn flush_interrupts(&mut self, vm: &KvmVm) {
+        for gsi in self.routes.bound.clone() {
+            self.unbind(vm, gsi);
+        }
+        self.update_routes(vm);
+    }
+
+    fn unbind(&mut self, vm: &KvmVm, gsi: Gsi) {
+        match vm.unregister_irqfd(&self.interrupts[&gsi], gsi) {
+            Ok(()) => {
+                self.routes.bound.remove(&gsi);
+            }
+            Err(error) => warn!("Failed to mask {gsi:?}: {error}"),
+        }
     }
 
     /// Has writes to `target` signal `doorbell`, from the next time the guest writes to the
@@ -197,12 +245,7 @@ impl PciHost {
     fn update_routes(&mut self, vm: &KvmVm) {
         let plan = self.routes.plan(&self.wanted_msis());
         for gsi in plan.unbind {
-            match vm.unregister_irqfd(&self.interrupts[&gsi], gsi) {
-                Ok(()) => {
-                    self.routes.bound.remove(&gsi);
-                }
-                Err(error) => warn!("Failed to mask {gsi:?}: {error}"),
-            }
+            self.unbind(vm, gsi);
         }
         if let Some(messages) = plan.set_messages {
             if let Err(error) = vm.set_msi_routes(&messages) {
@@ -464,6 +507,32 @@ mod tests {
             fixture.write_config(release.0, &[release.1]);
             assert!(fixture.wait_and_take(0x41));
         }
+    }
+
+    #[test]
+    fn a_new_vm_delivers_what_the_old_one_left_pending() {
+        let mut old = Fixture::new();
+        old.set_message(0, 0x41);
+        old.set_message(1, 0x52);
+        old.set_masked(1, false);
+        for signal in &old.signals {
+            signal.write(1).unwrap();
+        }
+        old.host.flush_interrupts(&old.vm);
+        // No need to wait.
+        assert!(old.take(0x52));
+        let saved = old.host.save();
+        assert_eq!(saved.pending.len(), 1);
+
+        let mut new = Fixture::new();
+        new.host.restore(&new.vm, &saved).unwrap();
+        assert_eq!(new.host.save(), saved);
+        assert_eq!(new.pending(), 0b01);
+        new.signals[1].write(1).unwrap();
+        assert!(new.wait_and_take(0x52));
+        assert!(!new.take(0x41));
+        new.set_masked(0, false);
+        assert!(new.wait_and_take(0x41));
     }
 
     /// Where the doorbell is in the BAR.

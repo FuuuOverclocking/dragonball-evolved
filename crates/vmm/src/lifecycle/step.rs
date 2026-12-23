@@ -3,6 +3,7 @@
 
 use api::instance_info::{InstanceInfo, VmState};
 use api::logger::LoggerConfig;
+use api::snapshot::{RestoreVm, SaveSnapshot};
 use api::{ApiError, ApiResult, ReplyToken, VmmRequest};
 
 use crate::lifecycle::configuring::Launch;
@@ -35,6 +36,16 @@ pub(crate) enum Effect {
     /// Have every vCPU and every worker go on, including the ones that have parked, and the clocks
     /// of the guest too if they were stopped.
     RunAll,
+    /// Read a snapshot and build the machine from it, and keep the request until then.
+    StartRestore(RestoreVm, ReplyToken<ApiResult<()>>),
+    /// Ask every vCPU, all of which have parked, for its state, and keep the request to answer it
+    /// once the machine is saved.
+    StartSave(SaveSnapshot, ReplyToken<ApiResult<()>>),
+    /// Write everything out, now that every vCPU has reported its state.
+    WriteSnapshot,
+    /// Call off what the VMM is busy with, and tell whoever asked for it that the VMM is shutting
+    /// down.
+    AbandonJob,
     /// Have every vCPU leave the guest and exit, and every worker finish its request and exit.
     ExitAll,
     /// Answer a vCPU waiting on a slow-path access.

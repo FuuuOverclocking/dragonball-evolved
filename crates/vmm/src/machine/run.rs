@@ -4,21 +4,26 @@
 //! executes what the decision layer (`crate::lifecycle`) asks for.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::future;
+use std::fs::File;
 use std::mem::ManuallyDrop;
 use std::thread::JoinHandle;
 use std::time::Instant;
+use std::{future, io};
 
 use logger::{info_unlimited, warn_unlimited};
-use memory::HostMemory;
+use memory::{HostMemory, MemoryMap};
 use primitive::{FunctionPath, VcpuId};
 use tokio::sync::mpsc;
 
+use crate::arch::x86_64::memory::GUEST_RAM_BACKING;
 use crate::devices::Devices;
-use crate::kvm::{FrozenClock, KickSignal, KvmVm, PausedCycles, VcpuKicker};
+use crate::kvm::{
+    FrozenClock, KickSignal, KvmContext, KvmVm, PausedCycles, StateError, VcpuKicker, VcpuState,
+};
 use crate::lifecycle::{AllExited, Executor, FaultFact, MachineInput, Spawned, StopCause};
 use crate::machine::slow_exit_stats::SlowExitStats;
-use crate::machine::{Machine, dispatch};
+use crate::machine::{DeviceSpec, Machine, dispatch};
+use crate::snapshot::{CpuidTable, MachineState, SaveError, Snapshot};
 use crate::vcpu::{self, REPORTS_PER_VCPU, RunTarget, RunTargetWriter, SlowReply, VcpuReport};
 use crate::worker::{REPORTS_PER_WORKER, WorkerReport};
 
@@ -71,9 +76,13 @@ pub(crate) struct RunningMachine {
     /// What the current target led to at once, without a report.
     ready: VecDeque<MachineInput>,
     slow_exits: SlowExitStats,
-    /// `Some` while the machine is paused.
+    /// `Some` while the machine is paused, and before a restored one runs.
     frozen_clock: Option<FrozenClock>,
     paused_cycles: PausedCycles,
+    /// What the vCPUs have reported to be saved.
+    captured: BTreeMap<VcpuId, Result<VcpuState, StateError>>,
+    spec: DeviceSpec,
+    memory: MemoryMap,
     devices: Devices,
     vm: KvmVm,
     host_mem: ManuallyDrop<HostMemory>,
@@ -101,14 +110,22 @@ async fn next_report<T>(source: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
 }
 
 impl RunningMachine {
-    /// Spawns one thread per vCPU and per worker of `machine`.
-    pub(crate) fn start(machine: Machine, signal: KickSignal) -> (Self, Spawned) {
+    /// Spawns one thread per vCPU and per worker of `machine`, which follow `target` from the start.
+    /// A machine whose clocks are stopped must not run before [`Self::run_all`].
+    pub(crate) fn start(
+        machine: Machine,
+        signal: KickSignal,
+        target: RunTarget,
+    ) -> (Self, Spawned) {
         let Machine {
             vcpus,
             workers: unspawned,
             devices,
             vm,
             host_mem,
+            memory,
+            spec,
+            frozen_clock,
         } = machine;
         let host_mem = ManuallyDrop::new(host_mem);
 
@@ -119,7 +136,7 @@ impl RunningMachine {
         let mut spawned = Spawned::default();
         for vcpu in vcpus {
             let id = vcpu.id();
-            let (writer, reader) = vcpu::run_target_slot();
+            let (writer, reader) = vcpu::run_target_slot(target);
             match vcpu::spawn_vcpu(vcpu, signal, reader, report_tx.clone()) {
                 Ok(join) => {
                     let handle = VcpuHandle {
@@ -154,19 +171,23 @@ impl RunningMachine {
             }
         }
 
-        let machine = Self {
+        let mut machine = Self {
             vcpu_handles,
             vcpu_reports: Some(vcpu_reports),
             workers,
             worker_reports: Some(worker_reports),
             ready: VecDeque::new(),
             slow_exits: SlowExitStats::default(),
-            frozen_clock: None,
+            frozen_clock,
             paused_cycles: PausedCycles::default(),
+            captured: BTreeMap::new(),
+            spec,
+            memory,
             devices,
             vm,
             host_mem,
         };
+        machine.devices.set_target(target);
         (machine, spawned)
     }
 
@@ -242,6 +263,10 @@ impl RunningMachine {
                     reply: SlowReply::new(slow.reply, outcome.reply),
                 }
             }
+            VcpuReport::Captured { vcpu, state } => {
+                self.captured.insert(vcpu, *state);
+                MachineInput::Captured(vcpu)
+            }
             VcpuReport::Stop { cause, .. } => MachineInput::Stop(cause),
             VcpuReport::Exited {
                 vcpu,
@@ -265,10 +290,13 @@ impl RunningMachine {
         Some(input)
     }
 
-    /// Stops the clocks of the guest. Every executor must have parked.
+    /// Stops the clocks of the guest, unless they have not run yet. Every executor must have parked.
     ///
     /// If that fails, which KVM gives no reason to expect, the guest will see the pause.
     pub(crate) fn freeze_clock(&mut self) {
+        if self.frozen_clock.is_some() {
+            return;
+        }
         match self.vm.freeze_clock() {
             Ok(frozen) => self.frozen_clock = Some(frozen),
             Err(error) => warn_unlimited!("The guest will see time jump: {error}"),
@@ -284,6 +312,53 @@ impl RunningMachine {
             }
         }
         self.set_target(RunTarget::Run(self.paused_cycles));
+    }
+
+    /// Asks every vCPU for its state. The machine must be paused.
+    pub(crate) fn begin_capture(&mut self) -> Result<(), SaveError> {
+        self.captured.clear();
+        let frozen = self.frozen_clock.as_ref().ok_or(SaveError::ClocksRun)?;
+        let frozen = frozen.tsc(self.paused_cycles);
+        // An interrupt that is still on its way is not part of any state.
+        self.devices.flush_interrupts(&self.vm)?;
+        for handle in self.vcpu_handles.values() {
+            handle.writer.capture(frozen);
+        }
+        Ok(())
+    }
+
+    /// Returns everything there is to save, now that every vCPU has reported its state.
+    pub(crate) fn finish_capture(&mut self, ctx: &KvmContext) -> Result<Snapshot, SaveError> {
+        let captured = std::mem::take(&mut self.captured);
+        let vcpus = captured.into_values().collect::<Result<Vec<_>, _>>()?;
+        let frozen = self.frozen_clock.as_ref().ok_or(SaveError::ClocksRun)?;
+        let spec = self.spec.clone().with_absolute_paths();
+        let machine = MachineState {
+            cpuid: CpuidTable::of_host(ctx, vcpus.len() as u32),
+            spec: spec.map_err(SaveError::io("look up the working directory"))?,
+            memory: self.memory.clone(),
+            vm: self.vm.capture(frozen)?,
+            vcpus,
+            devices: self.devices.save()?,
+        };
+
+        let duplicate = SaveError::io("duplicate a file descriptor");
+        let memory = self.host_mem.backing(GUEST_RAM_BACKING);
+        let memory = memory.expect("all RAM is in this backing").fd();
+        let files = || {
+            let disks = self.spec.disks().iter().zip(self.devices.disks());
+            let disks = disks.map(|(spec, file)| Ok((spec.id.clone(), file.try_clone()?)));
+            Ok((
+                memory.try_clone_to_owned()?,
+                disks.collect::<io::Result<Vec<_>>>()?,
+            ))
+        };
+        let (memory, disks) = files().map_err(duplicate)?;
+        Ok(Snapshot {
+            machine,
+            memory: File::from(memory),
+            disks,
+        })
     }
 
     /// Has every vCPU, including the ones that are still starting, and every worker follow
@@ -315,6 +390,9 @@ impl RunningMachine {
             slow_exits,
             frozen_clock: _,
             paused_cycles: _,
+            captured: _,
+            spec: _,
+            memory: _,
             devices,
             vm,
             host_mem,
@@ -389,7 +467,11 @@ mod tests {
         let host = HostCapabilities::probe();
         let spec = MachineSpec::from_draft(&draft, &host).unwrap();
         let machine = machine::build_machine(&ctx, &host, &spec, Consoles::default()).unwrap();
-        let (mut machine, _) = RunningMachine::start(machine, KickSignal::install().unwrap());
+        let (mut machine, _) = RunningMachine::start(
+            machine,
+            KickSignal::install().unwrap(),
+            RunTarget::default(),
+        );
 
         let scenario = async {
             let first = ParkEpoch::default().next();

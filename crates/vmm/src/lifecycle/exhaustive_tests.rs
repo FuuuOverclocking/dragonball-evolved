@@ -20,14 +20,14 @@ use std::time::Instant;
 use api::ApiErrorKind;
 use api::instance_info::VmState;
 use api::lifecycle::{PauseVm, PowerOffVm, ResumeVm, ShutdownVmm};
-use primitive::{DevFn, FunctionPath};
+use primitive::{DevFn, FunctionPath, VcpuId};
 
 use crate::devices::custody::{self, Demand, Holder, Move};
 use crate::lifecycle::facts::{Executor, ExitFacts};
 use crate::lifecycle::running::{Running, Spawned};
 use crate::lifecycle::step::Next;
 use crate::lifecycle::testing::{self, RESET, vcpu};
-use crate::lifecycle::tests::{Done, Outcome, feed, request};
+use crate::lifecycle::tests::{Done, Outcome, feed, request, save};
 use crate::lifecycle::vmm::{Input, MachineInput, Vmm};
 use crate::vcpu::{ParkEpoch, RunTarget, SlowReply};
 
@@ -48,8 +48,18 @@ enum Cpu {
 enum Report {
     SlowExit(Access),
     Parked(ParkEpoch),
+    Captured,
     Stop,
     Exited { panicked: bool },
+}
+
+/// How far the shell is with saving the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveJob {
+    /// Waits for the vCPUs.
+    Capturing,
+    /// In the background, or there was nothing to write.
+    Writing,
 }
 
 /// What the access of a slow exit does.
@@ -194,6 +204,7 @@ struct Budget {
     resumes: u32,
     power_offs: u32,
     shutdowns: u32,
+    saves: u32,
     slow_exits: u32,
     /// Slow exits that stop the VM, other guest stops, and panics of vCPUs.
     stops: u32,
@@ -209,6 +220,12 @@ enum Action {
     Resume,
     PowerOff,
     Shutdown,
+    Save {
+        /// The shell finds at once that it cannot.
+        fails: bool,
+    },
+    /// The snapshot is written, or not.
+    FinishSave,
     /// Stopping has taken too long.
     Expire,
     SlowExit {
@@ -250,6 +267,9 @@ struct World {
     target: RunTarget,
     cpus: Vec<Cpu>,
     reports: Vec<VecDeque<Report>>,
+    /// The vCPUs that were asked for their state and have not looked yet.
+    asked: Vec<bool>,
+    save: Option<SaveJob>,
     device: Option<Device>,
     clock_frozen: bool,
     budget: Budget,
@@ -284,6 +304,8 @@ impl World {
             target: RunTarget::default(),
             cpus: vec![Cpu::InGuest; vcpus],
             reports: vec![VecDeque::new(); vcpus],
+            asked: vec![false; vcpus],
+            save: None,
             device: None,
             clock_frozen: false,
             budget,
@@ -317,6 +339,9 @@ impl World {
     /// What has to happen sooner or later for as long as it can.
     fn due(&self) -> Vec<Action> {
         let mut actions = Vec::new();
+        if self.save == Some(SaveJob::Writing) {
+            actions.push(Action::FinishSave);
+        }
         if let Some(device) = &self.device {
             if device.is_alive() && !device.commands.is_empty() {
                 actions.push(Action::Obey);
@@ -331,7 +356,7 @@ impl World {
         for cpu in 0..self.cpus.len() {
             let follows = match self.cpus[cpu] {
                 Cpu::InGuest => !self.target.is_run(),
-                Cpu::Parked(epoch) => self.target != RunTarget::Park(epoch),
+                Cpu::Parked(epoch) => self.target != RunTarget::Park(epoch) || self.asked[cpu],
                 Cpu::Held => self.target == RunTarget::Exit,
                 Cpu::SlowExit | Cpu::Exited => false,
             };
@@ -358,6 +383,8 @@ impl World {
         allow(budget.resumes, Action::Resume);
         allow(budget.power_offs, Action::PowerOff);
         allow(budget.shutdowns, Action::Shutdown);
+        allow(budget.saves, Action::Save { fails: false });
+        allow(budget.saves, Action::Save { fails: true });
         allow(self.vmm.deadline().is_some().into(), Action::Expire);
         for (cpu, state) in self.cpus.iter().enumerate() {
             if *state == Cpu::InGuest {
@@ -383,9 +410,9 @@ impl World {
 
     /// Takes `action` and checks what `vmm-main` does about it. Returns `None` once it has exited.
     fn take(mut self, action: Action) -> Option<Self> {
-        use ApiErrorKind::{Busy, ShuttingDown};
-        use Done::{Answered, AwaitsPause};
-        use VmState::{Paused, Pausing, Running, Stopping};
+        use ApiErrorKind::{Busy, InvalidState, ShuttingDown};
+        use Done::{Answered, AwaitsPause, StartsSave};
+        use VmState::{Paused, Pausing, Running, Saving, Stopping};
 
         match action {
             Action::Pause => {
@@ -395,6 +422,7 @@ impl World {
                 match (decision.before, decision.after, decision.reply) {
                     (Running | Pausing, Some(Pausing), Some(AwaitsPause))
                     | (Paused, Some(Paused), Some(Answered(Ok(()))))
+                    | (Saving, Some(Saving), Some(Answered(Ok(()))))
                     | (Stopping, Some(Stopping), Some(Answered(Err(ShuttingDown)))) => {
                         decision.world
                     }
@@ -407,6 +435,7 @@ impl World {
                 let decision = self.decide(Input::Request(request));
                 match (decision.before, decision.after, decision.reply) {
                     (Running | Pausing | Paused, Some(Running), Some(Answered(Ok(()))))
+                    | (Saving, Some(Saving), Some(Answered(Err(Busy))))
                     | (Stopping, Some(Stopping), Some(Answered(Err(ShuttingDown)))) => {
                         decision.world
                     }
@@ -422,6 +451,7 @@ impl World {
                     (Running | Paused, Some(Stopping), Some(Answered(Ok(())))) => {}
                     // C13: a refused request changes nothing.
                     (Pausing, Some(Pausing), Some(Answered(Err(Busy))))
+                    | (Saving, Some(Saving), Some(Answered(Err(Busy))))
                     | (Stopping, Some(Stopping), Some(Answered(Err(ShuttingDown)))) => {
                         let after = decision.world.as_ref().expect("the VMM goes on");
                         assert_eq!(after.vmm, vmm);
@@ -437,6 +467,41 @@ impl World {
                 assert_eq!(decision.after, Some(Stopping));
                 assert_eq!(decision.reply, Some(Answered(Ok(()))));
                 decision.world
+            }
+            Action::Save { fails } => {
+                self.budget.saves -= 1;
+                let (request, _answer) = request(save());
+                let decision = self.decide(Input::Request(request));
+                match (decision.before, decision.after, decision.reply) {
+                    (Paused, Some(Saving), Some(StartsSave)) => {
+                        let mut world = decision.world.expect("the VMM goes on");
+                        world.save = Some(if fails {
+                            SaveJob::Writing
+                        } else {
+                            world.asked.fill(true);
+                            SaveJob::Capturing
+                        });
+                        Some(world)
+                    }
+                    (Running, Some(Running), Some(Answered(Err(InvalidState))))
+                    | (Pausing, Some(Pausing), Some(Answered(Err(Busy))))
+                    | (Saving, Some(Saving), Some(Answered(Err(Busy))))
+                    | (Stopping, Some(Stopping), Some(Answered(Err(ShuttingDown)))) => {
+                        decision.world
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            Action::FinishSave => {
+                self.save = None;
+                let (sender, _answer) = oneshot::channel();
+                let reply = sender.into();
+                let result = Ok(());
+                let decision = self.decide(Input::Saved { reply, result });
+                match (decision.before, decision.after, decision.reply) {
+                    (Saving, Some(Paused), Some(Answered(Ok(())))) => decision.world,
+                    other => panic!("{other:?}"),
+                }
             }
             Action::Expire => {
                 self.now = self.vmm.deadline().expect("there is a deadline");
@@ -462,6 +527,10 @@ impl World {
                 Some(self.report(cpu, Report::Exited { panicked: true }, Cpu::Exited))
             }
             Action::Follow { cpu } => Some(match self.target {
+                RunTarget::Park(epoch) if self.cpus[cpu] == Cpu::Parked(epoch) => {
+                    self.asked[cpu] = false;
+                    self.report(cpu, Report::Captured, Cpu::Parked(epoch))
+                }
                 RunTarget::Run(_) => {
                     self.cpus[cpu] = Cpu::InGuest;
                     self
@@ -492,6 +561,7 @@ impl World {
                         }
                     }
                     Report::Parked(epoch) => MachineInput::Parked { executor, epoch },
+                    Report::Captured => MachineInput::Captured(VcpuId::new(cpu as u32)),
                     Report::Stop => MachineInput::Stop(RESET),
                     Report::Exited { panicked } => MachineInput::Exited { executor, panicked },
                 };
@@ -570,7 +640,7 @@ impl World {
     fn decide(mut self, input: Input) -> Decision {
         let before = self.vmm.vm_state();
         let slow_exit = matches!(input, Input::Machine(MachineInput::SlowExit { .. }));
-        let is_request = matches!(input, Input::Request(_));
+        let owes_reply = matches!(input, Input::Request(_) | Input::Saved { .. });
 
         let (outcome, done) = feed(self.vmm, self.now, input);
 
@@ -590,7 +660,22 @@ impl World {
                     RunTarget::default()
                 }
                 Done::ExitAll => RunTarget::Exit,
-                Done::Answered(_) | Done::AwaitsPause => {
+                Done::WritesSnapshot => {
+                    // All of the machine has been read, and nothing can change it.
+                    assert_eq!(
+                        self.save.replace(SaveJob::Writing),
+                        Some(SaveJob::Capturing)
+                    );
+                    assert!(self.cpus.iter().all(|cpu| matches!(cpu, Cpu::Parked(_))));
+                    assert!(self.asked.iter().all(|asked| !asked));
+                    assert!(self.reports.iter().all(VecDeque::is_empty));
+                    continue;
+                }
+                Done::AbandonsJob => {
+                    assert!(self.save.take().is_some());
+                    continue;
+                }
+                Done::Answered(_) | Done::AwaitsPause | Done::StartsSave => {
                     replies.push(done);
                     continue;
                 }
@@ -602,7 +687,9 @@ impl World {
                     assert_eq!(unmapped.replace(proof), None);
                     continue;
                 }
-                Done::Described(_) => unreachable!("nothing asks for it"),
+                Done::Described(_) | Done::StartsRestore => {
+                    unreachable!("nothing asks for it")
+                }
             };
             // C2: a vCPU told to exit is told nothing else.
             assert_ne!(self.target, RunTarget::Exit);
@@ -616,8 +703,8 @@ impl World {
         }
         assert_eq!(slow_exits, usize::from(slow_exit));
 
-        // C9: every request is answered exactly once, or waits for the pause in progress.
-        assert_eq!(replies.len(), usize::from(is_request));
+        // C9: every request is answered exactly once, or waits for the pause or the save in progress.
+        assert_eq!(replies.len(), usize::from(owes_reply));
         let reply = replies.pop();
         let after = match &outcome {
             Outcome::Continue(vmm) => Some(vmm.vm_state()),
@@ -628,7 +715,11 @@ impl World {
         let world = match outcome {
             Outcome::Continue(vmm) => {
                 assert_eq!(unmapped, None);
-                let world = Self { vmm, ..self };
+                let mut world = Self { vmm, ..self };
+                if reply == Some(Done::StartsSave) {
+                    // What becomes of it is up to the caller.
+                    world.save = Some(SaveJob::Writing);
+                }
                 world.check_state(&before);
                 Some(world)
             }
@@ -657,8 +748,11 @@ impl World {
         let state = self.vmm.vm_state();
         // The clocks of a stopping machine never matter again.
         if state != VmState::Stopping {
-            assert_eq!(self.clock_frozen, state == VmState::Paused);
+            let stands_still = matches!(state, VmState::Paused | VmState::Saving);
+            assert_eq!(self.clock_frozen, stands_still);
         }
+        // Whoever asked for a snapshot gets an answer, because this is not left without one.
+        assert_eq!(self.save.is_some(), state == VmState::Saving);
         match state {
             // C14: the vCPUs of a running VM are all told to run, and no device that works is idle.
             VmState::Running => {
@@ -669,13 +763,20 @@ impl World {
                 }
             }
             VmState::Pausing => assert!(matches!(self.target, RunTarget::Park(_))),
-            // C4: all vCPUs are parked in the current round, with nothing in flight.
-            VmState::Paused => {
+            // C4: all vCPUs are parked in the current round, with nothing in flight, except for what
+            // they were asked for since.
+            VmState::Paused | VmState::Saving => {
                 let RunTarget::Park(epoch) = self.target else {
                     panic!("{:?}", self.target);
                 };
                 assert!(self.cpus.iter().all(|cpu| *cpu == Cpu::Parked(epoch)));
-                assert!(self.reports.iter().all(VecDeque::is_empty));
+                let is_quiet = |reports: &VecDeque<_>| {
+                    let mut reports = reports.iter();
+                    reports.all(|report| {
+                        state == VmState::Saving && matches!(report, Report::Captured)
+                    })
+                };
+                assert!(self.reports.iter().all(is_quiet));
                 if let Some(device) = &self.device {
                     device.assert_parked();
                 }
@@ -690,6 +791,7 @@ impl World {
 
 /// Takes every action in every state that can be reached from `start`.
 fn explore(start: World) {
+    let saves = start.budget.saves > 0;
     let mut seen = HashSet::new();
     let mut reached = BTreeSet::new();
     let mut queue = VecDeque::from([(start, Vec::new())]);
@@ -699,7 +801,10 @@ fn explore(start: World) {
         // C1: what the threads do on their own, which always comes to an end, gets the VMM out of a
         // transitional state without a client or a timeout, and the device out of a reset.
         let state = world.vmm.vm_state();
-        let transitional = matches!(state, VmState::Pausing | VmState::Stopping);
+        let transitional = matches!(
+            state,
+            VmState::Pausing | VmState::Saving | VmState::Stopping
+        );
         let device = world.device.as_ref();
         let resetting = device.is_some_and(|device| device.demand == Demand::Reset);
         let waits = transitional || resetting;
@@ -720,7 +825,9 @@ fn explore(start: World) {
     }
     eprintln!("explored {} states", seen.len());
     let all = ["Exited", "Paused", "Pausing", "Running", "Stopping"];
-    assert_eq!(reached, all.map(str::to_owned).into());
+    let mut all = BTreeSet::from(all.map(str::to_owned));
+    all.extend(saves.then(|| "Saving".to_owned()));
+    assert_eq!(reached, all);
 }
 
 #[test]
@@ -732,6 +839,7 @@ fn every_order_of_inputs_keeps_the_invariants() {
             resumes: 2,
             power_offs: 1,
             shutdowns: 1,
+            saves: 0,
             slow_exits: 1,
             stops: 1,
             device_accesses: 0,
@@ -749,9 +857,46 @@ fn every_order_of_inputs_keeps_the_invariants_with_a_device() {
             resumes: 2,
             power_offs: 0,
             shutdowns: 1,
+            saves: 0,
             slow_exits: 0,
             stops: 1,
             device_accesses: 3,
+            device_faults: 1,
+        },
+    ));
+}
+
+#[test]
+fn every_order_of_inputs_keeps_the_invariants_while_saving() {
+    explore(World::new(
+        2,
+        Budget {
+            pauses: 2,
+            resumes: 1,
+            power_offs: 1,
+            shutdowns: 1,
+            saves: 2,
+            slow_exits: 0,
+            stops: 1,
+            device_accesses: 0,
+            device_faults: 0,
+        },
+    ));
+}
+
+#[test]
+fn every_order_of_inputs_keeps_the_invariants_while_saving_a_device() {
+    explore(World::with_device(
+        1,
+        Budget {
+            pauses: 1,
+            resumes: 1,
+            power_offs: 0,
+            shutdowns: 1,
+            saves: 2,
+            slow_exits: 0,
+            stops: 1,
+            device_accesses: 2,
             device_faults: 1,
         },
     ));

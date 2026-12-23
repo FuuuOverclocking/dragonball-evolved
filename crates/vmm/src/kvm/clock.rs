@@ -59,7 +59,7 @@ pub(crate) struct FrozenClock {
 }
 
 /// When the TSCs of a VM stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FrozenTsc {
     host: u64,
     /// What every TSC leaves out by then, or will once its vCPU runs again.

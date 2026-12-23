@@ -15,6 +15,7 @@ use api::lifecycle::{BuildVm, PauseVm, PowerOffVm, ResumeVm, ShutdownVmm, StartV
 use api::live_upgrade::HandoverState;
 use api::logger::{LoggerConfig, UpdateLogger};
 use api::machine::{SetCpus, SetMemoryMib};
+use api::snapshot::{RestoreVm, SaveSnapshot};
 use api::{ApiError, ApiErrorKind, ApiResult, RawVmmOp, VmmRequest};
 use primitive::{DevFn, FunctionPath, VcpuId};
 use proptest::prelude::*;
@@ -25,7 +26,9 @@ use crate::lifecycle::facts::{
 use crate::lifecycle::running::{Running, Spawned};
 use crate::lifecycle::step::{Effect, Next, Step};
 use crate::lifecycle::stopping::STOPPING_TIMEOUT;
-use crate::lifecycle::testing::{RESET, paused, pausing, running, spawned, stopping, vcpu};
+use crate::lifecycle::testing::{
+    RESET, importing, paused, pausing, running, saving, spawned, stopping, vcpu,
+};
 use crate::lifecycle::vmm::{Input, MachineInput, Vmm};
 use crate::machine::MachineSpecDraft;
 use crate::vcpu::{ParkEpoch, SlowReply};
@@ -91,11 +94,31 @@ fn console() -> ConsoleConfig {
     }
 }
 
+pub(super) fn save() -> SaveSnapshot {
+    SaveSnapshot {
+        dir: "/snapshot".into(),
+    }
+}
+
+fn restore(resume: bool) -> RestoreVm {
+    RestoreVm {
+        dir: "/snapshot".into(),
+        resume,
+        disks: vec![],
+        serial: None,
+        virtio_consoles: vec![],
+    }
+}
+
 /// What a step did outside the state, in order, as plain data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Done {
     Answered(Result<(), ApiErrorKind>),
     AwaitsPause,
+    StartsRestore,
+    StartsSave,
+    WritesSnapshot,
+    AbandonsJob,
     Described(VmState),
     ParkAll(ParkEpoch),
     FreezeClock,
@@ -121,7 +144,7 @@ impl Outcome {
 }
 
 /// Executes `step` as the shell would, except that `built` stands in for building a machine, and
-/// that whoever awaits a pause is told at once that it completed.
+/// that whoever has to wait for something is told at once that it is complete.
 fn execute(mut step: Step, now: Instant, built: ApiResult<Spawned>) -> (Outcome, Vec<Done>) {
     let mut built = Some(built);
     let mut done = Vec::new();
@@ -146,6 +169,16 @@ fn apply(effect: Effect) -> Done {
             reply.send(Ok(()));
             Done::AwaitsPause
         }
+        Effect::StartRestore(_, reply) => {
+            reply.send(Ok(()));
+            Done::StartsRestore
+        }
+        Effect::StartSave(_, reply) => {
+            reply.send(Ok(()));
+            Done::StartsSave
+        }
+        Effect::WriteSnapshot => Done::WritesSnapshot,
+        Effect::AbandonJob => Done::AbandonsJob,
         Effect::Reject(request, error) => {
             let kind = error.kind();
             request.reject(error);
@@ -207,22 +240,35 @@ fn signal(signal: HostSignal) -> StopCause {
 #[test]
 fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
     use ApiErrorKind::{Busy, InvalidState, ShuttingDown, Unsupported};
-    type Case = (fn() -> (VmmRequest, Answer), [Result<(), ApiErrorKind>; 5]);
+    type Case = (fn() -> (VmmRequest, Answer), [Result<(), ApiErrorKind>; 7]);
 
+    // Columns: configuring, importing, running, pausing, paused, saving, stopping.
     let edit = [
         Ok(()),
+        Err(Busy),
+        Err(InvalidState),
         Err(InvalidState),
         Err(InvalidState),
         Err(InvalidState),
         Err(ShuttingDown),
     ];
-    let machine = [Err(InvalidState), Ok(()), Ok(()), Ok(()), Err(ShuttingDown)];
-    // Columns: configuring, running, pausing, paused, stopping.
-    let table: [Case; 16] = [
-        (|| request(GetInstanceInfo), [Ok(()); 5]),
+    // Of a VM that is there, with what to say while it is pausing, paused and being saved.
+    let machine = |running, pausing, paused, saving| {
+        [
+            Err(InvalidState),
+            Err(Busy),
+            running,
+            pausing,
+            paused,
+            saving,
+            Err(ShuttingDown),
+        ]
+    };
+    let table: [Case; 18] = [
+        (|| request(GetInstanceInfo), [Ok(()); 7]),
         (
             || request(UpdateLogger(LoggerConfig::default())),
-            [Ok(()); 5],
+            [Ok(()); 7],
         ),
         (|| request(SetCpus(2)), edit),
         (|| request(SetMemoryMib(256)), edit),
@@ -232,28 +278,32 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
         (|| request(AddVirtioConsole(virtio_console())), edit),
         (|| request(SetConsole(console())), edit),
         (|| request(StartVm), edit),
-        (|| request(PauseVm), machine),
-        (|| request(ResumeVm), machine),
+        (|| request(restore(false)), edit),
+        (|| request(PauseVm), machine(Ok(()), Ok(()), Ok(()), Ok(()))),
+        (
+            || request(ResumeVm),
+            machine(Ok(()), Ok(()), Ok(()), Err(Busy)),
+        ),
+        (
+            || request(save()),
+            machine(Err(InvalidState), Err(Busy), Ok(()), Err(Busy)),
+        ),
         (
             || request(PowerOffVm),
-            [
-                Err(InvalidState),
-                Ok(()),
-                Err(Busy),
-                Ok(()),
-                Err(ShuttingDown),
-            ],
+            machine(Ok(()), Err(Busy), Ok(()), Err(Busy)),
         ),
-        (|| request(ShutdownVmm), [Ok(()); 5]),
-        (|| request(BuildVm), [Err(Unsupported); 5]),
-        (|| request(HandoverState {}), [Err(Unsupported); 5]),
+        (|| request(ShutdownVmm), [Ok(()); 7]),
+        (|| request(BuildVm), [Err(Unsupported); 7]),
+        (|| request(HandoverState {}), [Err(Unsupported); 7]),
     ];
     let now = Instant::now();
     let states = [
         Vmm::default(),
+        importing(false),
         running(2),
         pausing(2),
         paused(2),
+        saving(2),
         stopping(2, now),
     ];
     for (make, expected) in table {
@@ -277,9 +327,11 @@ fn describing_reports_the_current_state() {
     let now = Instant::now();
     for (vmm, state) in [
         (Vmm::default(), VmState::Configuring),
+        (importing(false), VmState::Importing),
         (running(1), VmState::Running),
         (pausing(1), VmState::Pausing),
         (paused(1), VmState::Paused),
+        (saving(1), VmState::Saving),
         (stopping(1, now), VmState::Stopping),
     ] {
         let (request, _answer) = request(GetInstanceInfo);
@@ -416,6 +468,108 @@ fn a_pause_waits_for_a_worker_to_park_or_to_be_lost() {
     );
     let (outcome, done) = feed_machine(with_worker, now, lost());
     assert_eq!((outcome, done), (Outcome::Continue(paused(1)), vec![]));
+}
+
+#[test]
+fn a_snapshot_is_written_once_every_vcpu_has_reported() {
+    let now = Instant::now();
+    let (request, _answer) = request(save());
+    let (outcome, done) = feed(paused(2), now, Input::Request(request));
+    assert_eq!(done, [Done::StartsSave]);
+    let captured = |id| MachineInput::Captured(VcpuId::new(id));
+    let (outcome, done) = feed_machine(outcome.state(), now, captured(1));
+    assert_eq!(done, []);
+    let (outcome, done) = feed_machine(outcome.state(), now, captured(0));
+    assert_eq!(done, [Done::WritesSnapshot]);
+    let vmm = outcome.state();
+    assert_eq!(vmm.vm_state(), VmState::Saving);
+
+    // The VM is paused again, however that went.
+    let failed = ApiError::new(ApiErrorKind::Internal, "no space");
+    for result in [Ok(()), Err(failed)] {
+        let expected = result.as_ref().copied().map_err(ApiError::kind);
+        let (sender, answer) = oneshot::channel();
+        let reply = sender.into();
+        let (outcome, done) = feed(vmm.clone(), now, Input::Saved { reply, result });
+        assert_eq!(done, [Done::Answered(expected)]);
+        assert_eq!(outcome, Outcome::Continue(paused(2)));
+        assert!(answer.try_recv().is_ok());
+    }
+}
+
+#[test]
+fn a_stop_abandons_the_job_in_progress() {
+    let now = Instant::now();
+    let term = || Input::Signals(BTreeSet::from([HostSignal::Term]));
+    let (outcome, done) = feed(importing(true), now, term());
+    assert_eq!(outcome, Outcome::Exit(signal(HostSignal::Term).into()));
+    assert_eq!(done, [Done::AbandonsJob]);
+    // Nobody could do anything with the VM.
+    let (outcome, done) = feed(importing(true), now, Input::RequestsClosed);
+    assert_eq!(outcome, Outcome::Exit(ExitFacts::default()));
+    assert_eq!(done, [Done::AbandonsJob]);
+
+    for input in [term(), Input::Machine(exited(0))] {
+        let (outcome, done) = feed(saving(2), now, input);
+        assert_eq!(done, [Done::ExitAll, Done::AbandonsJob]);
+        // What a vCPU still reports does not matter anymore.
+        let vmm = outcome.state();
+        let captured = MachineInput::Captured(VcpuId::new(1));
+        let (outcome, done) = feed_machine(vmm.clone(), now, captured);
+        assert_eq!((outcome, done), (Outcome::Continue(vmm), vec![]));
+    }
+}
+
+fn restored(vmm: Vmm, built: ApiResult<Spawned>) -> (Outcome, Vec<Done>) {
+    let (sender, answer) = oneshot::channel();
+    let reply = sender.into();
+    let done = feed(vmm, Instant::now(), Input::Restored { reply, built });
+    assert!(answer.try_recv().is_ok());
+    done
+}
+
+#[test]
+fn a_restored_vm_is_paused_or_runs() {
+    let epoch = ParkEpoch::default().next();
+    let (outcome, done) = restored(importing(false), Ok(spawned(2)));
+    assert_eq!(done, [Done::ParkAll(epoch), Done::AwaitsPause]);
+    assert_eq!(outcome, Outcome::Continue(pausing(2)));
+
+    let (outcome, done) = restored(importing(true), Ok(spawned(2)));
+    assert_eq!(done, [Done::RunAll, Done::Answered(Ok(()))]);
+    assert_eq!(outcome, Outcome::Continue(running(2)));
+}
+
+#[test]
+fn a_vm_that_cannot_be_restored_leaves_no_trace() {
+    let error = ApiError::new(ApiErrorKind::InvalidArgument, "no snapshot");
+    let failed = Done::Answered(Err(ApiErrorKind::InvalidArgument));
+    let (outcome, done) = restored(importing(true), Err(error));
+    assert_eq!(
+        (outcome, done),
+        (Outcome::Continue(Vmm::default()), vec![failed])
+    );
+
+    // One with only a part of its vCPUs has to stop.
+    let mut machine = spawned(1);
+    machine.faults = StopCause::Fault(FaultFact::SpawnFailed(vcpu(1))).into();
+    for resume in [false, true] {
+        let (outcome, done) = restored(importing(resume), Ok(machine.clone()));
+        let failed = Done::Answered(Err(ApiErrorKind::Internal));
+        assert_eq!(done, [Done::ExitAll, failed]);
+        assert_eq!(outcome.state().vm_state(), VmState::Stopping);
+    }
+}
+
+#[test]
+fn a_vm_that_has_been_configured_cannot_be_restored() {
+    let now = Instant::now();
+    let (edit, _answer) = request(SetCpus(1));
+    let vmm = feed(Vmm::default(), now, Input::Request(edit)).0.state();
+    let (restore, _answer) = request(restore(false));
+    let (outcome, done) = feed(vmm.clone(), now, Input::Request(restore));
+    assert_eq!(outcome, Outcome::Continue(vmm));
+    assert_eq!(done, [Done::Answered(Err(ApiErrorKind::InvalidState))]);
 }
 
 #[test]

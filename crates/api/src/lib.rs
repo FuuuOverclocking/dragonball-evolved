@@ -9,6 +9,7 @@ pub mod lifecycle;
 pub mod live_upgrade;
 pub mod logger;
 pub mod machine;
+pub mod snapshot;
 
 use api_macros::define_schema;
 
@@ -82,6 +83,16 @@ define_schema! {
         console::SetConsole -> ApiResult<()> {
             config: ".machine.console";
             route: PUT /v1/console;
+        }
+        snapshot::SaveSnapshot -> ApiResult<()> {
+            route: POST /v1/save-snapshot;
+        }
+        // The commands of a config file are sent in this order. After all those that configure a VM,
+        // restoring is refused, and the guest never runs. Before them, one of them would be refused,
+        // and the VMM would give up on a guest that already writes to its disks.
+        snapshot::RestoreVm -> ApiResult<()> {
+            config: ".restore";
+            route: POST /v1/restore-vm;
         }
         live_upgrade::HandoverState -> ApiResult<live_upgrade::LiveUpgradeState> {
             route: POST /v1/live-upgrade/handover-state;

@@ -2,9 +2,11 @@
 
 use std::time::Instant;
 
+use api::snapshot::RestoreVm;
 use api::{ApiError, ApiErrorKind, ApiResult, ReplyToken};
 
 use crate::lifecycle::facts::ExitFacts;
+use crate::lifecycle::importing::Importing;
 use crate::lifecycle::running::{Running, Spawned};
 use crate::lifecycle::step::{Effect, Next, Step};
 use crate::lifecycle::vmm::Vmm;
@@ -41,10 +43,33 @@ impl Configuring {
         })
     }
 
+    /// Has the shell read a saved VM instead, if nothing has been configured.
+    pub(crate) fn restore(self, config: RestoreVm, reply: ReplyToken<ApiResult<()>>) -> Step {
+        if self != Self::default() {
+            let error = ApiError::new(
+                ApiErrorKind::InvalidState,
+                "a VM that has been configured cannot be restored: the snapshot has all of that",
+            );
+            return Step::to(Vmm::Configuring(self)).then(Effect::Reply(reply, Err(error)));
+        }
+        let importing = Importing {
+            resume: config.resume,
+        };
+        Step::to(Vmm::Importing(importing)).then(Effect::StartRestore(config, reply))
+    }
+
     /// Ends the VMM at once, since there is no machine to stop.
     pub(crate) fn stop(self, facts: ExitFacts) -> Step {
         Step::exit(facts)
     }
+}
+
+/// Says that a machine stopped because of `facts` before it ran.
+pub(super) fn failed_start(facts: &ExitFacts) -> ApiError {
+    ApiError::new(
+        ApiErrorKind::Internal,
+        format_args!("the VM stopped while starting: {facts:?}"),
+    )
 }
 
 /// A `StartVm` whose machine the shell is building.
@@ -78,13 +103,7 @@ impl Launch {
                     Next::Continue(Vmm::Stopping(state)) => Some(state.facts()),
                     Next::Continue(_) | Next::Launch(_) => None,
                 };
-                let result = match stopped {
-                    Some(facts) => Err(ApiError::new(
-                        ApiErrorKind::Internal,
-                        format_args!("the VM stopped while starting: {facts:?}"),
-                    )),
-                    None => Ok(()),
-                };
+                let result = stopped.map_or(Ok(()), |facts| Err(failed_start(facts)));
                 (step, result)
             }
         };
