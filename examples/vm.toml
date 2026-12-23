@@ -14,6 +14,7 @@ memory_mib = 1024
 
 [machine.boot]
 kernel = "/path/to/pvh-vmlinux"
+# initrd = "/path/to/initrd.img"
 # Passed on as it is. Consoles are hvc0, hvc1, ... and ttyS0 (serial), disks are vda, vdb, ...
 cmdline = "console=hvc0 root=/dev/vda ro reboot=k panic=1"
 

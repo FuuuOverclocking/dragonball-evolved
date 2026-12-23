@@ -18,7 +18,8 @@ pub struct BootConfig {
     /// which root device the kernel uses, such as `console=hvc0 root=/dev/vda`, is for it to say.
     #[serde(default)]
     pub cmdline: Option<String>,
-    /// Path to the initial ramdisk.
+    /// Path to the initial ramdisk, which has to fit into the first 3 GiB of memory together with the
+    /// kernel.
     #[serde(default)]
     pub initrd: Option<PathBuf>,
 }

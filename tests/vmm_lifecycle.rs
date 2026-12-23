@@ -423,6 +423,66 @@ fn a_guest_reads_and_writes_its_root_disk() {
     assert!(copied == content, "the guest wrote something else");
 }
 
+/// Packs the files in `root` into an archive that Linux takes as its initial root file system.
+fn initramfs(root: &Path) -> Vec<u8> {
+    fn add(archive: &mut Vec<u8>, name: &str, mode: u32, content: &[u8]) {
+        let pad = |archive: &mut Vec<u8>| archive.resize(archive.len().next_multiple_of(4), 0);
+        // The fields of the "newc" format of cpio.
+        let (len, name_len) = (content.len() as u32, name.len() as u32 + 1);
+        let fields = [0, mode, 0, 0, 1, 0, len, 0, 0, 0, 0, name_len, 0];
+        archive.extend(b"070701");
+        archive.extend(fields.map(|field| format!("{field:08x}")).concat().bytes());
+        archive.extend(name.bytes().chain([0]));
+        pad(archive);
+        archive.extend(content);
+        pad(archive);
+    }
+    fn add_dir(archive: &mut Vec<u8>, root: &Path, dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            if path.is_dir() {
+                add(archive, name, 0o040_755, &[]);
+                add_dir(archive, root, &path);
+            } else {
+                add(archive, name, 0o100_755, &fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut archive = Vec::new();
+    add_dir(&mut archive, root, root);
+    add(&mut archive, "TRAILER!!!", 0, &[]);
+    archive
+}
+
+/// The memory of the guest is in two parts, and the ramdisk belongs in the first.
+#[test]
+fn a_guest_runs_from_an_initial_ramdisk() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let content = root_disk::pattern(3 << 20);
+    let mut vmm = Vmm::spawn("a_guest_runs_from_an_initial_ramdisk", |dir| {
+        let initrd = dir.join("initrd");
+        fs::write(
+            &initrd,
+            initramfs(&root_disk::create_tree(dir, &content, &[])),
+        )
+        .unwrap();
+        format!(
+            "[dragonball]\nkvm_dev = \"/dev/kvm\"\nlogger.target = \"stderr\"\n\n\
+             [machine]\ncpus = 2\nmemory_mib = 4096\nconsole = \"serial,stdio\"\n\n\
+             [machine.boot]\nkernel = \"{}\"\ninitrd = \"{}\"\n\
+             cmdline = \"console=ttyS0 rdinit=/sbin/init reboot=k panic=1 quiet\"\n",
+            kernel.display(),
+            initrd.display()
+        )
+    });
+    vmm.wait_for_console(&format!("init: read {0}, wrote {0}", content.len()));
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+}
+
 #[test]
 fn a_busy_disk_stands_still_while_the_vm_is_paused() {
     let Some(kernel) = guest_kernel() else {

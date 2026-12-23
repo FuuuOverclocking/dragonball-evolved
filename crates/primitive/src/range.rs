@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::address::Address;
 use crate::gpa::Gpa;
 use crate::pio::PioPort;
+use crate::pow2::Pow2;
 
 /// Closed, non-empty interval `[start, last]` in an [`Address`] space.
 ///
@@ -119,12 +120,24 @@ impl<A: Address> AddrRange<A> {
     pub fn overlaps(&self, other: &Self) -> bool {
         self.start <= other.last && other.start <= self.last
     }
+
+    /// Returns the highest range of `len` addresses within this one that starts at a multiple of
+    /// `align`, or `None` if there is none.
+    pub fn last_fit(&self, len: u64, align: Pow2) -> Option<Self> {
+        let highest = self.last.to_u64().checked_sub(len.checked_sub(1)?)?;
+        let start = A::from_u64(align.align_down(highest))?;
+        if start < self.start {
+            return None;
+        }
+        Self::from_start_len(start, len)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{AddrRange, GpaRange, PioRange};
     use crate::pio::PioPort;
+    use crate::pow2::Pow2;
 
     #[test]
     fn constructors_and_edge_cases() {
@@ -162,6 +175,21 @@ mod tests {
     }
 
     #[test]
+    fn the_last_fit_ends_as_close_to_the_end_as_its_alignment_allows() {
+        let page = Pow2::new(0x1000).unwrap();
+        let range = GpaRange::new(0x1800.into(), 0x4fff.into()).unwrap();
+        let fit = |len| range.last_fit(len, page).map(|fit| fit.start().raw());
+        assert_eq!(fit(0), None);
+        assert_eq!(fit(1), Some(0x4000));
+        assert_eq!(fit(0x1000), Some(0x4000));
+        assert_eq!(fit(0x1001), Some(0x3000));
+        assert_eq!(fit(0x3000), Some(0x2000));
+        // There is room, but not at a page.
+        assert_eq!(fit(0x3001), None);
+        assert_eq!(fit(u64::MAX), None);
+    }
+
+    #[test]
     fn serde_rejects_inverted_and_overflowing_ranges() {
         let valid = PioRange::new(PioPort::new(0x3f8), PioPort::new(0x3ff)).unwrap();
         let json = serde_json::to_string(&valid).unwrap();
@@ -182,6 +210,7 @@ pub(crate) mod proofs {
     use crate::address::Address;
     use crate::gpa::Gpa;
     use crate::pio::PioPort;
+    use crate::pow2::proofs::any_pow2;
 
     pub(crate) fn any_addr<A: Address>() -> A {
         let raw = kani::any_where(|raw| *raw <= A::MAX.to_u64());
@@ -231,6 +260,30 @@ pub(crate) mod proofs {
             let addr: Gpa = any_addr();
             assert!(!(a.contains(addr) && b.contains(addr)));
         }
+    }
+
+    fn check_last_fit<A: Address>() {
+        let range: AddrRange<A> = any_range();
+        let len: u64 = kani::any();
+        let align = any_pow2();
+        let found = range.last_fit(len, align);
+        if let Some(found) = found {
+            assert!(range.contains_range(&found) && found.len() == len);
+            assert!(align.is_aligned(found.start().to_u64()));
+        }
+        // No other place is higher, and if there is one at all, one is found.
+        if let Some(other) = AddrRange::from_start_len(any_addr(), len)
+            && range.contains_range(&other)
+            && align.is_aligned(other.start().to_u64())
+        {
+            assert!(found.is_some_and(|found| found.start() >= other.start()));
+        }
+    }
+
+    #[kani::proof]
+    fn the_last_fit_is_exact() {
+        check_last_fit::<Gpa>();
+        check_last_fit::<PioPort>();
     }
 
     #[kani::proof]

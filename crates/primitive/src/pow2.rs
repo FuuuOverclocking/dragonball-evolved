@@ -47,6 +47,11 @@ impl Pow2 {
         (value & (self.0.get() - 1)) == 0
     }
 
+    /// Rounds `value` down to the largest multiple of `self` less than or equal to `value`.
+    pub const fn align_down(self, value: u64) -> u64 {
+        value & !(self.0.get() - 1)
+    }
+
     /// Rounds `value` up to the smallest multiple of `self` greater than or equal to `value`,
     /// returning `None` on `u64` overflow.
     pub const fn align_up(self, value: u64) -> Option<u64> {
@@ -100,6 +105,9 @@ mod tests {
         assert!(p.is_aligned(4096));
         assert!(p.is_aligned(8192));
         assert!(!p.is_aligned(4097));
+        assert_eq!(p.align_down(4095), 0);
+        assert_eq!(p.align_down(4096), 4096);
+        assert_eq!(p.align_down(u64::MAX), u64::MAX - 4095);
         assert_eq!(p.align_up(0), Some(0));
         assert_eq!(p.align_up(1), Some(4096));
         assert_eq!(p.align_up(4096), Some(4096));
@@ -143,6 +151,15 @@ pub(crate) mod proofs {
     fn new_accepts_exactly_the_powers_of_two() {
         let value: u64 = kani::any();
         assert_eq!(Pow2::new(value).is_some(), value.count_ones() == 1);
+    }
+
+    #[kani::proof]
+    fn align_down_finds_the_multiple_before() {
+        let align = any_pow2();
+        let value: u64 = kani::any();
+        let aligned = align.align_down(value);
+        assert!(align.is_aligned(aligned));
+        assert!(aligned <= value && value - aligned < align.get());
     }
 
     #[kani::proof]

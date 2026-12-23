@@ -62,7 +62,7 @@ pub(crate) enum BuildError {
     Kvm(#[from] KvmError),
     #[error("create boot guest memory adapter: {0}")]
     BootAdapter(#[from] AdapterError),
-    #[error("load PVH kernel: {0}")]
+    #[error("load what to boot: {0}")]
     BootKernel(#[from] BootError),
     #[error("write ACPI tables into guest memory: {0}")]
     WriteAcpi(#[source] GuestMemoryError),
@@ -149,7 +149,14 @@ pub(crate) fn build_machine(
     // been created or entered `KVM_RUN` yet.
     let boot_mem = unsafe { memory::boot_guest_memory(&host_mem, &map) }?;
     acpi::write_acpi_tables(&boot_mem, &tables).map_err(BuildError::WriteAcpi)?;
-    let boot = pvh::load_pvh_kernel(&boot_mem, &map, spec.kernel(), spec.cmdline(), tables.rsdp)?;
+    let boot = pvh::load_pvh_kernel(
+        &boot_mem,
+        &map,
+        spec.kernel(),
+        spec.initrd(),
+        spec.cmdline(),
+        tables.rsdp,
+    )?;
     cpu::write_boot_gdt(&boot_mem)?;
     drop(boot_mem);
 

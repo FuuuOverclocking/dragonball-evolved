@@ -66,7 +66,7 @@
 - Xeon 6982P-C, 96 核 192 线程, 3 个 NUMA 节点; Linux `7.0.0-44-generic`; `performance` governor; 机器基本空闲; 在 Docker 容器内用 `/dev/kvm`. rustc 1.100.1, release.
 - **重要限制**: 宿主启动参数为 `intel_idle.max_cstate=1 processor.max_cstate=1`, 线程唤醒延迟接近最好情况. 允许深度 C-state 的宿主上, 通道方案会更差, 差多少未测.
 - **微基准**: 真实 KVM guest, 在 32 位代码中用 `lfence; rdtsc` 包住单条 I/O 指令. 服务线程绑 CPU 1, vCPU 从 CPU 2 起依次绑定 (同在 NUMA 节点 0). 主线程用 `taskset` 固定, 因为它所在的节点会显著影响结果 (§3.2.1). 通道版使用与本仓相同的结构: 有界 `tokio::mpsc`, `oneshot`, 单线程 runtime, `biased select!`. 每项 10 万样本, 弃去前 5%.
-- **启动测量**: 当前工作区的副本加计数, 1 GiB 内存, 绑 8 个 CPU. 副本另加了 initramfs 加载 (当前代码不支持 `initrd`), guest 跑到 `/init` 后重启. 时间从 vCPU 线程创建算到退出.
+- **启动测量**: 当前工作区的副本加计数, 1 GiB 内存, 绑 8 个 CPU. 副本另加了 initramfs 加载 (当时的代码不支持 `initrd`), guest 跑到 `/init` 后重启. 时间从 vCPU 线程创建算到退出.
 - PCI/virtio 尚未实现, 其访问次数取自 QEMU 10.2.1 q35 启动同一内核的 `memory_region_ops_*` 跟踪. 这是**访问次数**; QEMU 会合并对 0xcf8 和 0x70 的写, 实际退出更少.
 
 ### 3.2 单次延迟 (1 vCPU, guest 视角, us)

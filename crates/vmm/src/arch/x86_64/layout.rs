@@ -9,6 +9,9 @@ pub(crate) const BOOT_IDT_START: Gpa = Gpa::new(0x520);
 /// Start of the PVH `hvm_start_info` structure in low guest RAM.
 pub(crate) const PVH_INFO_START: Gpa = Gpa::new(0x6000);
 
+/// Start of the PVH `hvm_modlist_entry` that describes the initial ramdisk, in low guest RAM.
+pub(crate) const MODLIST_START: Gpa = Gpa::new(0x6800);
+
 /// Start of the PVH `hvm_memmap_table_entry` array in low guest RAM.
 pub(crate) const MEMMAP_START: Gpa = Gpa::new(0x7000);
 

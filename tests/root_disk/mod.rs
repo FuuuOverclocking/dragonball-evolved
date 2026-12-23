@@ -26,8 +26,9 @@ pub fn pattern(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Creates an ext4 image in `dir` with [`INIT_SOURCE`], a file `/from-host`, and the empty `files`.
-pub fn create(dir: &Path, from_host: &[u8], files: &[&str]) -> PathBuf {
+/// Creates a directory in `dir` with what goes on a root disk: [`INIT_SOURCE`], a file `/from-host`,
+/// and the empty `files`.
+pub fn create_tree(dir: &Path, from_host: &[u8], files: &[&str]) -> PathBuf {
     let root = dir.join("root");
     for dir in ["dev", "sbin", "sys"] {
         fs::create_dir_all(root.join(dir)).unwrap();
@@ -42,6 +43,12 @@ pub fn create(dir: &Path, from_host: &[u8], files: &[&str]) -> PathBuf {
         .args(["-static", "-O1", "-o"])
         .arg(root.join("sbin/init"))
         .arg(&source));
+    root
+}
+
+/// Creates an ext4 image in `dir` of what [`create_tree`] creates.
+pub fn create(dir: &Path, from_host: &[u8], files: &[&str]) -> PathBuf {
+    let root = create_tree(dir, from_host, files);
     let image = dir.join("root.ext4");
     run(Command::new("mkfs.ext4")
         .args(["-q", "-d"])

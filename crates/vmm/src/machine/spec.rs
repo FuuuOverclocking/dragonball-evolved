@@ -67,6 +67,7 @@ pub(crate) struct MachineSpec {
     vcpu_count: NonZeroU8,
     mem_size: u64,
     kernel: PathBuf,
+    initrd: Option<PathBuf>,
     cmdline: String,
     devices: DeviceSpec,
 }
@@ -203,10 +204,6 @@ impl MachineSpec {
         host: &HostCapabilities,
     ) -> Result<Self, SpecError> {
         let boot = draft.boot.as_ref().ok_or(SpecError::MissingBoot)?;
-        if boot.initrd.is_some() {
-            return Err(SpecError::Unsupported("initrd"));
-        }
-
         let cpus = draft.cpus.unwrap_or(DEFAULT_CPUS);
         let vcpu_count =
             u8::try_from(cpus)
@@ -222,6 +219,7 @@ impl MachineSpec {
             vcpu_count,
             mem_size: u64::from(draft.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB)) * MIB,
             kernel: boot.kernel.clone(),
+            initrd: boot.initrd.clone(),
             cmdline: cmdline.to_owned(),
             devices: DeviceSpec {
                 disks: draft.disks.iter().map(Disk::from).collect(),
@@ -262,6 +260,10 @@ impl MachineSpec {
 
     pub(crate) fn kernel(&self) -> &Path {
         &self.kernel
+    }
+
+    pub(crate) fn initrd(&self) -> Option<&Path> {
+        self.initrd.as_deref()
     }
 
     pub(crate) fn cmdline(&self) -> &str {
@@ -507,11 +509,7 @@ mod tests {
             }),
             ..bootable()
         };
-        let mut initrd = bootable();
-        initrd.boot.as_mut().unwrap().initrd = Some("/initrd.img".into());
-        for draft in [unix, initrd] {
-            assert!(matches!(spec(&draft), Err(SpecError::Unsupported(_))));
-        }
+        assert!(matches!(spec(&unix), Err(SpecError::Unsupported(_))));
     }
 
     #[test]

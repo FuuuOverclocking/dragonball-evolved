@@ -14,18 +14,26 @@ use linux_loader::start_info::{
     XEN_HVM_MEMMAP_TYPE_RAM, XEN_HVM_MEMMAP_TYPE_RESERVED, XEN_HVM_START_MAGIC_VALUE,
 };
 use memory::{MemoryMap, RegionKind};
-use primitive::Gpa;
+use primitive::{Gpa, GpaRange, Pow2};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryError};
 
 use crate::arch::x86_64::layout::{
-    CMDLINE_MAX_SIZE, CMDLINE_START, EBDA_START, HIGH_MEM_START, MEMMAP_START, PVH_INFO_START,
+    CMDLINE_MAX_SIZE, CMDLINE_START, EBDA_START, HIGH_MEM_START, MEMMAP_START, MODLIST_START,
+    PVH_INFO_START,
 };
+use crate::arch::x86_64::memory::LOW_RAM;
+
+/// Linux returns the memory of the initial ramdisk by the page.
+const INITRD_ALIGN: Pow2 = Pow2::new(4096).unwrap();
 
 /// Encoded byte length of Xen PVH `hvm_start_info` (version 1).
 pub(crate) const START_INFO_SIZE: usize = 56;
 
 /// Encoded byte length of one Xen PVH `hvm_memmap_table_entry`.
 pub(crate) const MEMMAP_ENTRY_SIZE: usize = 24;
+
+/// Encoded byte length of one Xen PVH `hvm_modlist_entry`.
+const MODLIST_ENTRY_SIZE: usize = 32;
 
 /// Xen PVH memory-map entry classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,14 +114,15 @@ pub(crate) fn build_memmap(map: &MemoryMap) -> Vec<MemmapEntry> {
 /// - `0..4`: `magic` (`0x336ec578`)
 /// - `4..8`: `version` (`1`)
 /// - `8..12`: `flags` (`0`)
-/// - `12..16`: `nr_modules` (`0`)
-/// - `16..24`: `modlist_paddr` (`0`)
+/// - `12..16`: `nr_modules` (`1` with a `modlist`, otherwise `0`)
+/// - `16..24`: `modlist_paddr` (`0` without one)
 /// - `24..32`: `cmdline_paddr`
 /// - `32..40`: `rsdp_paddr`
 /// - `40..48`: `memmap_paddr`
 /// - `48..52`: `memmap_entries`
 /// - `52..56`: `reserved` (`0`)
 pub(crate) fn encode_start_info(
+    modlist: Option<Gpa>,
     cmdline: Gpa,
     memmap: Gpa,
     memmap_entries: u32,
@@ -122,10 +131,24 @@ pub(crate) fn encode_start_info(
     let mut buf = [0u8; START_INFO_SIZE];
     buf[0..4].copy_from_slice(&XEN_HVM_START_MAGIC_VALUE.to_le_bytes());
     buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+    if let Some(modlist) = modlist {
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&modlist.raw().to_le_bytes());
+    }
     buf[24..32].copy_from_slice(&cmdline.raw().to_le_bytes());
     buf[32..40].copy_from_slice(&rsdp.raw().to_le_bytes());
     buf[40..48].copy_from_slice(&memmap.raw().to_le_bytes());
     buf[48..52].copy_from_slice(&memmap_entries.to_le_bytes());
+    buf
+}
+
+/// Encodes the `hvm_modlist_entry` of a module without a command line in little-endian byte order.
+///
+/// Its fields are `paddr`, `size`, `cmdline_paddr` (`0`) and `reserved` (`0`), all `u64`.
+fn encode_module(module: GpaRange) -> [u8; MODLIST_ENTRY_SIZE] {
+    let mut buf = [0u8; MODLIST_ENTRY_SIZE];
+    buf[0..8].copy_from_slice(&module.start().raw().to_le_bytes());
+    buf[8..16].copy_from_slice(&module.len().to_le_bytes());
     buf
 }
 
@@ -153,6 +176,12 @@ pub(crate) enum BootError {
     LoadKernel(#[from] loader::Error),
     #[error("kernel image does not expose a PVH entry point")]
     NoPvhEntry,
+    #[error("read the initial ramdisk: {0}")]
+    ReadInitrd(#[source] io::Error),
+    #[error("the initial ramdisk is empty")]
+    EmptyInitrd,
+    #[error("an initial ramdisk of {0} bytes does not fit into guest memory above the kernel")]
+    InitrdTooLarge(u64),
     #[error("build kernel command line: {0}")]
     Cmdline(#[source] cmdline::Error),
     #[error("kernel command line exceeds maximum buffer size")]
@@ -168,7 +197,8 @@ pub(crate) struct PvhBoot {
     pub start_info: Gpa,
 }
 
-/// Loads a PVH ELF kernel, command line, memory map, and `hvm_start_info` into guest RAM.
+/// Loads a PVH ELF kernel, its initial ramdisk if there is one, command line, memory map, and
+/// `hvm_start_info` into guest RAM.
 ///
 /// Precondition: must only be called during single-threaded boot setup before any vCPU enters
 /// `KVM_RUN`. Only kernels advertising a Xen PVH entry point (`XEN_ELFNOTE_PHYS32_ENTRY`) are
@@ -177,6 +207,7 @@ pub(crate) fn load_pvh_kernel<M: GuestMemoryBackend>(
     mem: &M,
     map: &MemoryMap,
     kernel: &Path,
+    initrd: Option<&Path>,
     cmdline: &str,
     rsdp: Gpa,
 ) -> Result<PvhBoot, BootError> {
@@ -190,6 +221,15 @@ pub(crate) fn load_pvh_kernel<M: GuestMemoryBackend>(
 
     let PvhBootCapability::PvhEntryPresent(entry_addr) = loaded.pvh_boot_cap else {
         return Err(BootError::NoPvhEntry);
+    };
+
+    let modlist = if let Some(initrd) = initrd {
+        let kernel_end = Gpa::new(loaded.kernel_end).max(HIGH_MEM_START);
+        let module = load_initrd(mem, map, initrd, kernel_end)?;
+        mem.write_slice(&encode_module(module), GuestAddress(MODLIST_START.raw()))?;
+        Some(MODLIST_START)
+    } else {
+        None
     };
 
     let mut cmd = Cmdline::new(CMDLINE_MAX_SIZE).map_err(BootError::Cmdline)?;
@@ -206,7 +246,8 @@ pub(crate) fn load_pvh_kernel<M: GuestMemoryBackend>(
     mem.write_slice(&memmap_bytes, GuestAddress(MEMMAP_START.raw()))?;
 
     let entry_count = u32::try_from(memmap.len()).expect("PVH memmap entry count fits in u32");
-    let start_info_bytes = encode_start_info(CMDLINE_START, MEMMAP_START, entry_count, rsdp);
+    let start_info_bytes =
+        encode_start_info(modlist, CMDLINE_START, MEMMAP_START, entry_count, rsdp);
     mem.write_slice(&start_info_bytes, GuestAddress(PVH_INFO_START.raw()))?;
 
     Ok(PvhBoot {
@@ -215,26 +256,52 @@ pub(crate) fn load_pvh_kernel<M: GuestMemoryBackend>(
     })
 }
 
+/// Loads an initial ramdisk to the end of low RAM, as far as possible from the kernel, which ends
+/// before `kernel_end`.
+///
+/// Memory above 4 GiB is out of the question, because not every kernel looks for it there.
+fn load_initrd<M: GuestMemoryBackend>(
+    mem: &M,
+    map: &MemoryMap,
+    initrd: &Path,
+    kernel_end: Gpa,
+) -> Result<GpaRange, BootError> {
+    let mut file = File::open(initrd).map_err(BootError::ReadInitrd)?;
+    let len = file.metadata().map_err(BootError::ReadInitrd)?.len();
+    if len == 0 {
+        return Err(BootError::EmptyInitrd);
+    }
+    let (low_ram, _) = map.region(LOW_RAM).expect("there is always low RAM");
+    let place = GpaRange::new(kernel_end, low_ram.last())
+        .and_then(|free| free.last_fit(len, INITRD_ALIGN))
+        .ok_or(BootError::InitrdTooLarge(len))?;
+    let len = usize::try_from(len).expect("fits into guest memory");
+    mem.read_exact_volatile_from(GuestAddress(place.start().raw()), &mut file, len)?;
+    Ok(place)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::mem::offset_of;
     use std::path::{Path, PathBuf};
+    use std::{env, fs, process};
 
     use linux_loader::start_info::{
         XEN_HVM_MEMMAP_TYPE_RAM, XEN_HVM_MEMMAP_TYPE_RESERVED, XEN_HVM_START_MAGIC_VALUE,
-        hvm_memmap_table_entry, hvm_start_info,
+        hvm_memmap_table_entry, hvm_modlist_entry, hvm_start_info,
     };
     use memory::HostMemory;
-    use primitive::Pow2;
+    use primitive::{Gpa, GpaRange, Pow2};
     use vm_memory::{Bytes, GuestAddress};
 
     use super::{
-        BootError, MEMMAP_ENTRY_SIZE, MemmapEntry, MemmapKind, START_INFO_SIZE, build_memmap,
-        encode_memmap, encode_start_info, load_pvh_kernel,
+        BootError, MEMMAP_ENTRY_SIZE, MODLIST_ENTRY_SIZE, MemmapEntry, MemmapKind, START_INFO_SIZE,
+        build_memmap, encode_memmap, encode_module, encode_start_info, load_initrd,
+        load_pvh_kernel,
     };
     use crate::arch::x86_64::layout::{
-        CMDLINE_START, EBDA_START, HIGH_MEM_START, MEMMAP_START, PVH_INFO_START, RAM_64BIT_START,
-        RSDP_START,
+        CMDLINE_START, EBDA_START, HIGH_MEM_START, MEMMAP_START, MMIO32_START, MODLIST_START,
+        PVH_INFO_START, RAM_64BIT_START, RSDP_START,
     };
     use crate::arch::x86_64::memory::{LOW_RAM, MIN_GUEST_RAM, plan_guest_ram};
 
@@ -321,7 +388,7 @@ pub(crate) mod tests {
 
     #[test]
     fn encode_start_info_matches_xen_abi_offsets() {
-        let bytes = encode_start_info(CMDLINE_START, MEMMAP_START, 3, RSDP_START);
+        let bytes = encode_start_info(None, CMDLINE_START, MEMMAP_START, 3, RSDP_START);
         let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
         let u64_at = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
 
@@ -395,6 +462,10 @@ pub(crate) mod tests {
         assert_eq!(offset_of!(hvm_start_info, memmap_entries), 48);
         assert_eq!(offset_of!(hvm_start_info, reserved), 52);
 
+        assert_eq!(size_of::<hvm_modlist_entry>(), MODLIST_ENTRY_SIZE);
+        assert_eq!(offset_of!(hvm_modlist_entry, paddr), 0);
+        assert_eq!(offset_of!(hvm_modlist_entry, size), 8);
+
         assert_eq!(size_of::<hvm_memmap_table_entry>(), MEMMAP_ENTRY_SIZE);
         assert_eq!(offset_of!(hvm_memmap_table_entry, addr), 0);
         assert_eq!(offset_of!(hvm_memmap_table_entry, size), 8);
@@ -418,7 +489,7 @@ pub(crate) mod tests {
         let boot_mem = unsafe { memory::boot_guest_memory(&host, &map) }.unwrap();
 
         let cmdline = "console=ttyS0 panic=-1";
-        let boot = load_pvh_kernel(&boot_mem, &map, &kernel, cmdline, RSDP_START).unwrap();
+        let boot = load_pvh_kernel(&boot_mem, &map, &kernel, None, cmdline, RSDP_START).unwrap();
         eprintln!(
             "loaded PVH kernel: entry={:#x}, start_info={:#x}",
             boot.entry.raw(),
@@ -462,6 +533,72 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn start_info_leads_to_the_initrd() {
+        let bytes = encode_start_info(
+            Some(MODLIST_START),
+            CMDLINE_START,
+            MEMMAP_START,
+            3,
+            RSDP_START,
+        );
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 1);
+        assert_eq!(
+            u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            MODLIST_START.raw()
+        );
+        let module = GpaRange::new(0x5000.into(), 0x5fff.into()).unwrap();
+        let bytes = encode_module(module);
+        assert_eq!(u64::from_le_bytes(bytes[0..8].try_into().unwrap()), 0x5000);
+        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 0x1000);
+        assert_eq!(bytes[16..], [0; 16]);
+    }
+
+    #[test]
+    fn an_initrd_goes_to_the_end_of_low_ram_if_it_fits_above_the_kernel() {
+        let dir = env::temp_dir().join(format!("dbe-initrd-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("initrd");
+        let content: Vec<u8> = (0..5000_u32).map(|i| i as u8).collect();
+        fs::write(&path, &content).unwrap();
+
+        for size in [256 * MIB, 4 * GIB] {
+            let map = plan_guest_ram(size, memory::host_page_size()).unwrap();
+            let mut host = HostMemory::new(size + GIB).unwrap();
+            host.realize(&map).unwrap();
+            // SAFETY: `host` outlives `boot_mem`, no region is unmapped while active, and there are
+            // no vCPUs.
+            let boot_mem = unsafe { memory::boot_guest_memory(&host, &map) }.unwrap();
+            let end = size.min(MMIO32_START.raw());
+            let place = load_initrd(&boot_mem, &map, &path, HIGH_MEM_START).unwrap();
+            assert_eq!(place.start().raw(), end - 2 * 4096);
+            assert_eq!(place.len(), content.len() as u64);
+            let mut loaded = vec![0; content.len()];
+            let start = GuestAddress(place.start().raw());
+            boot_mem.read_slice(&mut loaded, start).unwrap();
+            assert!(loaded == content);
+
+            let load = |kernel_end| load_initrd(&boot_mem, &map, &path, Gpa::new(kernel_end));
+            assert_eq!(load(end - 2 * 4096).unwrap(), place);
+            for kernel_end in [end - 2 * 4096 + 1, end, end + MIB] {
+                let result = load(kernel_end);
+                assert!(matches!(result, Err(BootError::InitrdTooLarge(5000))));
+            }
+        }
+
+        let map = plan_guest_ram(MIN_GUEST_RAM, memory::host_page_size()).unwrap();
+        let mut host = HostMemory::new(MIN_GUEST_RAM).unwrap();
+        host.realize(&map).unwrap();
+        // SAFETY: As above.
+        let boot_mem = unsafe { memory::boot_guest_memory(&host, &map) }.unwrap();
+        fs::write(&path, []).unwrap();
+        let result = load_initrd(&boot_mem, &map, &path, HIGH_MEM_START);
+        assert!(matches!(result, Err(BootError::EmptyInitrd)));
+        fs::remove_dir_all(&dir).unwrap();
+        let result = load_initrd(&boot_mem, &map, &path, HIGH_MEM_START);
+        assert!(matches!(result, Err(BootError::ReadInitrd(_))));
+    }
+
+    #[test]
     fn load_pvh_kernel_rejects_missing_file() {
         let map = plan_guest_ram(MIN_GUEST_RAM, memory::host_page_size()).unwrap();
         let mut host = HostMemory::new(MIN_GUEST_RAM).unwrap();
@@ -474,6 +611,7 @@ pub(crate) mod tests {
             &boot_mem,
             &map,
             Path::new("/nonexistent/dragonball-vmlinux"),
+            None,
             "console=ttyS0",
             RSDP_START,
         )
