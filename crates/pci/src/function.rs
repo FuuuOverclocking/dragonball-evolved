@@ -1,4 +1,5 @@
-use primitive::{Gpa, GpaRange, MsiMessage};
+use primitive::{Blob, Gpa, GpaRange, MsiMessage};
+use serde::{Deserialize, Serialize};
 
 use crate::bar::{Bar, BarIndex};
 use crate::config::{ClassCode, ConfigSpace, DeviceId};
@@ -7,6 +8,14 @@ use crate::msix::{self, Msix, MsixLayout, MsixRegister};
 
 /// Capability ID for what only a vendor defines.
 const VENDOR_SPECIFIC_CAPABILITY: u8 = 0x09;
+
+/// The registers of a function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FunctionState {
+    config: Blob,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    msix_table: Option<Blob>,
+}
 
 /// A PCI function with a type 0 header: what every such device has in common.
 ///
@@ -85,6 +94,27 @@ impl Function {
         self.config
             .add_capability(express::CAPABILITY_ID, body, writable);
         self
+    }
+
+    pub(crate) fn save(&self) -> FunctionState {
+        FunctionState {
+            config: self.config.save(),
+            msix_table: self.msix.as_ref().map(Msix::save),
+        }
+    }
+
+    /// Returns `None` if `saved` is of another function.
+    pub(crate) fn with_saved(self, saved: &FunctionState) -> Option<Self> {
+        let msix = match (self.msix, &saved.msix_table) {
+            (Some(msix), Some(table)) => Some(msix.with_saved(table)?),
+            (None, None) => None,
+            _ => return None,
+        };
+        Some(Self {
+            config: self.config.with_saved(&saved.config)?,
+            bars: self.bars,
+            msix,
+        })
     }
 
     /// Returns the number of MSI-X vectors.

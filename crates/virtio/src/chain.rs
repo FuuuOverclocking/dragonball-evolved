@@ -47,7 +47,9 @@ impl Buffers {
 }
 
 pub(crate) fn total_len(buffers: &[(Gpa, usize)]) -> usize {
-    buffers.iter().map(|(_, len)| len).sum()
+    // Buffers that were written down may have any length.
+    let lens = buffers.iter().map(|&(_, len)| len);
+    lens.fold(0, usize::saturating_add)
 }
 
 /// Splits `buffers` after `at` bytes. Returns `None` if they are shorter, or leave the address

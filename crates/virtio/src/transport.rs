@@ -2,9 +2,10 @@ use std::fmt::{self, Display, Formatter};
 
 use pci::{BarIndex, Function};
 use primitive::Gpa;
+use serde::{Deserialize, Serialize};
 
 use crate::bar::{self, Register};
-use crate::queue::QueueConfig;
+use crate::queue::{QueueConfig, QueueConfigError};
 
 /// `VIRTIO_F_VERSION_1`, without which a driver expects the legacy interface.
 const FEATURE_VERSION_1: u64 = 1 << 32;
@@ -43,7 +44,8 @@ const QUEUE_USED: usize = 0x30;
 const HALF: usize = 4;
 
 /// Virtio device type (Virtio 1.4, 5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     Block = 2,
     Console = 3,
@@ -59,7 +61,7 @@ impl Display for DeviceKind {
 }
 
 /// What a device tells the driver about itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceDescription {
     pub kind: DeviceKind,
     /// Features the device offers besides `VIRTIO_F_VERSION_1`, which always is.
@@ -104,7 +106,7 @@ pub struct QueueSetup {
 }
 
 /// Registers of one queue.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct QueueRegisters {
     size: u16,
     vector: u16,
@@ -115,7 +117,7 @@ struct QueueRegisters {
 }
 
 /// Registers that a reset returns to their initial values.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Registers {
     device_feature_select: u32,
     driver_feature_select: u32,
@@ -149,7 +151,8 @@ impl Registers {
 }
 
 /// Who may use the queues.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Phase {
     /// Nobody; the driver sets the device up.
     Setup,
@@ -159,8 +162,19 @@ enum Phase {
     Resetting,
 }
 
+/// Why a [`Transport`] that was written down cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TransportMismatchError {
+    #[error("the device has another size or other features")]
+    Device,
+    #[error("the registers contradict each other")]
+    Registers,
+}
+
 /// The driver's side of a virtio device: its registers in the BAR.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// It is its own state, to be written down and put back by [`Self::with_saved`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transport {
     device: DeviceDescription,
     registers: Registers,
@@ -175,6 +189,20 @@ impl Transport {
             device,
             phase: Phase::Setup,
         }
+    }
+
+    /// Returns `saved` if it is of the same device as this one, which the driver has not used yet.
+    pub fn with_saved(self, saved: Self) -> Result<Self, TransportMismatchError> {
+        if saved.device != self.device {
+            return Err(TransportMismatchError::Device);
+        }
+        let registers = &saved.registers;
+        let valid = registers.queues.len() == self.registers.queues.len()
+            && registers.driver_features & !self.device.features == 0
+            && (saved.phase == Phase::Setup || saved.activation().is_ok());
+        valid
+            .then_some(saved)
+            .ok_or(TransportMismatchError::Registers)
     }
 
     /// Creates the PCI function through which the driver finds and reaches the device. Accesses to
@@ -401,9 +429,19 @@ impl Transport {
 
     /// Hands the queues to the device, unless one of them cannot be used.
     fn activate(&mut self) -> Option<Effect> {
+        let Ok(activation) = self.activation() else {
+            return self.fail();
+        };
+        self.phase = Phase::Active;
+        Some(Effect::Activate(activation))
+    }
+
+    /// Returns what the driver has set up. As long as the device is active, this is what it was
+    /// activated with.
+    pub fn activation(&self) -> Result<Activation, QueueConfigError> {
         let vector = |vector| (vector != NO_VECTOR).then_some(vector);
         let queues = self.registers.queues.iter().zip(&self.device.queue_sizes);
-        let queues: Result<Vec<_>, _> = queues
+        let queues: Result<_, QueueConfigError> = queues
             .map(|(queue, &max)| {
                 let config = queue.enabled.then(|| {
                     QueueConfig::new(
@@ -419,16 +457,12 @@ impl Transport {
                     vector: vector(queue.vector),
                 }))
             })
-            .collect::<Result<_, crate::QueueConfigError>>();
-        let Ok(queues) = queues else {
-            return self.fail();
-        };
-        self.phase = Phase::Active;
-        Some(Effect::Activate(Activation {
+            .collect();
+        Ok(Activation {
             features: self.registers.driver_features,
-            queues,
+            queues: queues?,
             config_vector: vector(self.registers.config_vector),
-        }))
+        })
     }
 
     fn notify(&self, queue: u16) -> Option<Effect> {
@@ -624,6 +658,34 @@ mod tests {
         choose_features(&mut transport, 0);
         write(&mut transport, DRIVER_FEATURE_SELECT, [1, 0, 0, 0]);
         assert_eq!(transport, before);
+    }
+
+    #[test]
+    fn only_the_same_device_can_take_over_registers() {
+        let mut used = transport();
+        set_up(&mut used, 0x1000);
+        let Some(Effect::Activate(activation)) = driver_ok(&mut used) else {
+            panic!("the device starts");
+        };
+        let restored = transport().with_saved(used.clone()).unwrap();
+        assert_eq!(restored, used);
+        assert_eq!(restored.activation(), Ok(activation));
+
+        let with = |change: fn(&mut Transport)| {
+            let mut saved = used.clone();
+            change(&mut saved);
+            transport().with_saved(saved)
+        };
+        let device = Err(TransportMismatchError::Device);
+        assert_eq!(with(|saved| saved.device.config[0] = 9), device);
+        assert_eq!(with(|saved| saved.device.features = 0), device);
+        let registers = Err(TransportMismatchError::Registers);
+        assert_eq!(with(|saved| saved.registers.queues.clear()), registers);
+        assert_eq!(
+            with(|saved| saved.registers.driver_features |= 1),
+            registers
+        );
+        assert_eq!(with(|saved| saved.registers.queues[1].size = 3), registers);
     }
 
     #[test]

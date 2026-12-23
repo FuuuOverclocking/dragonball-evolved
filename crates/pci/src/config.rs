@@ -1,4 +1,4 @@
-use primitive::Gpa;
+use primitive::{Blob, Gpa};
 
 use crate::bar::{Bar, BarWidth};
 use crate::registers::Registers;
@@ -159,6 +159,18 @@ impl ConfigSpace {
 
     pub(crate) fn write(&mut self, offset: u16, data: &[u8]) {
         self.registers.write(offset.into(), data);
+    }
+
+    pub(crate) fn save(&self) -> Blob {
+        self.registers.save()
+    }
+
+    /// Returns `None` if `saved` is of another function.
+    pub(crate) fn with_saved(self, saved: &Blob) -> Option<Self> {
+        Some(Self {
+            registers: self.registers.with_saved(saved)?,
+            ..self
+        })
     }
 }
 

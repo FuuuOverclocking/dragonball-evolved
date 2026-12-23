@@ -1,10 +1,11 @@
 //! Root ports: bridges on the root bus, each with one device behind it.
 
-use primitive::{DevFn, GpaRange};
+use primitive::{Blob, DevFn, GpaRange};
+use serde::{Deserialize, Serialize};
 
 use crate::config::{ClassCode, ConfigSpace, DeviceId};
 use crate::express::{self, Role};
-use crate::function::Function;
+use crate::function::{Function, FunctionState};
 
 /// The root port QEMU offers for any use (`docs/specs/pci-ids.rst`). Guests drive it as they do all
 /// PCI Express ports.
@@ -84,6 +85,13 @@ impl Window {
     }
 }
 
+/// The registers of a root port, and of the device behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RootPortState {
+    config: Blob,
+    device: FunctionState,
+}
+
 /// A root port and the device behind it, which is function 0 of device 0 on the secondary bus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RootPort {
@@ -121,6 +129,22 @@ impl RootPort {
             pristine: device.clone(),
             device,
         }
+    }
+
+    pub(crate) fn save(&self) -> RootPortState {
+        RootPortState {
+            config: self.config.save(),
+            device: self.device.save(),
+        }
+    }
+
+    /// Returns `None` if `saved` is of another port, or one with another device.
+    pub(crate) fn with_saved(self, saved: &RootPortState) -> Option<Self> {
+        Some(Self {
+            config: self.config.with_saved(&saved.config)?,
+            device: self.device.with_saved(&saved.device)?,
+            pristine: self.pristine,
+        })
     }
 
     /// Returns the device whether or not the guest can reach it.

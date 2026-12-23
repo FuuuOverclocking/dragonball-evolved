@@ -572,6 +572,7 @@ version = "0.1.0"
 dependencies = [
  "primitive",
  "proptest",
+ "serde",
  "thiserror",
 ]
 
@@ -1059,6 +1060,7 @@ dependencies = [
  "primitive",
  "proptest",
  "rustix",
+ "serde",
  "thiserror",
  "virtio-queue",
  "vm-memory",

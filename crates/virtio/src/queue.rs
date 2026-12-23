@@ -1,5 +1,6 @@
 use memory::ViewGuard;
 use primitive::Gpa;
+use serde::{Deserialize, Serialize};
 use virtio_queue::{Error, Queue, QueueOwnedT, QueueT};
 use vmm_sys_util::eventfd::EventFd;
 
@@ -80,6 +81,15 @@ impl QueueConfig {
     }
 }
 
+/// How far the device is with a queue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QueuePosition {
+    /// Index in the available ring of the next chain to take.
+    next_available: u16,
+    /// Index in the used ring for the next chain to give back.
+    next_used: u16,
+}
+
 /// A queue in use, from the side of the device.
 ///
 /// After an error it must not be used again until the driver has reset the device.
@@ -104,6 +114,19 @@ impl DeviceQueue {
             queue: setup.config.to_queue(event_idx)?,
             interrupt,
         })
+    }
+
+    pub(crate) fn position(&self) -> QueuePosition {
+        QueuePosition {
+            next_available: self.queue.next_avail(),
+            next_used: self.queue.next_used(),
+        }
+    }
+
+    /// Has the device go on from `position`, instead of from the start of the rings.
+    pub(crate) fn set_position(&mut self, position: QueuePosition) {
+        self.queue.set_next_avail(position.next_available);
+        self.queue.set_next_used(position.next_used);
     }
 
     /// Takes the next chain of buffers. If there is none, [`Progress::Idle`] means that the driver

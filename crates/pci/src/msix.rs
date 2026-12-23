@@ -1,7 +1,7 @@
 use std::num::NonZeroU16;
 use std::ops::Range;
 
-use primitive::MsiMessage;
+use primitive::{Blob, MsiMessage};
 
 use crate::bar::BarIndex;
 use crate::registers::Registers;
@@ -156,6 +156,19 @@ impl Msix {
 
     pub(crate) fn write_table(&mut self, offset: usize, data: &[u8]) {
         self.table.write(offset, data);
+    }
+
+    /// Returns the table. Message Control is in configuration space.
+    pub(crate) fn save(&self) -> Blob {
+        self.table.save()
+    }
+
+    /// Returns `None` if `saved` is not a table like this one.
+    pub(crate) fn with_saved(self, saved: &Blob) -> Option<Self> {
+        Some(Self {
+            table: self.table.with_saved(saved)?,
+            ..self
+        })
     }
 
     /// Reads pending bits, of which `is_pending` knows the ones below the number of vectors.

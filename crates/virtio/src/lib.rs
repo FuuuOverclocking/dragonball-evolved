@@ -20,8 +20,11 @@ mod transport;
 
 pub use crate::block::{BlockBackend, BlockCore};
 pub use crate::console::{ConsoleBackend, ConsoleCore};
-pub use crate::device::{Backend, Core, DeviceError, Progress};
+pub use crate::device::{
+    Backend, BackendState, Core, CoreState, DeviceError, DeviceMismatchError, Progress,
+};
 pub use crate::queue::{QueueConfig, QueueConfigError};
 pub use crate::transport::{
     Activation, DeviceDescription, DeviceKind, Effect, QueueSetup, Transport,
+    TransportMismatchError,
 };

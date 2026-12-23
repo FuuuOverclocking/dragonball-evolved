@@ -1,3 +1,5 @@
+use primitive::Blob;
+
 /// Bytes that the guest reads, and of which it may change some bits.
 ///
 /// Every byte has a mask of its writable bits, so accesses of any width and alignment have a
@@ -58,6 +60,24 @@ impl Registers {
             *byte = merge(*byte, value, writable);
         }
     }
+
+    /// Returns the bytes, without the zeros at the end.
+    pub(crate) fn save(&self) -> Blob {
+        let used = self.bytes.iter().rposition(|&byte| byte != 0);
+        self.bytes[..used.map_or(0, |last| last + 1)].into()
+    }
+
+    /// Returns these registers with the bytes in `saved`. Returns `None` if that would change what
+    /// the guest cannot, because then they belong to something else.
+    pub(crate) fn with_saved(mut self, saved: &Blob) -> Option<Self> {
+        let mut bytes = saved.as_slice().to_vec();
+        if bytes.len() > self.bytes.len() {
+            return None;
+        }
+        bytes.resize(self.bytes.len(), 0);
+        self.write(0, &bytes);
+        (self.bytes == bytes).then_some(self)
+    }
 }
 
 /// Returns `old` with the bits in `writable` taken from `new`.
@@ -93,6 +113,16 @@ mod tests {
             after.read(offset, &mut read);
             for (i, byte) in read.into_iter().enumerate() {
                 prop_assert_eq!(byte, after.bytes.get(offset + i).copied().unwrap_or(0xff));
+            }
+
+            // Whatever the guest did can be done again, and nothing else can.
+            let saved = after.save();
+            prop_assert_eq!(before.clone().with_saved(&saved), Some(after.clone()));
+            for (i, &writable) in before.writable.iter().enumerate() {
+                let mut other = after.clone();
+                other.bytes[i] ^= !writable;
+                let restored = before.clone().with_saved(&other.save());
+                prop_assert_eq!(restored.is_some(), writable == 0xff);
             }
         }
     }

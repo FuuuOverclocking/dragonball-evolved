@@ -25,4 +25,4 @@ pub use crate::config::{ClassCode, DeviceId};
 pub use crate::ecam::Ecam;
 pub use crate::function::Function;
 pub use crate::msix::MsixLayout;
-pub use crate::root_bus::{BusFullError, RootBus};
+pub use crate::root_bus::{BusFullError, BusMismatchError, BusState, RootBus};

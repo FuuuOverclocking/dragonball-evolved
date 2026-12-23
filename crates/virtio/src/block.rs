@@ -13,7 +13,7 @@ use vmm_sys_util::eventfd::EventFd;
 use crate::chain::{Buffers, Chain, split_at, total_len};
 use crate::device::{DeviceError, Progress};
 use crate::file_io;
-use crate::queue::DeviceQueue;
+use crate::queue::{DeviceQueue, QueuePosition};
 use crate::transport::{Activation, DeviceDescription, DeviceKind, FEATURE_EVENT_IDX};
 
 const SECTOR_SIZE: u64 = 512;
@@ -244,6 +244,15 @@ impl BlockCore {
             }),
             Err(error) => Err((backend, error)),
         }
+    }
+
+    /// Returns how far the device is with its queue. Between requests, that is all there is to it.
+    pub(crate) fn position(&self) -> QueuePosition {
+        self.queue.position()
+    }
+
+    pub(crate) fn set_position(&mut self, position: QueuePosition) {
+        self.queue.set_position(position);
     }
 
     /// Gives up serving the disk.

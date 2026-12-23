@@ -5,14 +5,15 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use memory::{QsbrReader, ViewCell, ViewGuard};
-use primitive::Gpa;
+use primitive::{Blob, Gpa};
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::chain::{Chain, split_at, total_len};
 use crate::device::{DeviceError, Progress};
-use crate::queue::DeviceQueue;
+use crate::queue::{DeviceQueue, QueuePosition};
 use crate::transport::{Activation, DeviceDescription, DeviceKind, FEATURE_EVENT_IDX};
 
 const QUEUE_SIZE: u16 = 64;
@@ -56,6 +57,16 @@ impl ConsoleBackend {
         }
     }
 
+    /// Returns the input the guest has not taken yet.
+    pub(crate) fn received(&self) -> Blob {
+        self.received.as_slice().into()
+    }
+
+    /// Has the guest take `received` before any other input.
+    pub(crate) fn set_received(&mut self, received: &Blob) {
+        self.received = received.as_slice().to_vec();
+    }
+
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         self.output.flush()
     }
@@ -81,6 +92,15 @@ impl ConsoleBackend {
             Ok(0) | Err(_) => self.input = None,
         }
     }
+}
+
+/// How far a console is with its queues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConsolePosition {
+    receive: QueuePosition,
+    transmit: QueuePosition,
+    /// What is taken from `transmit` but not printed yet.
+    pending: Option<Pending>,
 }
 
 /// Everything it takes to serve a console.
@@ -115,6 +135,24 @@ impl ConsoleCore {
             }),
             Err(error) => Err((backend, error)),
         }
+    }
+
+    pub(crate) fn position(&self) -> ConsolePosition {
+        ConsolePosition {
+            receive: self.receive.position(),
+            transmit: self.transmit.queue.position(),
+            pending: self.transmit.pending.clone(),
+        }
+    }
+
+    pub(crate) fn set_position(&mut self, position: ConsolePosition) {
+        self.receive.set_position(position.receive);
+        self.transmit.queue.set_position(position.transmit);
+        self.transmit.pending = position.pending;
+    }
+
+    pub(crate) fn backend(&self) -> &ConsoleBackend {
+        &self.backend
     }
 
     pub(crate) fn into_backend(self) -> ConsoleBackend {
@@ -163,6 +201,7 @@ struct Transmitter {
 }
 
 /// The rest of a chain the guest prints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Pending {
     head: u16,
     buffers: Vec<(Gpa, usize)>,
@@ -239,6 +278,7 @@ mod tests {
     use vmm_sys_util::eventfd::EFD_NONBLOCK;
 
     use super::*;
+    use crate::device::{BackendState, Core};
     use crate::queue::QueueConfig;
     use crate::testing::GuestRam;
     use crate::transport::QueueSetup;
@@ -292,6 +332,17 @@ mod tests {
             let backend = ConsoleBackend::new(Some(reader.into()), Box::new(output.clone()));
             let ram = GuestRam::new();
             let interrupts = [(); 2].map(|()| EventFd::new(EFD_NONBLOCK).unwrap());
+            Self {
+                core: Self::core(backend, &interrupts, &ram),
+                ram,
+                input: Some(writer),
+                output,
+                interrupts,
+                chains: [0; 2],
+            }
+        }
+
+        fn core(backend: ConsoleBackend, interrupts: &[EventFd; 2], ram: &GuestRam) -> ConsoleCore {
             let queues = QUEUES.map(|start| {
                 let [descriptors, available, used] =
                     [0, 1, 2].map(|area| (start + area * AREA).into());
@@ -314,14 +365,7 @@ mod tests {
                     .map(|interrupt| Some(interrupt.try_clone().unwrap())),
                 Arc::clone(&ram.cell),
             );
-            Self {
-                core: core.map_err(|(_, error)| error).unwrap(),
-                ram,
-                input: Some(writer),
-                output,
-                interrupts,
-                chains: [0; 2],
-            }
+            core.map_err(|(_, error)| error).unwrap()
         }
 
         fn write(&self, addr: u64, data: &[u8]) {
@@ -407,6 +451,44 @@ mod tests {
         console.serve_all();
         assert_eq!(console.used(TRANSMIT).0, 1);
         assert_eq!(console.output.take().len(), 64 * RAM_SIZE as usize);
+    }
+
+    #[test]
+    fn a_new_console_goes_on_in_the_middle_of_input_and_output() {
+        let mut console = Fixture::new();
+        console.write(DATA, b"once");
+        console.submit(TRANSMIT, &[(DATA, 4, 0)]);
+        console.serve_all();
+        console.submit(TRANSMIT, &[(0, RAM_SIZE as u32, 0); 3]);
+        console.submit(RECEIVE, &[(DATA, 1, WRITE)]);
+        console.input.as_mut().unwrap().write_all(b"^C").unwrap();
+        console.serve().unwrap();
+        assert_eq!(console.used(TRANSMIT).0, 1);
+        assert_eq!(console.used(RECEIVE), (1, 1));
+        console.output.take();
+
+        let backend = ConsoleBackend::new(None, Box::new(console.output.clone()));
+        let core = Fixture::core(backend, &console.interrupts, &console.ram);
+        let old = Core::Console(std::mem::replace(&mut console.core, core));
+        let (backend, core) = old.save();
+        console.core.backend.set_received(&match backend {
+            BackendState::Console { received } => received,
+            BackendState::Block {} => panic!("this is a console"),
+        });
+        let mut new = Core::Console(console.core);
+        new.restore(&core).unwrap();
+        assert_eq!(new.save().1, core);
+        let Core::Console(core) = new else {
+            panic!("this is a console");
+        };
+        console.core = core;
+
+        console.submit(RECEIVE, &[(DATA, 1, WRITE)]);
+        console.serve_all();
+        assert_eq!(console.used(TRANSMIT).0, 2);
+        assert_eq!(console.output.take().len(), 2 * RAM_SIZE as usize);
+        assert_eq!(console.used(RECEIVE), (2, 1));
+        assert_eq!(console.read(DATA), *b"C");
     }
 
     #[test]

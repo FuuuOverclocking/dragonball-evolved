@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
 use primitive::{Bdf, DevFn, FunctionPath, Gpa, GpaRange, MsiMessage};
+use serde::{Deserialize, Serialize};
 
 use crate::bar::BarIndex;
 use crate::config::{ClassCode, DeviceId};
 use crate::express::Role;
-use crate::function::Function;
-use crate::root_port::{self, RootPort};
+use crate::function::{Function, FunctionState};
+use crate::root_port::{self, RootPort, RootPortState};
 
 /// The host bridge QEMU gives its generic PCI Express machines (`docs/specs/pci-ids.rst`). Guests
 /// need no driver for it.
@@ -26,6 +27,25 @@ const HOST_BRIDGE_CLASS: ClassCode = ClassCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("no free device number on the PCI bus")]
 pub struct BusFullError;
+
+/// The state is of a bus with something else on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("PCI device {0} is not the one that was saved")]
+pub struct BusMismatchError(FunctionPath);
+
+/// What the guest has made of the registers of all functions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BusState {
+    slots: BTreeMap<DevFn, SlotState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SlotState {
+    Device(FunctionState),
+    Port(RootPortState),
+}
 
 /// What is at a device number of the root bus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +83,41 @@ impl RootBus {
         let port = RootPort::new(devfn.device(), function);
         self.slots.insert(devfn, Slot::Port(Box::new(port)));
         Ok(FunctionPath::behind_port(devfn, DevFn::from_raw(0)))
+    }
+
+    pub fn save(&self) -> BusState {
+        let slots = self.slots.iter().map(|(&devfn, slot)| {
+            let state = match slot {
+                Slot::Device(function) => SlotState::Device(function.save()),
+                Slot::Port(port) => SlotState::Port(port.save()),
+            };
+            (devfn, state)
+        });
+        BusState {
+            slots: slots.collect(),
+        }
+    }
+
+    /// Returns this bus with the registers in `saved`, which must be of one with the same functions.
+    pub fn with_saved(mut self, saved: &BusState) -> Result<Self, BusMismatchError> {
+        let mut slots = BTreeMap::new();
+        for (&devfn, state) in &saved.slots {
+            let slot = match (self.slots.remove(&devfn), state) {
+                (Some(Slot::Device(function)), SlotState::Device(state)) => {
+                    function.with_saved(state).map(Slot::Device)
+                }
+                (Some(Slot::Port(port)), SlotState::Port(state)) => port
+                    .with_saved(state)
+                    .map(|port| Slot::Port(Box::new(port))),
+                _ => None,
+            };
+            let path = FunctionPath::on_root_bus(devfn);
+            slots.insert(devfn, slot.ok_or(BusMismatchError(path))?);
+        }
+        match self.slots.keys().next() {
+            None => Ok(Self { slots }),
+            Some(&devfn) => Err(BusMismatchError(FunctionPath::on_root_bus(devfn))),
+        }
     }
 
     fn free_devfn(&self) -> Result<DevFn, BusFullError> {
@@ -345,6 +400,38 @@ mod tests {
         assert_eq!(reset(&mut bus, true), None);
         assert_eq!(reset(&mut bus, false), None);
         assert_eq!(vendor(&bus, bdf(path)), 0x1234);
+    }
+
+    #[test]
+    fn a_new_bus_with_the_same_functions_can_go_on() {
+        let new = || {
+            let mut bus = RootBus::new();
+            bus.add(function_with_bars()).unwrap();
+            let path = bus.add_behind_port(function_with_bars()).unwrap();
+            (bus, path)
+        };
+        let (mut bus, path) = new();
+        let _ = bus.write_config(port_bdf(path), BUSES, &[0, 2, 2]);
+        let _ = bus.write_config(bdf(path), COMMAND, &[COMMAND_MEMORY]);
+        // Held in reset, which has already happened.
+        let held = {
+            let mut bus = bus.clone();
+            let _ = bus.write_config(port_bdf(path), BRIDGE_CONTROL, &[1 << 6, 0]);
+            bus
+        };
+        for bus in [bus, held] {
+            assert_eq!(new().0.with_saved(&bus.save()), Ok(bus));
+        }
+
+        let saved = new().0.save();
+        let mut fewer = RootBus::new();
+        assert!(fewer.clone().with_saved(&saved).is_err());
+        fewer.add_behind_port(function_with_bars()).unwrap();
+        fewer.add(function_with_bars()).unwrap();
+        assert!(fewer.with_saved(&saved).is_err());
+        let (mut more, _) = new();
+        more.add(function_with_bars()).unwrap();
+        assert!(more.with_saved(&saved).is_err());
     }
 
     #[test]

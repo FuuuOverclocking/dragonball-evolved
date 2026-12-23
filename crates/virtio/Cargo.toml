@@ -10,6 +10,7 @@ memory.workspace = true
 pci.workspace = true
 primitive.workspace = true
 rustix.workspace = true
+serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 virtio-queue.workspace = true
 vmm-sys-util.workspace = true
