@@ -199,7 +199,24 @@ struct HeldThread(libc::pid_t);
 
 impl HeldThread {
     /// Stops the thread called `name`. Returns `None` if this environment does not permit it.
+    ///
+    /// A thread that stops while it wakes `vmm-main` keeps everybody else from doing so, because
+    /// tokio takes the first wake-up for all of them. So this lets it go on until the VMM answers.
     fn hold(vmm: &Vmm, name: &str) -> Option<Self> {
+        let sock = vmm.dir.join("api.sock");
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let held = Self::hold_anywhere(vmm, name)?;
+            if try_api(&sock, Duration::from_secs(1), "GET", "/v1/", None).is_ok() {
+                return Some(held);
+            }
+            drop(held);
+            assert!(Instant::now() < deadline, "log:\n{}", vmm.log());
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn hold_anywhere(vmm: &Vmm, name: &str) -> Option<Self> {
         let tasks = fs::read_dir(format!("/proc/{}/task", vmm.child.id())).unwrap();
         let task = tasks
             .map(|task| task.unwrap().path())
@@ -241,21 +258,31 @@ fn ptrace(request: libc::c_uint, tid: libc::pid_t) -> io::Result<()> {
 
 /// Sends one HTTP request over the API socket and returns the status code and JSON body.
 fn api(sock: &Path, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    try_api(sock, TIMEOUT, method, path, body).unwrap()
+}
+
+/// Like [`api`], but fails if nothing comes back within `timeout`.
+fn try_api(
+    sock: &Path,
+    timeout: Duration,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> io::Result<(u16, Value)> {
     let body = body.map(|body| body.to_string()).unwrap_or_default();
-    let mut stream = UnixStream::connect(sock).unwrap();
-    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(timeout))?;
     write!(
         stream,
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
-    )
-    .unwrap();
+    )?;
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream.read_to_string(&mut response)?;
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
 }
 
 fn state(sock: &Path) -> Value {
