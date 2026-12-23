@@ -3,6 +3,7 @@
  * the console how that went, and reboots.
  *
  * Empty files on the disk ask for more:
+ *   /clocks  first watches the clocks for a while, and reports how far they jumped
  *   /echo    first repeats what is typed on the console, up to a line that says "exit"
  *   /rescan  first removes the second disk and finds it again
  *   /spin    writes to the disk forever instead of rebooting
@@ -10,13 +11,16 @@
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
+#include <x86intrin.h>
 
 static char buffer[4 << 20];
 
@@ -70,6 +74,56 @@ static void verify(void) {
     printf("init: verified %d rounds\n", ROUNDS);
 }
 
+static uint64_t now(clockid_t clock) {
+    struct timespec time;
+    clock_gettime(clock, &time);
+    return time.tv_sec * 1000000000ull + time.tv_nsec;
+}
+
+/*
+ * Reads the clocks every few milliseconds, each time on the other CPU, for a few seconds of guest
+ * time. A step is what a clock moved by from one time to the next.
+ */
+static void watch_clocks(void) {
+    enum { CLOCKS = 4, WATCH_NS = 2000000000 };
+    static const char *const names[CLOCKS] = {"monotonic", "boottime", "realtime", "tsc"};
+    uint64_t first[CLOCKS], last[CLOCKS] = {0}, largest[CLOCKS] = {0};
+    char source[32] = "";
+    int backwards = 0;
+
+    mount("sysfs", "/sys", "sysfs", 0, 0);
+    printf("init: watching the clocks\n");
+    fflush(stdout);
+    for (int round = 0; round == 0 || last[0] - first[0] < WATCH_NS; round++) {
+        cpu_set_t cpu;
+        CPU_ZERO(&cpu);
+        CPU_SET(round % 2, &cpu);
+        if (sched_setaffinity(0, sizeof(cpu), &cpu) != 0)
+            printf("init: cannot move to CPU %d\n", round % 2);
+        unsigned int aux;
+        uint64_t time[CLOCKS] = {now(CLOCK_MONOTONIC), now(CLOCK_BOOTTIME), now(CLOCK_REALTIME),
+                                 __rdtscp(&aux)};
+        for (int i = 0; i < CLOCKS; i++) {
+            if (round == 0)
+                first[i] = last[i] = time[i];
+            backwards += time[i] < last[i];
+            if (time[i] > last[i] && time[i] - last[i] > largest[i])
+                largest[i] = time[i] - last[i];
+            last[i] = time[i];
+        }
+        usleep(5000);
+    }
+    /* The TSC counts cycles; all the clocks together tell how long one is. */
+    largest[3] = largest[3] / ((double)(last[3] - first[3]) / (last[0] - first[0]));
+    for (int i = 0; i < CLOCKS; i++)
+        printf("init: largest step of %s: %d ms\n", names[i], (int)(largest[i] / 1000000));
+    int fd = open("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY);
+    if (read(fd, source, sizeof(source) - 1) < 0)
+        strcpy(source, "unknown\n");
+    close(fd);
+    printf("init: clocks went backwards %d times, clock source %s", backwards, source);
+}
+
 int main(void) {
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
     int console = open("/dev/console", O_RDWR);
@@ -77,6 +131,8 @@ int main(void) {
     dup2(console, 1);
     if (access("/echo", F_OK) == 0)
         echo();
+    if (access("/clocks", F_OK) == 0)
+        watch_clocks();
     if (access("/verify", F_OK) == 0)
         verify();
     if (access("/rescan", F_OK) == 0) {

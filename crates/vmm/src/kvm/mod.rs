@@ -4,6 +4,7 @@
 //! `kvm_bindings` register structs, but must submit them through [`KvmVm`] or [`KvmVcpu`].
 
 mod capability;
+mod clock;
 #[cfg(test)]
 mod clock_tests;
 mod context;
@@ -14,6 +15,7 @@ mod kick;
 mod vcpu;
 mod vm;
 
+pub(crate) use self::clock::{FrozenClock, PausedCycles};
 pub use self::context::KvmContext;
 pub(crate) use self::error::KvmError;
 pub(crate) use self::kick::{KickSignal, VcpuKicker};

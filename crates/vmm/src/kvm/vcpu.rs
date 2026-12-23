@@ -67,6 +67,11 @@ impl KvmVcpu {
         self.id
     }
 
+    /// For ioctls that `kvm_ioctls` has no function for.
+    pub(super) fn fd(&self) -> &VcpuFd {
+        &self.fd
+    }
+
     /// Returns a pointer to `kvm_run.immediate_exit` viewed as an [`AtomicU8`].
     ///
     /// The pointer stays valid for the lifetime of this `KvmVcpu` because `VcpuFd` keeps its
@@ -172,6 +177,11 @@ impl KvmVcpu {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn set_cpuid2(&self, cpuid: &CpuId) -> Result<(), KvmError> {
         self.fd.set_cpuid2(cpuid).map_err(kvm_op(KvmOp::SetCpuid2))
+    }
+
+    #[cfg(test)]
+    pub(super) fn tsc_khz(&self) -> Result<u32, kvm_ioctls::Error> {
+        self.fd.get_tsc_khz()
     }
 
     pub(crate) fn msrs(&self, msrs: &mut Msrs) -> Result<usize, KvmError> {

@@ -41,7 +41,7 @@ impl VirtioDevice {
             path,
             transport,
             holder: Holder::Backend(backend),
-            target: RunTarget::Run,
+            target: RunTarget::default(),
             interrupts,
             memory,
             worker,
@@ -78,7 +78,7 @@ impl VirtioDevice {
     pub(crate) fn parked(&self) -> Option<ParkEpoch> {
         match self.target {
             RunTarget::Park(epoch) if self.holder.is_home() => Some(epoch),
-            RunTarget::Run | RunTarget::Park(_) | RunTarget::Exit => None,
+            RunTarget::Run(_) | RunTarget::Park(_) | RunTarget::Exit => None,
         }
     }
 
@@ -408,7 +408,7 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert_eq!(fixture.read_memory(STATUS_BYTE), 0xaa);
 
-        fixture.disk.set_target(RunTarget::Run);
+        fixture.disk.set_target(RunTarget::default());
         assert_eq!(fixture.interrupt.read().unwrap(), 1);
         assert_eq!(fixture.read_memory(STATUS_BYTE), 0);
 
@@ -433,7 +433,7 @@ mod tests {
         // A pause that is called off before the worker has answered.
         fixture.start();
         fixture.disk.set_target(RunTarget::Park(round));
-        fixture.disk.set_target(RunTarget::Run);
+        fixture.disk.set_target(RunTarget::default());
         fixture.next_report();
         fixture.submit_flush(16);
         assert_eq!(fixture.interrupt.read().unwrap(), 1);
@@ -447,7 +447,7 @@ mod tests {
         assert_eq!(fixture.disk.parked(), Some(round.next()));
 
         // A pause and a stop: the worker gets the backend back.
-        fixture.disk.set_target(RunTarget::Run);
+        fixture.disk.set_target(RunTarget::default());
         fixture.start();
         fixture.disk.set_target(RunTarget::Park(round));
         fixture.disk.set_target(RunTarget::Exit);

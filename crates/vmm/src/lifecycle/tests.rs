@@ -98,6 +98,7 @@ pub(super) enum Done {
     AwaitsPause,
     Described(VmState),
     ParkAll(ParkEpoch),
+    FreezeClock,
     RunAll,
     ExitAll,
     SlowExitCompleted,
@@ -159,6 +160,7 @@ fn apply(effect: Effect) -> Done {
             Done::Answered(Ok(()))
         }
         Effect::ParkAll(epoch) => Done::ParkAll(epoch),
+        Effect::FreezeClock => Done::FreezeClock,
         Effect::RunAll => Done::RunAll,
         Effect::ExitAll => Done::ExitAll,
         Effect::CompleteSlowExit(reply) => {
@@ -309,7 +311,10 @@ fn a_pause_completes_when_the_last_vcpu_has_parked() {
     };
     assert_eq!(*state.pending(), BTreeSet::from([vcpu(0)]));
     let (outcome, done) = feed_machine(vmm, now, parked(0, epoch));
-    assert_eq!((outcome, done), (Outcome::Continue(paused(2)), vec![]));
+    assert_eq!(
+        (outcome, done),
+        (Outcome::Continue(paused(2)), vec![Done::FreezeClock])
+    );
 
     let (resume, _answer) = request(ResumeVm);
     let (outcome, done) = feed(paused(2), now, Input::Request(resume));
@@ -397,12 +402,18 @@ fn a_pause_waits_for_a_worker_to_park_or_to_be_lost() {
     assert_eq!(vmm.vm_state(), VmState::Pausing);
 
     let (outcome, done) = feed_machine(vmm.clone(), now, lost());
-    assert_eq!((outcome, done), (Outcome::Continue(paused(1)), vec![]));
+    assert_eq!(
+        (outcome, done),
+        (Outcome::Continue(paused(1)), vec![Done::FreezeClock])
+    );
 
     let executor = worker;
     let (outcome, done) = feed_machine(vmm, now, MachineInput::Parked { executor, epoch });
     let with_worker = outcome.state();
-    assert_eq!((with_worker.vm_state(), done), (VmState::Paused, vec![]));
+    assert_eq!(
+        (with_worker.vm_state(), done),
+        (VmState::Paused, vec![Done::FreezeClock])
+    );
     let (outcome, done) = feed_machine(with_worker, now, lost());
     assert_eq!((outcome, done), (Outcome::Continue(paused(1)), vec![]));
 }

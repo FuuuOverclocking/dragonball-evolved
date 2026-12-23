@@ -50,14 +50,34 @@ pub(crate) enum Executor {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FaultFact {
     SpawnFailed(Executor),
-    VcpuBindFailed { vcpu: VcpuId },
-    VcpuRunFailed { vcpu: VcpuId, errno: i32 },
-    VcpuFailEntry { vcpu: VcpuId, reason: u64 },
-    VcpuInternalError { vcpu: VcpuId },
-    VcpuUnhandledExit { vcpu: VcpuId, reason: String },
+    VcpuBindFailed {
+        vcpu: VcpuId,
+    },
+    VcpuRunFailed {
+        vcpu: VcpuId,
+        errno: i32,
+    },
+    /// Its clock could not be stopped to park, or set to go on.
+    VcpuParkFailed {
+        vcpu: VcpuId,
+        errno: i32,
+    },
+    VcpuFailEntry {
+        vcpu: VcpuId,
+        reason: u64,
+    },
+    VcpuInternalError {
+        vcpu: VcpuId,
+    },
+    VcpuUnhandledExit {
+        vcpu: VcpuId,
+        reason: String,
+    },
     ExecutorPanicked(Executor),
     ExecutorExitedEarly(Executor),
-    StoppingTimeout { lagging: BTreeSet<Executor> },
+    StoppingTimeout {
+        lagging: BTreeSet<Executor>,
+    },
 }
 
 /// Single stop cause entering the lifecycle decision layer.

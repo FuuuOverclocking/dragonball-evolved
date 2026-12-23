@@ -251,6 +251,7 @@ struct World {
     cpus: Vec<Cpu>,
     reports: Vec<VecDeque<Report>>,
     device: Option<Device>,
+    clock_frozen: bool,
     budget: Budget,
 }
 
@@ -280,10 +281,11 @@ impl World {
         Self {
             vmm: testing::running(vcpus as u32),
             now: Instant::now(),
-            target: RunTarget::Run,
+            target: RunTarget::default(),
             cpus: vec![Cpu::InGuest; vcpus],
             reports: vec![VecDeque::new(); vcpus],
             device: None,
+            clock_frozen: false,
             budget,
         }
     }
@@ -328,7 +330,7 @@ impl World {
         }
         for cpu in 0..self.cpus.len() {
             let follows = match self.cpus[cpu] {
-                Cpu::InGuest => self.target != RunTarget::Run,
+                Cpu::InGuest => !self.target.is_run(),
                 Cpu::Parked(epoch) => self.target != RunTarget::Park(epoch),
                 Cpu::Held => self.target == RunTarget::Exit,
                 Cpu::SlowExit | Cpu::Exited => false,
@@ -460,7 +462,7 @@ impl World {
                 Some(self.report(cpu, Report::Exited { panicked: true }, Cpu::Exited))
             }
             Action::Follow { cpu } => Some(match self.target {
-                RunTarget::Run => {
+                RunTarget::Run(_) => {
                     self.cpus[cpu] = Cpu::InGuest;
                     self
                 }
@@ -578,7 +580,15 @@ impl World {
         for done in done {
             let target = match done {
                 Done::ParkAll(epoch) => RunTarget::Park(epoch),
-                Done::RunAll => RunTarget::Run,
+                Done::FreezeClock => {
+                    assert!(!self.clock_frozen, "stopped twice");
+                    self.clock_frozen = true;
+                    continue;
+                }
+                Done::RunAll => {
+                    self.clock_frozen = false;
+                    RunTarget::default()
+                }
                 Done::ExitAll => RunTarget::Exit,
                 Done::Answered(_) | Done::AwaitsPause => {
                     replies.push(done);
@@ -645,10 +655,14 @@ impl World {
 
     fn check_state(&self, before: &VmState) {
         let state = self.vmm.vm_state();
+        // The clocks of a stopping machine never matter again.
+        if state != VmState::Stopping {
+            assert_eq!(self.clock_frozen, state == VmState::Paused);
+        }
         match state {
             // C14: the vCPUs of a running VM are all told to run, and no device that works is idle.
             VmState::Running => {
-                assert_eq!(self.target, RunTarget::Run);
+                assert!(self.target.is_run());
                 if let Some(device) = &self.device {
                     let idle = matches!(device.holder, Holder::Core(()));
                     assert!(!idle || device.demand == Demand::Nothing);

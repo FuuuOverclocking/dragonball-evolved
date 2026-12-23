@@ -30,7 +30,10 @@ pub(crate) enum Effect {
     /// Have every vCPU leave the guest, and every worker give up its device, and report that they
     /// parked in this round.
     ParkAll(ParkEpoch),
-    /// Have every vCPU and every worker go on, including the ones that have parked.
+    /// Stop the clocks of the guest, now that every executor has parked.
+    FreezeClock,
+    /// Have every vCPU and every worker go on, including the ones that have parked, and the clocks
+    /// of the guest too if they were stopped.
     RunAll,
     /// Have every vCPU leave the guest and exit, and every worker finish its request and exit.
     ExitAll,

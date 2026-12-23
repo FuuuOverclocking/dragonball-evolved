@@ -9,13 +9,13 @@ use std::mem::ManuallyDrop;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use logger::info_unlimited;
+use logger::{info_unlimited, warn_unlimited};
 use memory::HostMemory;
 use primitive::{FunctionPath, VcpuId};
 use tokio::sync::mpsc;
 
 use crate::devices::Devices;
-use crate::kvm::{KickSignal, KvmVm, VcpuKicker};
+use crate::kvm::{FrozenClock, KickSignal, KvmVm, PausedCycles, VcpuKicker};
 use crate::lifecycle::{AllExited, Executor, FaultFact, MachineInput, Spawned, StopCause};
 use crate::machine::slow_exit_stats::SlowExitStats;
 use crate::machine::{Machine, dispatch};
@@ -47,7 +47,7 @@ impl VcpuHandle {
     /// Kicks the vCPU, if it has started, unless its target is to run.
     fn interrupt(&self) {
         if let Some(kicker) = &self.kicker
-            && self.writer.get() != RunTarget::Run
+            && !self.writer.get().is_run()
         {
             // False only if the thread is gone, and then there is nothing to interrupt.
             let _ = kicker.kick();
@@ -71,6 +71,9 @@ pub(crate) struct RunningMachine {
     /// What the current target led to at once, without a report.
     ready: VecDeque<MachineInput>,
     slow_exits: SlowExitStats,
+    /// `Some` while the machine is paused.
+    frozen_clock: Option<FrozenClock>,
+    paused_cycles: PausedCycles,
     devices: Devices,
     vm: KvmVm,
     host_mem: ManuallyDrop<HostMemory>,
@@ -158,6 +161,8 @@ impl RunningMachine {
             worker_reports: Some(worker_reports),
             ready: VecDeque::new(),
             slow_exits: SlowExitStats::default(),
+            frozen_clock: None,
+            paused_cycles: PausedCycles::default(),
             devices,
             vm,
             host_mem,
@@ -260,6 +265,27 @@ impl RunningMachine {
         Some(input)
     }
 
+    /// Stops the clocks of the guest. Every executor must have parked.
+    ///
+    /// If that fails, which KVM gives no reason to expect, the guest will see the pause.
+    pub(crate) fn freeze_clock(&mut self) {
+        match self.vm.freeze_clock() {
+            Ok(frozen) => self.frozen_clock = Some(frozen),
+            Err(error) => warn_unlimited!("The guest will see time jump: {error}"),
+        }
+    }
+
+    /// Has every vCPU and worker run, and the clocks of the guest go on if they were stopped.
+    pub(crate) fn run_all(&mut self) {
+        if let Some(frozen) = self.frozen_clock.take() {
+            match self.vm.thaw_clock(&frozen, self.paused_cycles) {
+                Ok(paused) => self.paused_cycles = paused,
+                Err(error) => warn_unlimited!("The guest sees time jump: {error}"),
+            }
+        }
+        self.set_target(RunTarget::Run(self.paused_cycles));
+    }
+
     /// Has every vCPU, including the ones that are still starting, and every worker follow
     /// `target`.
     pub(crate) fn set_target(&mut self, target: RunTarget) {
@@ -287,6 +313,8 @@ impl RunningMachine {
             worker_reports,
             ready: _,
             slow_exits,
+            frozen_clock: _,
+            paused_cycles: _,
             devices,
             vm,
             host_mem,
@@ -368,7 +396,7 @@ mod tests {
             machine.set_target(RunTarget::Park(first));
             all_parked(&mut machine, first).await;
 
-            machine.set_target(RunTarget::Run);
+            machine.set_target(RunTarget::default());
             let second = first.next();
             machine.set_target(RunTarget::Park(second));
             all_parked(&mut machine, second).await;

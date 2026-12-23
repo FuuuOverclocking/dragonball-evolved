@@ -233,7 +233,8 @@ impl Shell {
                 reply.send(result);
             }
             Effect::ParkAll(epoch) => self.machine().set_target(RunTarget::Park(epoch)),
-            Effect::RunAll => self.machine().set_target(RunTarget::Run),
+            Effect::FreezeClock => self.machine().freeze_clock(),
+            Effect::RunAll => self.machine().run_all(),
             Effect::ExitAll => self.machine().set_target(RunTarget::Exit),
             Effect::CompleteSlowExit(reply) => reply.send(),
             Effect::Teardown(proof) => self

@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use kvm_bindings::KVM_API_VERSION;
 #[cfg(target_arch = "x86_64")]
-use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES};
+use kvm_bindings::{CpuId, KVM_CAP_VCPU_ATTRIBUTES, KVM_MAX_CPUID_ENTRIES};
 use kvm_ioctls::Kvm;
 
 use crate::kvm::capability::REQUIRED_CAPS;
@@ -37,6 +37,13 @@ impl KvmContext {
         ensure!(
             missing.is_empty(),
             "missing required KVM capabilities: {missing:?}"
+        );
+
+        // Has the TSC offset of a vCPU, since Linux 5.16. `Cap` lacks it.
+        #[cfg(target_arch = "x86_64")]
+        ensure!(
+            fd.check_extension_raw(KVM_CAP_VCPU_ATTRIBUTES.into()) > 0,
+            "missing required KVM capability: vCPU attributes"
         );
 
         #[cfg(target_arch = "x86_64")]

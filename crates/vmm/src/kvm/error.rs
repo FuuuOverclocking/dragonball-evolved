@@ -34,6 +34,14 @@ pub(crate) enum KvmOp {
     SetUserMemoryRegion,
     /// KVM_ENABLE_CAP
     EnableCap,
+    /// KVM_GET_PIT2
+    GetPit2,
+    /// KVM_SET_PIT2
+    SetPit2,
+    /// KVM_GET_CLOCK
+    GetClock,
+    /// KVM_SET_CLOCK
+    SetClock,
     /// KVM_CREATE_VCPU
     CreateVcpu,
     /// KVM_RUN
@@ -65,6 +73,10 @@ pub(crate) enum KvmOp {
     GetMsrs,
     /// KVM_SET_MSRS
     SetMsrs,
+    /// KVM_GET_DEVICE_ATTR (TSC offset)
+    GetTscOffset,
+    /// KVM_SET_DEVICE_ATTR (TSC offset)
+    SetTscOffset,
 }
 
 pub(crate) fn kvm_op(op: KvmOp) -> impl FnOnce(kvm_ioctls::Error) -> KvmError {

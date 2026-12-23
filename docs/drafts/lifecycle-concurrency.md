@@ -2,7 +2,7 @@
 
 > 状态: 并发协议草案 (2026-12-14). vCPU 部分已实现 (2026-12-21), Worker 停靠已实现 (2026-12-22, 内存投影的撤销除外); 其状态模型, 超时与准入规则已并入 `docs/lifecycle.md` (2026-12-21), 以那里为准; 本文保留协议细节, 论证, 不变量清单, 以及尚未实现的内存部分. 输入: `docs/lifecycle.md`, `docs/drafts/lifecycle-survey.md`, `docs/drafts/memory.md`, `crates/memory`, `crates/vmm/src/kvm`.
 
-本文档只覆盖运行期各执行体之间的并发协议、内存耦合边界、核心不变量清单以及下一步 TLA+ 规约 (`QuiesceAndStop.tla`) 的建模范围. 截至 2026-12-14, D1、D2、D3(a)、D4 (细化)、D5、D6 与 `Pausing` 超时/中止规则已决, 内存侧规则 (M-a/M-b/M-c 与 fixed buffer 投影) 已定, D3(b)(c) 采用暂行方案 (时钟专题研究进行中, 见 `docs/drafts/clock-survey.md`).
+本文档只覆盖运行期各执行体之间的并发协议、内存耦合边界、核心不变量清单以及下一步 TLA+ 规约 (`QuiesceAndStop.tla`) 的建模范围. 截至 2026-12-14, D1、D2、D3(a)、D4 (细化)、D5、D6 与 `Pausing` 超时/中止规则已决, 内存侧规则 (M-a/M-b/M-c 与 fixed buffer 投影) 已定, D3(b)(c) 已实现 (见 `docs/drafts/clock-survey.md`).
 
 ---
 
@@ -265,14 +265,14 @@ loop {
    - `Resume` 中止等价于从部分停靠状态执行恢复路径: `vmm-main` 手上的 `Core` 立即借出, 仍在归还途中的到达后立即再借出; Worker 每次收到 `Core` 都扫描全部已激活队列; 第 4 条中被延迟的慢路径副作用照常生效 (见 §6 C14).
 
 **Stage 2 (时间锚点与停表)**:
-- **必做部分 (决定, D3(b)(c) 暂行方案)**: 各 vCPU 在停靠时于本地线程采集 TSC 并随 `Parked { epoch }` 上报 (不在 Stage 2 请求 vCPU 采集, 否则 `vmm-main` 会等待 vCPU, 违反 C1); Stage 1 完成后 `vmm-main` 调用 `KVM_GET_CLOCK`, 二者共同构成时间锚点; 对内核 `PIT2` 写入 `mode = 0xff` 停表; 签发不可伪造的 `AllParked` 证明后迁入 `Guest::Paused`. 用户态时钟修正 (恢复时扣除暂停时长、平移 `KVM_VCPU_TSC_OFFSET`、重设 PIT) 的细节留给 x86 时钟专题 (`docs/drafts/clock-survey.md`).
-- **完整状态提取时机 (D3(a) 决定, 2026-12-14)**: 暂停时不立即全量提取所有寄存器与设备状态, 以避免纯 `Pause -> Resume` 场景的冗余开销; 完整 `FrozenKvmState` 延迟到首次快照或移交导出时提取, 通过 typestate `Paused<Live>` -> `Paused<Frozen>` 按值转移并缓存 (`export_snapshot` 与 Handover 仅接受 `&PausedGuest<Frozen>`, 重复导出天然零 ioctl 且字节级幂等; `Resume` 按值消耗 `Paused<*>`, 缓存随之作废, 从类型上杜绝 QEMU `vcpu_dirty` 布尔标志缺陷). **LAPIC 定时器风险**: 停表只覆盖 `PIT2`, 内核 LAPIC 定时器的 `hrtimer` 在暂停期间仍按宿主机物理时间运行, 长时间暂停后可能到期并改写 `IRR`; 延迟提取会拍到到期之后的状态, 在 "冻结虚拟时间" 语义下该到期不应发生, 由时钟专题给出修正方案 (见 `docs/drafts/clock-survey.md`).
-- **PIT2 停表注记**: 已决定暂行停表 (`mode = 0xff`) + 用户态修正方案, 暂不启用 `KVM_CAP_SPLIT_IRQCHIP`; 停表本身 (`mode = 0xff` 销毁内核 PIT 定时器并排空 `kvm-pit` 线程, 避免 `Paused` 期间异步注入 IRQ 0 破坏静止前提) 由时钟专题实测确认.
+- **必做部分 (D3(b)(c), 已实现)**: 每个 vCPU 停靠时先收回自己的 TSC deadline, 再上报 `Parked { epoch }`. Stage 1 完成后, `vmm-main` 停掉 `PIT2` (`mode = 0xff`), 记下 kvmclock 与宿主 TSC, 进入 `Paused`. 都是同步 ioctl, 不等待 vCPU (C1). 见 `crates/vmm/src/kvm/clock.rs`.
+- **完整状态提取时机 (D3(a) 决定, 2026-12-14)**: 暂停时不立即全量提取所有寄存器与设备状态, 以避免纯 `Pause -> Resume` 场景的冗余开销; 完整 `FrozenKvmState` 延迟到首次快照或移交导出时提取, 通过 typestate `Paused<Live>` -> `Paused<Frozen>` 按值转移并缓存 (`export_snapshot` 与 Handover 仅接受 `&PausedGuest<Frozen>`, 重复导出天然零 ioctl 且字节级幂等; `Resume` 按值消耗 `Paused<*>`, 缓存随之作废, 从类型上杜绝 QEMU `vcpu_dirty` 布尔标志缺陷). **LAPIC 定时器**: deadline 在停靠时已收回, 提取时用收回的值; one-shot 与 periodic 定时器在暂停期间继续倒数, 提取到的剩余计数会偏小, 恢复后提前触发 (理由见 `docs/drafts/clock-survey.md` 开头的差异表).
+- **PIT2 停表注记**: 暂不启用 `KVM_CAP_SPLIT_IRQCHIP`. `mode = 0xff` 会销毁内核 PIT 定时器并排空 `kvm-pit` 线程, 避免 `Paused` 期间异步注入 IRQ 0 破坏静止前提.
 
 ### 4.2 `Paused -> Running` (`Resume`)
 
 - `Resume` 的每一步都不等待其它执行体, 因此是一次原子转移, 没有 `Busy(Resuming)` 状态. 严格按 `Pausing` 的逆序执行:
-  1. 按时间锚点执行冻结虚拟时间的用户态修正, 并恢复 PIT (细节见时钟专题), 同时恢复宿主 `chardev` 输入; 若处于 `Paused<Frozen>`, 缓存随 `Resume` 按值消耗 `Paused<*>` 而作废;
+  1. 从冻结处恢复 kvmclock 与 PIT, 并把这次暂停的 TSC 周期数计入累计值, 随 `Run` 交给每个 vCPU; 每个 vCPU 在进入 guest 之前平移自己的 TSC, 再重设 deadline. 同时恢复宿主 `chardev` 输入; 若处于 `Paused<Frozen>`, 缓存随 `Resume` 按值消耗 `Paused<*>` 而作废;
   2. 先唤醒全部设备 Worker, 通过 `Activate(core)` 按值交还 `Core`; Worker 拿到 `Core` 后**先完整扫描一遍全部已激活队列**再进入事件等待 (等价于重敲 `queue_evt`, 防止跨暂停或冷恢复丢通知并覆盖 §4.1 延迟副作用, 参见 §3.3);
   3. 最后将全部 vCPU 的 `RunTarget` 设为 `Run` 并唤醒各 vCPU 线程重新进入 `KVM_RUN`.
 
@@ -428,7 +428,7 @@ loop {
 | D1 | 不受现有 `crates/api` 约束. 内部用 `Vmm::Owned { guest: Guest::Paused }` 加 `has_ever_run` 统一表示 "已构建" 与 "冷恢复完成"; 外部 `VmState` 移去 `Built` 与常驻 `Stopped` (终结原因由退出报告承载), 定为 `Configuring`、`Importing`、`Running`、`Pausing`、`Paused`、`Resetting` (预留, 基线不出现, 不进入并发规约)、`Stopping`、`ErrorHeld`; 同时保留 `Build` (`Configuring` -> `Owned::Paused`) 与 `Start` (`Configuring` 下等价于 `Build` + `Resume`, `Owned::Paused` 下等价于 `Resume`) | 2026-12-14 |
 | D2 | 采用 Worker 线程与 `io_uring` 跨 `Pause`/`Resume` 常驻停靠、`Core` 作为权限包按值借还、仅在 `Stopping`/`Handover` 退出线程 | 2026-12-14 |
 | D3(a) | 暂停时只立即采集时间锚点 (`KVM_GET_CLOCK` + 各停靠 vCPU 本地 TSC) 并对 PIT 停表; 完整 `FrozenKvmState` 延迟到首次导出, 经 `Paused<Live>` -> `Paused<Frozen>` 提取并缓存 (`Resume` 按值消耗 `Paused<*>` 使缓存作废) | 2026-12-14 |
-| D3(b)(c) | 暂行方案: 冻结虚拟时间 + `PIT2` 停表 (`mode = 0xff`) + 用户态修正, 暂不启用 `KVM_CAP_SPLIT_IRQCHIP`; 细节另开 x86 时钟专题处理 | 2026-12-14 |
+| D3(b)(c) | 暂行方案: 冻结虚拟时间 + `PIT2` 停表 (`mode = 0xff`) + 用户态修正, 暂不启用 `KVM_CAP_SPLIT_IRQCHIP`. 原地暂停与恢复已于 2026-12-22 实现 | 2026-12-14 |
 | D4 | `ShutdownVmm` (含信号) 与 guest 致命退出在 `Busy(*)` 中抢占合流进入 `Stopping`; `PowerOffVm` 在 `Busy(*)` 中直接拒绝 (`Err(Busy)`); 暂停或复位撞上在途内存 retire 时等其自然收敛, 不强行回滚 | 2026-12-14 |
 | `Busy` 中 guest S5 / 复位 | guest 正常退出 (ACPI S5) 与 `RebootPolicy::Exit` 策略下的 guest 复位在 `Busy(*)` 中按 guest 退出统一抢占合流进入 `Stopping` | 2026-12-14 |
 | D5 | 采用 `Owner::drop` 无副作用铁律 (零刷盘、零共享硬件重置、零路径 `unlink`、零无界阻塞), 并由 `AllExited` 证明门控 `HostMemory` `munmap` (`StoppingTimeout` 时跳过 `munmap` 直接退出进程) | 2026-12-14 |
@@ -445,7 +445,7 @@ loop {
 
 ### 9.2 仍待确认
 
-1. **x86 时钟专题**: 研究进行中, 产出 `docs/drafts/clock-survey.md`, 用户直接阅读后拍板 (覆盖 D3(b)(c) 暂行方案的精确 ioctl 序列、LAPIC 定时器暂停期到期修正、PIT `mode = 0xff` 停表实测与冷恢复时钟模式统一).
+1. **x86 时钟专题**: 原地暂停与恢复已实现 (2026-12-22); 冷恢复的时钟随快照实现, 见 `docs/drafts/clock-survey.md` §5.
 
 ### 9.3 后续清理与合入项
 

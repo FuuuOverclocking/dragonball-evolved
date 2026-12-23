@@ -113,7 +113,7 @@ stateDiagram-v2
 | `console`, `logger` | 执行可能阻塞的写 | 各自的输出 |
 
 - **`vmm-main` 的主循环从不等待其他执行体或外部进程**. 其他执行体可以等待它, 所以等待关系不会成环 (C1). 主循环结束后的收尾可以等待, 但必须有时限.
-- **`vmm-main` 向 vCPU 下发目标, 而不是命令**. 每个 vCPU 有一个 `RunTarget` 槽 (`Run`, `Park(epoch)`, `Exit`), vCPU 总是按最新的值行动, 被覆盖的旧目标不需要撤销. `Exit` 是最终值, 写入后不再改变 (C2). `epoch` 标识是哪一轮暂停, 使上一轮迟到的停靠回执不会算进这一轮.
+- **`vmm-main` 向 vCPU 下发目标, 而不是命令**. 每个 vCPU 有一个 `RunTarget` 槽 (`Run(paused)`, `Park(epoch)`, `Exit`), vCPU 总是按最新的值行动, 被覆盖的旧目标不需要撤销. `Exit` 是最终值, 写入后不再改变 (C2). `epoch` 标识是哪一轮暂停, 使上一轮迟到的停靠回执不会算进这一轮. `paused` 是 guest 的 TSC 应略去的周期总数.
   - 设备 Worker 用命令队列, 因为要传递的是 `Core` 的所有权. 整机的目标相同, 由 `vmm-main` 按 `Core` 在谁手里换算成命令 (`docs/drafts/virtio.md` §2).
 - **决策与副作用分开**. 状态转移是纯函数, 产出效果列表, 由外壳依次执行. 答复请求也是一种效果, 或者由转移后的状态决定 (§3.5).
   - **准入与分发是同一张表**: `Vmm::on_request` 对 (状态, 请求) 穷举匹配, 每一格要么转移, 要么拒绝. 新增状态或请求时, 没有决定准入就无法编译.
@@ -278,7 +278,7 @@ pub struct GracefulShutdown {
 | :--- | :--- | :--- |
 | `Configuring`, `Running`, `Pausing`, `Paused`, `Stopping` | 已实现 | `lifecycle/` |
 | 暂停的静止条件 | vCPU 与 Worker 已实现; 内存 retire 还没有使用者, 尚未接入 | `lifecycle/pausing.rs`, `devices/custody.rs` |
-| 暂停的时间锚点与停表 | 未实现: PIT 与时钟在暂停期间继续走, 恢复后 guest 预计会看到时间跳变 (未实测). 归时钟专题, 做快照前必须解决 | - |
+| 暂停的时间锚点与停表 | 已实现: guest 的 TSC, kvmclock 与 deadline 定时器看不到暂停的时间, `CLOCK_REALTIME` 因此落后宿主一个暂停时长 | `kvm/clock.rs`, `machine/run.rs` |
 | `PauseVm` 的超时, 中止与抢占 | 已实现 | `pause_waiters.rs`, `lifecycle/vmm.rs` |
 | `StartVm`, `PauseVm`, `ResumeVm`, `PowerOffVm`, `ShutdownVmm` | 已实现 | `lifecycle/vmm.rs` `Vmm::on_request` |
 | `BuildVm` (构建但不运行), `HandoverState` | 有 API, 目前答复 `unsupported` | - |
@@ -294,6 +294,5 @@ pub struct GracefulShutdown {
 | 工作 | 时机 | 见 |
 | :--- | :--- | :--- |
 | 实现中加入内存 retire 与 `Revoke` 命令 (规约已包含) | 第一次需要时 | `docs/specs/lifecycle/README.md` §7 |
-| 时间锚点, 停表与恢复时的时钟修正 | 快照之前 | `docs/drafts/clock-survey.md` |
 | 统计慢路径退出次数与 `vmm-main` 单次处理的最长耗时 | virtio-pci 之前 | `docs/drafts/slow-exit.md` §6 |
 | 后台任务的执行方式 | 第一次需要时 | `docs/drafts/threading.md` §5 |

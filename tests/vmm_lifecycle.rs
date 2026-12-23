@@ -412,6 +412,47 @@ fn a_busy_disk_stands_still_while_the_vm_is_paused() {
     assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
 }
 
+/// The guest reads its clocks all the time, so how far they get from one time to the next shows how
+/// much of a pause it can see.
+#[test]
+fn a_pause_takes_no_time_for_the_guest() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    const PAUSE: Duration = Duration::from_secs(1);
+    let test = "a_pause_takes_no_time_for_the_guest";
+    let mut vmm = spawn_with_root_disk(test, &kernel, b"", &["clocks"]);
+    vmm.wait_for_console("init: watching the clocks");
+    let sock = vmm.dir.join("api.sock");
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(api(&sock, "POST", "/v1/pause-vm", None).0, 200);
+        thread::sleep(PAUSE);
+        assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+        // The next pause may begin before every vCPU has noticed that the last one is over.
+        for _ in 0..20 {
+            assert_eq!(api(&sock, "POST", "/v1/pause-vm", None).0, 200);
+            assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+        }
+    }
+    let status = vmm.wait();
+    let console = vmm.console();
+    assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+    println!("{console}");
+    for clock in ["monotonic", "boottime", "realtime", "tsc"] {
+        let step = console
+            .split_once(&format!("init: largest step of {clock}: "))
+            .and_then(|(_, rest)| rest.split_once(" ms"))
+            .unwrap_or_else(|| panic!("no step of {clock}:\n{console}"));
+        let step: u64 = step.0.parse().unwrap();
+        assert!(step < PAUSE.as_millis() as u64 / 2, "{clock}:\n{console}");
+    }
+    assert!(
+        console.contains("clocks went backwards 0 times, clock source tsc"),
+        "{console}"
+    );
+}
+
 #[test]
 fn a_disk_works_through_many_pauses() {
     let Some(kernel) = guest_kernel() else {

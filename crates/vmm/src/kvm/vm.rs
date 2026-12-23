@@ -5,8 +5,9 @@ use std::ptr::NonNull;
 use kvm_bindings::{
     KVM_CAP_DISABLE_QUIRKS2, KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_IRQCHIP_IOAPIC,
     KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
-    KVM_PIT_SPEAKER_DUMMY, KVM_X86_QUIRK_SLOT_ZAP_ALL, KvmIrqRouting, kvm_enable_cap,
-    kvm_irq_routing_entry, kvm_pit_config, kvm_userspace_memory_region,
+    KVM_PIT_SPEAKER_DUMMY, KVM_X86_QUIRK_SLOT_ZAP_ALL, KvmIrqRouting, kvm_clock_data,
+    kvm_enable_cap, kvm_irq_routing_entry, kvm_pit_config, kvm_pit_state2,
+    kvm_userspace_memory_region,
 };
 use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
 use primitive::{Gpa, GpaRange, Gsi, MemslotId, MsiMessage, VcpuId};
@@ -153,6 +154,22 @@ impl KvmVm<IrqchipReady> {
             .create_vcpu(u64::from(id.raw()))
             .map_err(kvm_op(KvmOp::CreateVcpu))?;
         Ok(KvmVcpu::new(id, fd))
+    }
+
+    pub(super) fn pit(&self) -> Result<kvm_pit_state2, KvmError> {
+        self.fd.get_pit2().map_err(kvm_op(KvmOp::GetPit2))
+    }
+
+    pub(super) fn set_pit(&self, pit: &kvm_pit_state2) -> Result<(), KvmError> {
+        self.fd.set_pit2(pit).map_err(kvm_op(KvmOp::SetPit2))
+    }
+
+    pub(super) fn clock(&self) -> Result<kvm_clock_data, KvmError> {
+        self.fd.get_clock().map_err(kvm_op(KvmOp::GetClock))
+    }
+
+    pub(super) fn set_clock(&self, clock: &kvm_clock_data) -> Result<(), KvmError> {
+        self.fd.set_clock(clock).map_err(kvm_op(KvmOp::SetClock))
     }
 
     /// Registers an `eventfd` to inject interrupts on `gsi` via the in-kernel IRQCHIP.

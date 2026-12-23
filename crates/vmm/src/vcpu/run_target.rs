@@ -5,6 +5,8 @@
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use crate::kvm::PausedCycles;
+
 /// Identifies one round of parking the vCPUs.
 ///
 /// A vCPU may report that it parked just as the round is called off. Without the epoch, the next
@@ -22,13 +24,25 @@ impl ParkEpoch {
 /// Desired execution state published by `vmm-main` for one vCPU thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunTarget {
-    /// Continue running `KVM_RUN`.
-    Run,
+    /// Continue running `KVM_RUN`, with a TSC that leaves out these cycles.
+    Run(PausedCycles),
     /// Finish the current instruction, report `Parked` with this epoch, and stay out of the guest
     /// until the target changes.
     Park(ParkEpoch),
     /// Absorbing terminal target: leave the vCPU loop without re-entering guest mode.
     Exit,
+}
+
+impl RunTarget {
+    pub(crate) fn is_run(self) -> bool {
+        matches!(self, Self::Run(_))
+    }
+}
+
+impl Default for RunTarget {
+    fn default() -> Self {
+        Self::Run(PausedCycles::default())
+    }
 }
 
 struct Slot {
@@ -60,10 +74,11 @@ pub(crate) struct RunTargetReader {
     slot: Arc<Slot>,
 }
 
-/// Creates a paired `(writer, reader)` [`RunTarget`] slot initialized to [`RunTarget::Run`].
+/// Creates a paired `(writer, reader)` [`RunTarget`] slot initialized to a [`RunTarget::Run`]
+/// that nothing has paused yet.
 pub(crate) fn run_target_slot() -> (RunTargetWriter, RunTargetReader) {
     let slot = Arc::new(Slot {
-        target: Mutex::new(RunTarget::Run),
+        target: Mutex::new(RunTarget::default()),
         changed: Condvar::new(),
     });
     (
@@ -121,14 +136,14 @@ mod tests {
     fn the_latest_target_wins_until_exit_which_is_final() {
         let (writer, reader) = run_target_slot();
         let park = RunTarget::Park(ParkEpoch::default());
-        assert_eq!(reader.get(), RunTarget::Run);
+        assert_eq!(reader.get(), RunTarget::default());
 
-        for target in [park, RunTarget::Run, park, RunTarget::Exit] {
+        for target in [park, RunTarget::default(), park, RunTarget::Exit] {
             writer.set(target);
             assert_eq!(writer.get(), target);
             assert_eq!(reader.get(), target);
         }
-        for late in [RunTarget::Run, park, RunTarget::Exit] {
+        for late in [RunTarget::default(), park, RunTarget::Exit] {
             writer.set(late);
             assert_eq!(reader.get(), RunTarget::Exit);
         }
@@ -154,7 +169,7 @@ mod tests {
             assert!(woke.recv_timeout(Duration::from_millis(50)).is_err());
             writer.set(second);
             assert_eq!(woke.recv_timeout(Duration::from_secs(5)), Ok(second));
-            writer.set(RunTarget::Run);
+            writer.set(RunTarget::default());
             assert!(woke.recv_timeout(Duration::from_millis(50)).is_err());
             writer.set(RunTarget::Exit);
             assert_eq!(

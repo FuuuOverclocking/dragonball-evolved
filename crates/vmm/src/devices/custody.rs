@@ -86,7 +86,7 @@ pub(crate) fn next_move<B, C>(
         (Holder::Core(_), _, Demand::Reset) => Some(Move::TakeApart),
         (Holder::Lent, _, Demand::Reset) => Some(Move::Recall),
 
-        (Holder::Core(_), RunTarget::Run, Demand::Service) => Some(Move::Lend),
+        (Holder::Core(_), RunTarget::Run(_), Demand::Service) => Some(Move::Lend),
         (Holder::Lent, RunTarget::Park(_), Demand::Nothing | Demand::Service) => Some(Move::Recall),
 
         (

@@ -10,7 +10,7 @@ use primitive::VcpuId;
 use tokio::sync::mpsc;
 
 use crate::duration_tally::DurationTally;
-use crate::kvm::{KickSignal, KvmVcpu, VcpuExit};
+use crate::kvm::{KickSignal, KvmError, KvmVcpu, PausedCycles, VcpuExit};
 use crate::lifecycle::{FaultFact, GuestExitEvent, StopCause};
 use crate::vcpu::run_target::{RunTarget, RunTargetReader};
 use crate::vcpu::{SlowAccess, SlowExit, VcpuReport};
@@ -118,20 +118,37 @@ fn fill_read_reply(data: &mut [u8], reply: Result<Vec<u8>, oneshot::RecvError>) 
 ///
 /// KVM interrupts a vCPU only after completing its current instruction, so a vCPU that gets here
 /// has no slow-path access in flight.
+///
+/// `left_out` is what the TSC of the vCPU leaves out.
 fn follow_target(
-    vcpu: VcpuId,
+    vcpu: &KvmVcpu,
+    left_out: &mut PausedCycles,
     target: &RunTargetReader,
     reports: &mpsc::Sender<VcpuReport>,
-) -> ControlFlow<()> {
+) -> Result<ControlFlow<()>, KvmError> {
+    let mut deadline = None;
     let mut current = target.get();
     loop {
         current = match current {
-            RunTarget::Run => return ControlFlow::Continue(()),
-            RunTarget::Exit => return ControlFlow::Break(()),
+            RunTarget::Run(paused) => {
+                vcpu.leave_out_cycles(*left_out, paused)?;
+                *left_out = paused;
+                if let Some(deadline) = deadline {
+                    vcpu.restore_tsc_deadline(deadline)?;
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            RunTarget::Exit => return Ok(ControlFlow::Break(())),
             RunTarget::Park(epoch) => {
-                let parked = VcpuReport::Parked { vcpu, epoch };
+                if deadline.is_none() {
+                    deadline = Some(vcpu.take_tsc_deadline()?);
+                }
+                let parked = VcpuReport::Parked {
+                    vcpu: vcpu.id(),
+                    epoch,
+                };
                 if reports.blocking_send(parked).is_err() {
-                    return ControlFlow::Break(());
+                    return Ok(ControlFlow::Break(()));
                 }
                 target.wait_for_change(current)
             }
@@ -169,6 +186,7 @@ fn run_vcpu_thread(
     }
 
     let waits = &mut exited_guard.slow_exit_waits;
+    let mut left_out = PausedCycles::default();
     loop {
         let cause = match bound.run() {
             Ok(VcpuExit::IoIn { port, data }) => {
@@ -213,10 +231,16 @@ fn run_vcpu_thread(
                 }
                 continue;
             }
-            Ok(VcpuExit::Interrupted) => match follow_target(id, &target, &reports) {
-                ControlFlow::Continue(()) => continue,
-                ControlFlow::Break(()) => return,
-            },
+            Ok(VcpuExit::Interrupted) => {
+                match follow_target(bound.vcpu(), &mut left_out, &target, &reports) {
+                    Ok(ControlFlow::Continue(())) => continue,
+                    Ok(ControlFlow::Break(())) => return,
+                    Err(err) => StopCause::Fault(FaultFact::VcpuParkFailed {
+                        vcpu: id,
+                        errno: err.source.errno(),
+                    }),
+                }
+            }
             Ok(VcpuExit::Again) => continue,
             Ok(other) => stop_cause(id, &other)
                 .expect("slow-path, Interrupted, and Again exits are handled in earlier arms"),
@@ -418,7 +442,7 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert!(rx.try_recv().is_err());
 
-        writer.set(RunTarget::Run);
+        writer.set(RunTarget::default());
         let slow = recv_slow(&mut rx);
         let third = second.next();
         writer.set(RunTarget::Park(third));

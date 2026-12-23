@@ -7,6 +7,20 @@
 
 ---
 
+## 实现与本文的差异 (2026-12-22)
+
+原地暂停与恢复已实现 (`crates/vmm/src/kvm/clock.rs`), 语义是本文推荐的冻结虚拟时间. 实测 guest 每 5 ms 读一次时钟: 暂停 1 s, 原来各时钟都跳 1004 ms, 现在最大一步是 5 ms. 实现比 §0.1 的方案简单, 不同之处如下:
+
+| 本文 | 实现 | 原因 |
+| :--- | :--- | :--- |
+| 恢复时先让全部 vCPU 平移 TSC, 再 `KVM_SET_CLOCK` | `vmm-main` 先 `KVM_SET_CLOCK`, 再放行; 每个 vCPU 在进入 guest 之前平移自己的 TSC | `vmm-main` 不能等待 vCPU (C1). 代价是 vCPU 陆续恢复的瞬间, KVM 会短暂退出 master clock, 最后一个 vCPU 平移后自动恢复, kvmclock 的值不受影响 |
+| 平移量取 vCPU 0 的 guest TSC 之差 | 取 `vmm-main` 读到的宿主 TSC 之差, 并累计各次暂停 | 同样是为了不等待 vCPU. 前提是没有 TSC scaling, 即从不调用 `KVM_SET_TSC_KHZ`. 用累计值, 是因为 vCPU 可能没来得及响应一次恢复就又被要求停靠 |
+| 停靠时用 `KVM_SET_LAPIC` 停掉 one-shot 与 periodic 定时器 | 不停, 只处理 TSC deadline | `KVM_SET_LAPIC` 写回整个 LAPIC. vCPU 停靠时 Worker 可能还在发中断, 读出与写回之间到达的中断会丢失. 不停的后果只是定时器最多提前一个暂停时长触发, 而 Linux 只有在被要求不用 deadline 时才用这两种模式 |
+| 恢复时调用 `KVM_KVMCLOCK_CTRL` | 不调用 | 它用来告诉 guest 时间跳过了一段, 冻结之后没有跳变. 做 `AdvanceRealtime` 时需要 |
+| PIT 为 `mode = 0` 时按特征判断是否恢复 (C-D3 (a)) | 停表前在走就原样恢复 | 我们的 FADT 声明了 `HW_REDUCED_ACPI`, Linux 不碰 PIT; 其他 guest 最多多收一次 IRQ 0 |
+
+C-D1 按 (b) 实现, 但只针对 TSC deadline; C-D2 按 (a); C-D4 属于冷恢复, 尚未实现.
+
 ## 0. 摘要
 
 ### 0.1 推荐方案总览

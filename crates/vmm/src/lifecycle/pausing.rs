@@ -62,7 +62,7 @@ impl Pausing {
 
     fn converge(self) -> Step {
         if self.pending.is_empty() {
-            Step::to(Vmm::Paused(Paused(self.live)))
+            Step::to(Vmm::Paused(Paused(self.live))).then(Effect::FreezeClock)
         } else {
             Step::to(Vmm::Pausing(self))
         }

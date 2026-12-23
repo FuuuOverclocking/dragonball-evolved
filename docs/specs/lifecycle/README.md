@@ -9,7 +9,7 @@
 
 ## 2. 模型与实现的对应关系
 
-除 Stage 2 的时间锚点与 PIT 停表外, vCPU 与等待者的动作都已有对应代码 (2026-12-21). Worker 的动作见本节末尾.
+vCPU 与等待者的动作都已有对应代码 (2026-12-22). Worker 的动作见本节末尾.
 
 规约证明的是协议, 不是代码. `lifecycle/exhaustive_tests.rs` 用真实的决策层代码与 `devices/custody.rs` 配上与本规约相同的 vCPU 与 Worker 模型 (不含分段 I/O, 信号投递, 请求与门铃), 跑遍有限次请求的全部顺序: 2 个 vCPU 无设备, 以及 1 个 vCPU 加 1 个设备. 逐步检查 C1、C2、C4、C7、C8、C10、C13、C14、C15、C17, 以及 C9 中 "每个请求要么立即答复一次, 要么开始等待进行中的暂停". C9 的其余部分 (等待者恰好被答复一次) 与 C11 归外壳的 `pause_waiters.rs`, 由它自己的测试检查.
 
@@ -57,7 +57,7 @@
 | `RecvStop(v)` | guest 退出事实: 抢占或合并 | `machine/run.rs` `on_report` `Stop` -> `MachineInput::Stop` -> `Vmm::stop` |
 | `RecvExited(v)` | 回收线程; `Stopping` 中最后一个时签发 `AllExited`, munmap 后退出 | `machine/run.rs` `on_report` `Exited` -> `Stopping::exited` -> `Effect::Teardown` |
 | `StopWith(cause)` (辅助) | 合并事实; 从 `Running`/`Pausing`/`Paused` 抢占: 全部槽写 `Exit`、kick、剩余等待者回 `InterruptedByShutdown` | `Live::stop` -> `Stopping::enter` (`Effect::ExitAll`), 等待者由 `PauseWaiters::settle` 答复, VMM 直接退出时由 `vmm_main::wind_down` 答复; 已在停机则 `Stopping::stop` |
-| `Stage2` | Stage 1 完成后原子地采集时间锚点、PIT 停表, 进入 `Paused`, 剩余等待者回 `Ok` | `Pausing::parked` 收到最后一个回执时 (与 `RecvParked` 合成一步); 时间锚点与 PIT 停表未实现, 归时钟专题 |
+| `Stage2` | Stage 1 完成后原子地采集时间锚点、PIT 停表, 进入 `Paused`, 剩余等待者回 `Ok` | `Pausing::parked` 收到最后一个回执时 (与 `RecvParked` 合成一步), 效果 `FreezeClock` |
 | `WaiterTimeout(w)` | 某等待者到期: 只回复它 `PauseTimedOut` | `vmm_main::drive` 等到 `PauseWaiters::deadline` -> `Shell::observe` -> `PauseWaiters::settle`, 不经过决策层 |
 | `StoppingTimeout` | 停机超时: 记 `StoppingTimeout`, 不 munmap, 退出 | `Input::Deadline` -> `Stopping::on_deadline` -> `Stopping::time_out` -> `Effect::Teardown(None)` |
 | `Rest` | `Paused` 或已退出时的空转 (避免把合法静止报成死锁) | - |
@@ -233,9 +233,9 @@ Worker 与内存部分 (2026-12-22):
 
 ## 6. 疑点 (LC 中有歧义或需要补充的地方)
 
-规约在每处都取最保守的读法, 并在此列出. 以下描述的是 2026-12-19 之前的 LC 文本; 8 处均已按规约的读法确定并改入 LC (2026-12-19, 编号 S1-S8 对应下面第 1-8 条). 其中第 2 条定为: `Paused` 中的 `PauseVm` 与 `Running` 中的 `ResumeVm` 回 `Ok`; 二者在 `Stopping` 中回 `ShuttingDown`, 在 `Configuring` 中回 `InvalidState`. 第 1 条的采集细节仍归时钟专题, 第 7 条由实现负责.
+规约在每处都取最保守的读法, 并在此列出. 以下描述的是 2026-12-19 之前的 LC 文本; 8 处均已按规约的读法确定并改入 LC (2026-12-19, 编号 S1-S8 对应下面第 1-8 条). 其中第 2 条定为: `Paused` 中的 `PauseVm` 与 `Running` 中的 `ResumeVm` 回 `Ok`; 二者在 `Stopping` 中回 `ShuttingDown`, 在 `Configuring` 中回 `InvalidState`. 第 7 条由实现负责.
 
-1. **Stage 2 的 TSC 采集由谁执行 (LC §4.1)**: 原文说 "各已停靠 vCPU 在本地线程采集 TSC". 若在 Stage 2 时才让 vCPU 采集, `vmm-main` 就要等 vCPU 回应, 既不是原子步, 也在等待图中引入了 `vmm-main -> vcpu` 的边 (违反 C1). 规约按 "vCPU 在停靠时采集并随 `Parked(epoch)` 一并上报" 处理, 使 Stage 2 保持原子且不等待. 最终方案待时钟专题决定.
+1. **Stage 2 的 TSC 采集由谁执行 (LC §4.1)**: 原文说 "各已停靠 vCPU 在本地线程采集 TSC". 若在 Stage 2 时才让 vCPU 采集, `vmm-main` 就要等 vCPU 回应, 既不是原子步, 也在等待图中引入了 `vmm-main -> vcpu` 的边 (违反 C1). 规约按 "vCPU 在停靠时采集并随 `Parked(epoch)` 一并上报" 处理, 使 Stage 2 保持原子且不等待. 实现更简单: vCPU 停靠时只收回自己的 deadline, 不上报 TSC; 时间锚点由 `vmm-main` 用宿主 TSC 记录.
 2. **不匹配状态下的请求怎么回复**: LC 没有说明 `Paused` 中收到 `Pause`、`Running` 中收到 `Resume`、`Stopping` 中收到 `Pause`/`Resume` 时如何回复. 规约一律立即回复且不改变任何状态 (`Paused` 中的 `Pause` 回 `Ok`, 其余拒绝或空操作). 性质只依赖 "恰好回复一次且不改状态", 具体错误种类需在 API 层确定.
 3. **`Busy(Resuming)` 是否存在**: LC §7.1 列出该状态, §4.3 也说 `PowerOffVm` 在 `Busy(Resuming)` 中被拒绝; 但 §4.2 的恢复步骤全部是非阻塞写 (写槽、唤醒、按值发送 `Core`), 没有任何需要等待的完成条件. 第 1 步把 `Resume` 建模为一个原子动作, 因此 `Busy` 只有 `Pausing`. 第 2 步加入 Worker 后, 除非 `Resume` 需要等 Worker 确认, 否则仍不需要 `Resuming`.
 4. **抢占时对 `SlowExitPending` vCPU 的 "中断结果" 应答 (LC §4.3 第 3 条)**: 规约不做特殊应答, `vmm-main` 在 `Stopping` 中照常服务慢路径 (含同一指令剩余的分段), 直到 vCPU 在 `EINTR` 读到 `Exit`. 这与当前代码一致, 且已能收敛 (`LivenessNoStopTimer.cfg`). 若实现确实要用特殊应答提前中断, 需要说明半条指令被丢弃在停机时可以接受.
@@ -256,4 +256,3 @@ Worker 与内存部分 (2026-12-22):
 ## 7. 尚未实现的部分
 
 - **内存 retire**: 基线没有使用者. 加入时需要 `Revoke` 命令 (空闲的 Worker 也要响应), `Pausing` 等待在途的 retire, 并由 `vmm-main` 定时查看宽限期是否结束, 因为 Worker 不会通知它.
-- **Stage 2** 的时间锚点与 PIT 停表归时钟专题.
