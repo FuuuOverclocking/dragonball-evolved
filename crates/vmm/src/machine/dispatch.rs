@@ -3,6 +3,7 @@
 use primitive::PioPort;
 
 use crate::devices::i8042::{self, I8042_COMMAND_PORT, I8042_DATA_PORT};
+use crate::devices::power::{self, SLEEP_CONTROL_PORT, SLEEP_STATUS_PORT};
 use crate::devices::{Devices, serial};
 use crate::kvm::KvmVm;
 use crate::lifecycle::{GuestExitEvent, StopCause};
@@ -14,6 +15,7 @@ use crate::vcpu::SlowAccess;
 pub(crate) enum PioRoute {
     Com1(u8),
     I8042,
+    Sleep,
     Unclaimed,
 }
 
@@ -23,6 +25,8 @@ pub(crate) const fn route_pio(port: PioPort) -> PioRoute {
         PioRoute::Com1(offset)
     } else if port.raw() == I8042_DATA_PORT.raw() || port.raw() == I8042_COMMAND_PORT.raw() {
         PioRoute::I8042
+    } else if port.raw() == SLEEP_CONTROL_PORT.raw() || port.raw() == SLEEP_STATUS_PORT.raw() {
+        PioRoute::Sleep
     } else {
         PioRoute::Unclaimed
     }
@@ -33,6 +37,7 @@ impl PioRoute {
         match self {
             Self::Com1(_) => SlowExitClass::Com1,
             Self::I8042 => SlowExitClass::I8042,
+            Self::Sleep => SlowExitClass::Sleep,
             Self::Unclaimed => SlowExitClass::UnclaimedPio,
         }
     }
@@ -73,6 +78,11 @@ pub(crate) fn handle_slow_access(
                         stop = Some(StopCause::Guest(GuestExitEvent::Reset));
                     }
                 }
+                PioRoute::Sleep => {
+                    if data.iter().any(|&b| power::write(*port, b).is_some()) {
+                        stop = Some(StopCause::Guest(GuestExitEvent::Poweroff));
+                    }
+                }
                 PioRoute::Unclaimed => {}
             }
             SlowOutcome {
@@ -89,6 +99,7 @@ pub(crate) fn handle_slow_access(
                     None => vec![0xff; *len],
                 },
                 PioRoute::I8042 => vec![i8042::read(*port); *len],
+                PioRoute::Sleep => vec![power::read(*port); *len],
                 PioRoute::Unclaimed => vec![0xff; *len],
             };
             SlowOutcome {
@@ -175,6 +186,26 @@ mod tests {
         assert_eq!(route_pio(PioPort::new(0x3f8)), PioRoute::Com1(0));
         assert_eq!(route_pio(PioPort::new(0x3ff)), PioRoute::Com1(7));
         assert_eq!(route_pio(PioPort::new(0x400)), PioRoute::Unclaimed);
+        assert_eq!(route_pio(PioPort::new(0x5ff)), PioRoute::Unclaimed);
+        assert_eq!(route_pio(PioPort::new(0x600)), PioRoute::Sleep);
+        assert_eq!(route_pio(PioPort::new(0x601)), PioRoute::Sleep);
+        assert_eq!(route_pio(PioPort::new(0x602)), PioRoute::Unclaimed);
+    }
+
+    #[test]
+    fn entering_s5_powers_the_guest_off() {
+        let (mut devices, vm, _console) = test_devices();
+        let mut write = |value| {
+            let access = SlowAccess::PioWrite {
+                port: PioPort::new(0x600),
+                data: vec![value],
+            };
+            handle_slow_access(&mut devices, &vm, &access)
+        };
+        assert_eq!(write(5 << 2).stop, None);
+        let off = write(5 << 2 | 1 << 5);
+        let cause = StopCause::Guest(GuestExitEvent::Poweroff);
+        assert_eq!((off.class, off.stop), (SlowExitClass::Sleep, Some(cause)));
     }
 
     #[test]

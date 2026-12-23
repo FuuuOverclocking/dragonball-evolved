@@ -243,6 +243,16 @@ impl Shell {
                     .map_err(|error| ApiError::new(ApiErrorKind::InvalidArgument, error));
                 reply.send(result);
             }
+            Effect::PressPowerButton(reply) => {
+                let result = self.machine().press_power_button();
+                if result.is_ok() {
+                    info_unlimited!("The power button was pressed");
+                }
+                reply.send(result.map_err(|error| {
+                    let message = format_args!("press the power button: {error}");
+                    ApiError::new(ApiErrorKind::Internal, message)
+                }));
+            }
             Effect::ParkAll(epoch) => self.machine().set_target(RunTarget::Park(epoch)),
             Effect::FreezeClock => self.machine().freeze_clock(),
             Effect::RunAll => self.machine().run_all(),

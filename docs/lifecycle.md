@@ -189,10 +189,11 @@ guest 可能永远不响应, 不阻塞 `Pause`/快照等. 例如: `PressPowerBut
 | `PauseVm` | 已经是 `Paused`; 不能提前答复, 因为 `Pausing` 还可能被中止或抢占 |
 | `SaveSnapshot` | 快照已经完整落盘, VM 又是 `Paused` |
 | `RestoreVm` | 已经是 `Paused`, 若要求了 `resume` 则是 `Running` |
+| `PressPowerButton` | 电源键中断已经发给 guest. guest 是否响应, 何时关机都不保证, 以进程退出为准; 还没启动完的 guest 可能收不到, 调用方可重试 |
 | `PowerOffVm`, `ShutdownVmm` | 已经是 `Stopping` (没有机器时 VMM 直接退出); 停机是否完成以进程退出为准, 有无故障看退出码 |
 
 - **重复请求可以安全重试**: `Paused` 时的 `PauseVm` 与 `Running` 时的 `ResumeVm` 立即成功.
-- **不适用的请求立即失败**: 对 `PauseVm`, `ResumeVm`, `PowerOffVm`, 还没有机器时答复 `invalid_state`, 停机期间答复 `shutting_down`, 都不改变状态.
+- **不适用的请求立即失败**: `PressPowerButton` 只在 `Running` 时接受, 因为停着的 guest 无法响应; 其余状态答复 `invalid_state` (`Importing` 为 `busy`, 停机期间为 `shutting_down`). 对 `PauseVm`, `ResumeVm`, `PowerOffVm`, 还没有机器时答复 `invalid_state`, 停机期间答复 `shutting_down`, 都不改变状态.
 - **等待者不属于状态**: 等待答复的请求不影响状态转移, 该答复什么由转移后的状态决定, 所以由外壳保管.
 - **自带结果的操作由后台任务的结果答复**: `SaveSnapshot` 与 `RestoreVm` 的成败从状态看不出来. 外壳把请求与任务放在一起, 任务结束时, 二者作为同一个输入送回决策层, 由它答复并转移状态. 停机抢占时, 外壳取消任务并答复 `shutting_down`. 同一时刻最多一个这样的任务, 因为只有没有任务的状态才接受新的.
 - 若以后 VMM 在 `PowerOffVm` 之后继续存活, `PowerOffVm` 应改为等停机完成再答复.
@@ -280,7 +281,7 @@ pub struct GracefulShutdown {
 
 ## 5. 实现状态
 
-截至 2026-12-22, 路径相对 `crates/vmm/src/`:
+截至 2026-12-23, 路径相对 `crates/vmm/src/`:
 
 | 部分 | 状态 | 位置 |
 | :--- | :--- | :--- |
@@ -290,11 +291,13 @@ pub struct GracefulShutdown {
 | 暂停的时间锚点与停表 | 已实现: guest 的 TSC, kvmclock 与 deadline 定时器看不到暂停的时间, `CLOCK_REALTIME` 因此落后宿主一个暂停时长 | `kvm/clock.rs`, `machine/run.rs` |
 | `PauseVm` 的超时, 中止与抢占 | 已实现 | `pause_waiters.rs`, `lifecycle/vmm.rs` |
 | `BuildVm`, `StartVm`, `PauseVm`, `ResumeVm`, `PowerOffVm`, `ShutdownVmm` | 已实现 | `lifecycle/vmm.rs` `Vmm::on_request` |
+| `PressPowerButton` | 已实现: 一个边沿中断, 由 ACPI-GED 转成对电源键设备的通知, 没有需要保存的设备状态 | `devices/power.rs`, `arch/x86_64/acpi.rs` |
+| guest 关机后退出 (S5) | 已实现: ACPI 睡眠控制寄存器 (PIO `0x600`) | `devices/power.rs`, `machine/dispatch.rs` |
 | `HandoverState` | 有 API, 目前答复 `unsupported` | - |
 | `ExitFacts`, `AllExited`, 停机超时 | 已实现, 执行体是 vCPU 与设备 Worker; Worker 退出前刷盘, 后端在 `vmm-main` 手里时也交给它刷 | `lifecycle/{facts,stopping}.rs` |
 | 设备故障隔离 | 已实现: Worker 在停机之前 panic 只损失该设备, 暂停也照常完成; 线程创建失败则启动失败 | `lifecycle/vmm.rs`, `devices/virtio.rs` |
 | guest 复位后退出 | 已实现; 还没有 `RebootPolicy` 配置项 | `lifecycle/facts.rs` |
-| `ErrorHeld`, `PressPowerButton`, `ResetVm`, `ShutdownWithStrategy` | 未实现 | - |
+| `ErrorHeld`, `ResetVm`, `ShutdownWithStrategy` | 未实现 | - |
 
 代码中每个状态是一个类型, 转移按值消耗旧状态, 统一返回 `Step` (效果与后继状态). 代码没有 `Owned` 与 `Guest` 这两层嵌套: `Running`, `Pausing`, `Paused`, `Saving` 直接是 `Vmm` 的变体, 共有的数据放在 `Live` 中. 嵌套在本文中表达的约束 (只有持有机器时才有运行状态) 仍然成立, 因为只有这几个状态类型持有 `Live`.
 

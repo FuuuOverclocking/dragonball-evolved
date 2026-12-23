@@ -259,6 +259,7 @@ impl Vmm {
                 | VmmOp::PauseVm(..)
                 | VmmOp::ResumeVm(..)
                 | VmmOp::SaveSnapshot(..)
+                | VmmOp::PressPowerButton(..)
                 | VmmOp::PowerOffVm(..)),
             ) => vmm.reject(
                 request,
@@ -311,6 +312,18 @@ impl Vmm {
                 ApiErrorKind::Busy,
                 "the VM is being saved; wait until that is done, or shut down the VMM",
             ),
+
+            (vmm @ Self::Running(_), VmmOp::PressPowerButton(_, reply)) => {
+                Step::to(vmm).then(Effect::PressPowerButton(reply))
+            }
+            (
+                vmm @ (Self::Configuring(_)
+                | Self::Pausing(_)
+                | Self::Paused(_)
+                | Self::Saving(_)
+                | Self::Stopping(_)),
+                request @ VmmOp::PressPowerButton(..),
+            ) => vmm.not_now(request, "only the guest of a running VM can react to it"),
 
             // Stopping requests are answered once the stop has been issued, not once it converges.
             (vmm @ (Self::Running(_) | Self::Paused(_)), VmmOp::PowerOffVm(_, reply)) => {

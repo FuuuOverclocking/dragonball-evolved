@@ -44,6 +44,9 @@ define_schema! {
         lifecycle::ResumeVm -> ApiResult<()> {
             route: POST /v1/resume-vm;
         }
+        lifecycle::PressPowerButton -> ApiResult<()> {
+            route: POST /v1/press-power-button;
+        }
         lifecycle::PowerOffVm -> ApiResult<()> {
             route: POST /v1/power-off-vm;
         }

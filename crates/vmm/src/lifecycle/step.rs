@@ -28,6 +28,8 @@ pub(crate) enum Effect {
     DescribeInstance(ReplyToken<ApiResult<InstanceInfo>>, VmState),
     /// Reconfigure the process logger and answer with the outcome.
     UpdateLogger(LoggerConfig, ReplyToken<ApiResult<()>>),
+    /// Press the power button of the guest and answer with the outcome.
+    PressPowerButton(ReplyToken<ApiResult<()>>),
     /// Have every vCPU leave the guest, and every worker give up its device, and report that they
     /// parked in this round.
     ParkAll(ParkEpoch),

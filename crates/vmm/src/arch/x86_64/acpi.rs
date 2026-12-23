@@ -7,14 +7,17 @@ use std::num::NonZeroU8;
 
 use acpi_tables::Aml;
 use acpi_tables::aml::{
-    AddressSpace, AddressSpaceCacheable, Device, EISAName, Memory32Fixed, Name, ResourceTemplate,
-    Scope, ZERO,
+    AddressSpace, AddressSpaceCacheable, Device, EISAName, Interrupt, Memory32Fixed, Method, Name,
+    Notify, Package, Path, ResourceTemplate, Scope, ZERO,
 };
 use pci::Ecam;
-use primitive::{Gpa, GpaRange};
+use primitive::{Gpa, GpaRange, PioPort};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryError};
 
 use crate::arch::x86_64::layout::{ACPI_TABLES_START, IOAPIC_START, LAPIC_START, RSDP_START};
+use crate::devices::power::{
+    POWER_BUTTON_GSI, S5_SLEEP_TYPE, SLEEP_CONTROL_PORT, SLEEP_STATUS_PORT,
+};
 
 const OEM_ID: [u8; 6] = *b"DRGNBL";
 const CREATOR_ID: [u8; 4] = *b"DBEV";
@@ -31,6 +34,8 @@ const FADT_IAPC_BOOT_ARCH_OFF: usize = 109;
 const FADT_FLAGS_OFF: usize = 112;
 const FADT_MINOR_VERSION_OFF: usize = 131;
 const FADT_X_DSDT_OFF: usize = 140;
+const FADT_SLEEP_CONTROL_OFF: usize = 244;
+const FADT_SLEEP_STATUS_OFF: usize = 256;
 const FADT_HYPERVISOR_VENDOR_ID_OFF: usize = 268;
 
 const FADT_IAPC_VGA_NOT_PRESENT: u16 = 1 << 2;
@@ -45,6 +50,9 @@ const MADT_LAPIC_LEN: u8 = 8;
 const MADT_LAPIC_ENABLED: u32 = 1;
 const MADT_IOAPIC_TYPE: u8 = 1;
 const MADT_IOAPIC_LEN: u8 = 12;
+
+/// What a device is notified with when it has been pressed, if it is a button.
+const NOTIFY_PRESSED: u8 = 0x80;
 
 /// PCI segment the only host bridge is in.
 const PCI_SEGMENT: u16 = 0;
@@ -102,7 +110,8 @@ fn below_4_gib(addr: Gpa) -> u32 {
     u32::try_from(addr.raw()).expect("PCI windows lie below 4 GiB")
 }
 
-/// Encodes a DSDT with the PCI host bridge and the reservation of its ECAM window.
+/// Encodes a DSDT with the PCI host bridge, the reservation of its ECAM window, the power button
+/// and what it takes to power off.
 ///
 /// Linux before 6.10 finds no PCI device without the reservation. It also cannot reach
 /// configuration space while it loads this table, so nothing here may access it.
@@ -118,6 +127,9 @@ pub(crate) fn encode_dsdt(pci: &PciHostWindows) -> Vec<u8> {
     let ecam = pci.ecam.range();
     let ecam_len = u32::try_from(ecam.len()).expect("the ECAM window is at most 256 MiB");
     let ecam = Memory32Fixed::new(true, below_4_gib(ecam.start()), ecam_len);
+
+    // Edge-triggered, active high and not shared.
+    let button = Interrupt::new(true, true, false, false, POWER_BUTTON_GSI.raw());
 
     let mut aml = Vec::new();
     // One statement, because the parts borrow each other.
@@ -143,9 +155,32 @@ pub(crate) fn encode_dsdt(pci: &PciHostWindows) -> Vec<u8> {
                     &Name::new("_CRS".into(), &ResourceTemplate::new(vec![&ecam])),
                 ],
             ),
+            &Device::new(
+                "PWRB".into(),
+                vec![
+                    &Name::new("_HID".into(), &EISAName::new("PNP0C0C")),
+                    &Name::new("_UID".into(), &ZERO),
+                ],
+            ),
+            // The generic event device turns interrupts into notifications. This is its only one.
+            &Device::new(
+                "GED_".into(),
+                vec![
+                    &Name::new("_HID".into(), &"ACPI0013"),
+                    &Name::new("_UID".into(), &ZERO),
+                    &Name::new("_CRS".into(), &ResourceTemplate::new(vec![&button])),
+                    &Method::new(
+                        "_EVT".into(),
+                        1,
+                        true,
+                        vec![&Notify::new(&Path::new("\\_SB_.PWRB"), &NOTIFY_PRESSED)],
+                    ),
+                ],
+            ),
         ],
     )
     .to_aml_bytes(&mut aml);
+    Name::new("\\_S5_".into(), &Package::new(vec![&S5_SLEEP_TYPE])).to_aml_bytes(&mut aml);
     sdt(*b"DSDT", 2, *b"DBEVDSDT", &aml)
 }
 
@@ -157,6 +192,16 @@ pub(crate) fn encode_mcfg(ecam: &Ecam) -> Vec<u8> {
     body.extend_from_slice(&[0, ecam.last_bus()]);
     body.extend_from_slice(&[0; 4]); // reserved
     sdt(*b"MCFG", 1, *b"DBEVMCFG", &body)
+}
+
+/// Encodes the generic address structure of a one-byte I/O port.
+fn byte_register(port: PioPort) -> [u8; 12] {
+    const SYSTEM_IO: u8 = 1;
+    const BYTE_ACCESS: u8 = 1;
+    let mut buf = [0; 12];
+    buf[..4].copy_from_slice(&[SYSTEM_IO, 8, 0, BYTE_ACCESS]);
+    buf[4..].copy_from_slice(&u64::from(port.raw()).to_le_bytes());
+    buf
 }
 
 /// Encodes an ACPI 6.5 hardware-reduced FADT pointing to `dsdt` via `X_DSDT`.
@@ -173,6 +218,12 @@ pub(crate) fn encode_fadt(dsdt: Gpa) -> Vec<u8> {
     body[rel(FADT_FLAGS_OFF)..rel(FADT_FLAGS_OFF) + 4].copy_from_slice(&flags.to_le_bytes());
     body[rel(FADT_MINOR_VERSION_OFF)] = FADT_MINOR_VERSION;
     body[rel(FADT_X_DSDT_OFF)..rel(FADT_X_DSDT_OFF) + 8].copy_from_slice(&dsdt.raw().to_le_bytes());
+    for (offset, port) in [
+        (FADT_SLEEP_CONTROL_OFF, SLEEP_CONTROL_PORT),
+        (FADT_SLEEP_STATUS_OFF, SLEEP_STATUS_PORT),
+    ] {
+        body[rel(offset)..rel(offset) + 12].copy_from_slice(&byte_register(port));
+    }
     body[rel(FADT_HYPERVISOR_VENDOR_ID_OFF)..rel(FADT_HYPERVISOR_VENDOR_ID_OFF) + 8]
         .copy_from_slice(&HYPERVISOR_VENDOR_ID);
 
@@ -353,6 +404,8 @@ mod tests {
         );
         assert_eq!(fadt[FADT_MINOR_VERSION_OFF], FADT_MINOR_VERSION);
         assert_eq!(le_u64(&fadt, FADT_X_DSDT_OFF), dsdt);
+        assert_eq!(fadt[244..256], [1, 8, 0, 1, 0x00, 0x06, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(fadt[256..268], [1, 8, 0, 1, 0x01, 0x06, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             &fadt[FADT_HYPERVISOR_VENDOR_ID_OFF..FADT_HYPERVISOR_VENDOR_ID_OFF + 8],
             &HYPERVISOR_VENDOR_ID

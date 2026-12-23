@@ -17,8 +17,10 @@ use tokio::sync::mpsc;
 
 use crate::arch::x86_64::memory::GUEST_RAM_BACKING;
 use crate::devices::Devices;
+use crate::devices::power::POWER_BUTTON_GSI;
 use crate::kvm::{
-    FrozenClock, KickSignal, KvmContext, KvmVm, PausedCycles, StateError, VcpuKicker, VcpuState,
+    FrozenClock, KickSignal, KvmContext, KvmError, KvmVm, PausedCycles, StateError, VcpuKicker,
+    VcpuState,
 };
 use crate::lifecycle::{AllExited, Executor, FaultFact, MachineInput, Spawned, StopCause};
 use crate::machine::slow_exit_stats::SlowExitStats;
@@ -312,6 +314,11 @@ impl RunningMachine {
             }
         }
         self.set_target(RunTarget::Run(self.paused_cycles));
+    }
+
+    /// Has the guest find out that its power button was pressed, if it listens.
+    pub(crate) fn press_power_button(&self) -> Result<(), KvmError> {
+        self.vm.pulse_irq(POWER_BUTTON_GSI)
     }
 
     /// Asks every vCPU for its state. The machine must be paused.

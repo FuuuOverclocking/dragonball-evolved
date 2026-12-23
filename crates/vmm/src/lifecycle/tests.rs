@@ -11,7 +11,9 @@ use api::console::{
 };
 use api::disk::{AddDisk, DiskConfig};
 use api::instance_info::{GetInstanceInfo, InstanceInfo, VmState};
-use api::lifecycle::{BuildVm, PauseVm, PowerOffVm, ResumeVm, ShutdownVmm, StartVm};
+use api::lifecycle::{
+    BuildVm, PauseVm, PowerOffVm, PressPowerButton, ResumeVm, ShutdownVmm, StartVm,
+};
 use api::live_upgrade::HandoverState;
 use api::logger::{LoggerConfig, UpdateLogger};
 use api::machine::{SetCpus, SetMemoryMib};
@@ -188,7 +190,7 @@ fn apply(effect: Effect) -> Done {
             reply.send(Ok(InstanceInfo::default()));
             Done::Described(state)
         }
-        Effect::UpdateLogger(_, reply) => {
+        Effect::UpdateLogger(_, reply) | Effect::PressPowerButton(reply) => {
             reply.send(Ok(()));
             Done::Answered(Ok(()))
         }
@@ -264,7 +266,7 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
             Err(ShuttingDown),
         ]
     };
-    let table: [Case; 18] = [
+    let table: [Case; 19] = [
         (|| request(GetInstanceInfo), [Ok(()); 7]),
         (
             || request(UpdateLogger(LoggerConfig::default())),
@@ -288,6 +290,15 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
         (
             || request(save()),
             machine(Err(InvalidState), Err(Busy), Ok(()), Err(Busy)),
+        ),
+        (
+            || request(PressPowerButton),
+            machine(
+                Ok(()),
+                Err(InvalidState),
+                Err(InvalidState),
+                Err(InvalidState),
+            ),
         ),
         (
             || request(PowerOffVm),

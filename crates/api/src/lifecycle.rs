@@ -30,6 +30,16 @@ pub struct PauseVm;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResumeVm;
 
+/// Presses the power button of the VM, which asks its guest to shut down. The VMM exits once the
+/// guest has powered off.
+///
+/// Accepted only while the VM is running. Answered once the button is pressed: whether and when the
+/// guest acts on it is up to the guest, and one that is still booting may miss it. `PowerOffVm`
+/// does not ask.
+#[api_macros::api_type]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PressPowerButton;
+
 /// Cuts the VM's power: stops every vCPU and device, then the VMM process exits.
 ///
 /// Accepted only while the VMM owns a running or paused VM; `busy` while it is pausing.

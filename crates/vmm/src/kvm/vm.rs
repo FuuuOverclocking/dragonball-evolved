@@ -211,6 +211,16 @@ impl KvmVm<IrqchipReady> {
         self.fd.set_clock(clock).map_err(kvm_op(KvmOp::SetClock))
     }
 
+    /// Raises and lowers `gsi`. The interrupt controllers have taken note when this returns.
+    pub(crate) fn pulse_irq(&self, gsi: Gsi) -> Result<(), KvmError> {
+        for active in [true, false] {
+            self.fd
+                .set_irq_line(gsi.raw(), active)
+                .map_err(kvm_op(KvmOp::SetIrqLine))?;
+        }
+        Ok(())
+    }
+
     /// Registers an `eventfd` to inject interrupts on `gsi` via the in-kernel IRQCHIP.
     pub(crate) fn register_irqfd(&self, evt: &EventFd, gsi: Gsi) -> Result<(), KvmError> {
         self.fd
@@ -432,6 +442,7 @@ pub(super) mod tests {
         /// Interrupts the local APIC has accepted, 32 vectors in every 16 bytes.
         const APIC_REQUESTS: usize = 0x200;
         const PIN: Gsi = Gsi::new(4);
+        const PULSED_PIN: Gsi = Gsi::new(16);
 
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let vm = KvmVm::create(&ctx).unwrap().create_irqchip().unwrap();
@@ -447,14 +458,16 @@ pub(super) mod tests {
         vm.set_msi_routes(&BTreeMap::from([(FIRST_MSI_GSI, message)]))
             .unwrap();
 
-        // Have the IOAPIC send vector 0x34, edge-triggered and unmasked, to local APIC 0.
+        // Have the IOAPIC send vectors 0x34 and 0x35, edge-triggered and unmasked, to local APIC 0.
         let mut chip = kvm_irqchip {
             chip_id: KVM_IRQCHIP_IOAPIC,
             ..Default::default()
         };
         vm.fd.get_irqchip(&mut chip).unwrap();
         // SAFETY: KVM filled in the IOAPIC state, as asked for by `chip_id`.
-        unsafe { chip.chip.ioapic.redirtbl[PIN.raw() as usize].bits = 0x34 };
+        let pins = unsafe { &mut chip.chip.ioapic.redirtbl };
+        pins[PIN.raw() as usize].bits = 0x34;
+        pins[PULSED_PIN.raw() as usize].bits = 0x35;
         vm.fd.set_irqchip(&chip).unwrap();
 
         let evt = EventFd::new(EFD_NONBLOCK).unwrap();
@@ -466,5 +479,8 @@ pub(super) mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(requested(), 1 << 4);
+
+        vm.pulse_irq(PULSED_PIN).unwrap();
+        assert_eq!(requested(), 1 << 4 | 1 << 5);
     }
 }

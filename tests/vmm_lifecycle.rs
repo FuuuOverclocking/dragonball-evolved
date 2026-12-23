@@ -455,6 +455,30 @@ fn initramfs(root: &Path) -> Vec<u8> {
     archive
 }
 
+/// Starts a VM without a disk, whose initial ramdisk has what [`root_disk::create_tree`] creates.
+fn spawn_with_initrd(
+    test: &str,
+    kernel: &Path,
+    memory_mib: u32,
+    from_host: &[u8],
+    files: &[&str],
+) -> Vmm {
+    Vmm::spawn(test, |dir| {
+        let initrd = dir.join("initrd");
+        let root = root_disk::create_tree(dir, from_host, files);
+        fs::write(&initrd, initramfs(&root)).unwrap();
+        format!(
+            "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nlogger.target = \"stderr\"\n\n\
+             [machine]\ncpus = 2\nmemory_mib = {memory_mib}\nconsole = \"serial,stdio\"\n\n\
+             [machine.boot]\nkernel = \"{}\"\ninitrd = \"{}\"\n\
+             cmdline = \"console=ttyS0 rdinit=/sbin/init reboot=k panic=1 quiet\"\n",
+            dir.join("api.sock").display(),
+            kernel.display(),
+            initrd.display()
+        )
+    })
+}
+
 /// The memory of the guest is in two parts, and the ramdisk belongs in the first.
 #[test]
 fn a_guest_runs_from_an_initial_ramdisk() {
@@ -462,25 +486,44 @@ fn a_guest_runs_from_an_initial_ramdisk() {
         return;
     };
     let content = root_disk::pattern(3 << 20);
-    let mut vmm = Vmm::spawn("a_guest_runs_from_an_initial_ramdisk", |dir| {
-        let initrd = dir.join("initrd");
-        fs::write(
-            &initrd,
-            initramfs(&root_disk::create_tree(dir, &content, &[])),
-        )
-        .unwrap();
-        format!(
-            "[dragonball]\nkvm_dev = \"/dev/kvm\"\nlogger.target = \"stderr\"\n\n\
-             [machine]\ncpus = 2\nmemory_mib = 4096\nconsole = \"serial,stdio\"\n\n\
-             [machine.boot]\nkernel = \"{}\"\ninitrd = \"{}\"\n\
-             cmdline = \"console=ttyS0 rdinit=/sbin/init reboot=k panic=1 quiet\"\n",
-            kernel.display(),
-            initrd.display()
-        )
-    });
+    let test = "a_guest_runs_from_an_initial_ramdisk";
+    let mut vmm = spawn_with_initrd(test, &kernel, 4096, &content, &[]);
     vmm.wait_for_console(&format!("init: read {0}, wrote {0}", content.len()));
     let status = vmm.wait();
     assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+}
+
+#[test]
+fn the_power_button_has_a_guest_power_off() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    let test = "the_power_button_has_a_guest_power_off";
+    let vmm = spawn_with_initrd(test, &kernel, 256, &[], &["button"]);
+    vmm.wait_for_console("init: waiting for the power button");
+    let sock = vmm.dir.join("api.sock");
+    let press = |sock: &Path| api(sock, "POST", "/v1/press-power-button", None);
+
+    // Whether it goes on or is restored, the guest does not hear of what it was not there for.
+    let snapshot = pause_and_save(&vmm);
+    let (status, error) = press(&sock);
+    assert_eq!((status, &error["kind"]), (409, &json!("invalid_state")));
+    let test = "the_power_button_has_a_guest_power_off_restored";
+    let restored = spawn_restored(test, &snapshot, "resume = true");
+    restored.wait_until("the restored VM to run", || {
+        restored.log().contains("-> Running")
+    });
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+
+    for mut vmm in [vmm, restored] {
+        thread::sleep(Duration::from_millis(100));
+        assert!(!vmm.console().contains("init: powering off"));
+        assert_eq!(press(&vmm.dir.join("api.sock")).0, 200);
+        let status = vmm.wait();
+        assert_eq!(status.code(), Some(0), "log:\n{}", vmm.log());
+        assert!(vmm.log().contains("Poweroff"), "log:\n{}", vmm.log());
+        assert!(vmm.console().contains("init: powering off"));
+    }
 }
 
 #[test]

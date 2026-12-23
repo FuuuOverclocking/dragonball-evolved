@@ -3,6 +3,7 @@
  * the console how that went, and reboots.
  *
  * Empty files on the disk ask for more:
+ *   /button  waits for the power button and powers off, and does nothing else
  *   /clocks  first watches the clocks for a while, and reports how far they jumped
  *   /echo    first repeats what is typed on the console, up to a line that says "exit"
  *   /rescan  first removes the second disk and finds it again
@@ -11,6 +12,8 @@
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <linux/input.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,6 +43,27 @@ static void check_second_disk(const char *when) {
         strcpy(line, "nothing\n");
     close(fd);
     printf("init: second disk %s: %s", when, line);
+}
+
+/* The kernel makes the button an input device, whichever number that gets. */
+static void wait_for_button(void) {
+    struct pollfd inputs[8];
+    char path[32];
+    struct input_event event;
+    for (int i = 0; i < 8; i++) {
+        sprintf(path, "/dev/input/event%d", i);
+        inputs[i].fd = open(path, O_RDONLY | O_NONBLOCK);
+        inputs[i].events = POLLIN;
+    }
+    printf("init: waiting for the power button\n");
+    fflush(stdout);
+    for (;;) {
+        poll(inputs, 8, -1);
+        for (int i = 0; i < 8; i++)
+            while (read(inputs[i].fd, &event, sizeof(event)) == sizeof(event))
+                if (event.type == EV_KEY && event.code == KEY_POWER && event.value == 1)
+                    return;
+    }
 }
 
 static void echo(void) {
@@ -129,6 +153,13 @@ int main(void) {
     int console = open("/dev/console", O_RDWR);
     dup2(console, 0);
     dup2(console, 1);
+    if (access("/button", F_OK) == 0) {
+        wait_for_button();
+        printf("init: powering off\n");
+        fflush(stdout);
+        tcdrain(1);
+        reboot(RB_POWER_OFF);
+    }
     if (access("/echo", F_OK) == 0)
         echo();
     if (access("/clocks", F_OK) == 0)

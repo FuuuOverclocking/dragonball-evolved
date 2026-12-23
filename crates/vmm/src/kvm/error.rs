@@ -20,6 +20,8 @@ pub(crate) enum KvmOp {
     CreateIrqchip,
     /// KVM_CREATE_PIT2
     CreatePit2,
+    /// KVM_IRQ_LINE
+    SetIrqLine,
     /// KVM_IRQFD
     RegisterIrqfd,
     /// KVM_IRQFD (deassign)
