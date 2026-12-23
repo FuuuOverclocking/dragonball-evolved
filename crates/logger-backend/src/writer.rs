@@ -708,7 +708,10 @@ mod tests {
         let comm = read_comm(own).unwrap();
         assert_eq!(names.name(own), comm.as_ref());
 
-        // That thread is gone, so its `comm` is too.
+        // Joining a thread does not wait for the kernel to remove it, but it is about to.
+        while read_comm(gone).is_some() {
+            std::thread::yield_now();
+        }
         assert_eq!(names.name(gone), "-");
     }
 
