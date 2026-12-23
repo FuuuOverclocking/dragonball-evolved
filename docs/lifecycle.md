@@ -71,7 +71,7 @@ pub enum Guest {
 
 宿主操作可能耗时到秒级或无限挂起时, 就不能再同步执行, 需要交给后台任务并增加对应的 `Busy` 状态. 已知的候选: 大内存预分配或 hugetlb 预留, VFIO DMA 映射, 打开可能挂起的存储 (如 NFS). 快照的读写已经这样做, 对应的状态是 `Saving` 与 `Importing`, 执行方式见 `docs/drafts/threading.md` §5.
 
-"已构建但从未运行" 与 "冷恢复完成" 不单设状态, 统一为 `Guest::Paused`.
+"已构建但从未运行" 与 "冷恢复完成" 不单设状态, 统一为 `Guest::Paused`. 因此 `StartVm` 就是 `BuildVm` 加 `ResumeVm`, 构建之后只需 `ResumeVm`. 实现也是如此: 新机器的执行体一律从停靠开始, 不论来自配置还是快照.
 
 ```mermaid
 stateDiagram-v2
@@ -184,10 +184,11 @@ guest 可能永远不响应, 不阻塞 `Pause`/快照等. 例如: `PressPowerBut
 
 | 请求 | 答复成功时 |
 | :--- | :--- |
-| `StartVm`, `ResumeVm` | 已经是 `Running`; 只要有 vCPU 线程创建失败, `StartVm` 就答复 `internal`, 并停机 |
+| `StartVm`, `ResumeVm` | 已经是 `Running` |
+| `BuildVm` | 已经是 `Paused`. 对 `BuildVm`, `StartVm` 与 `RestoreVm`, 只要有 vCPU 或 Worker 的线程创建失败, 就答复 `internal`, 并停机; 其他失败都回到 `Configuring` |
 | `PauseVm` | 已经是 `Paused`; 不能提前答复, 因为 `Pausing` 还可能被中止或抢占 |
 | `SaveSnapshot` | 快照已经完整落盘, VM 又是 `Paused` |
-| `RestoreVm` | 已经是 `Paused`, 若要求了 `resume` 则是 `Running`; 失败则回到 `Configuring`, 只有 vCPU 线程创建失败时才停机 |
+| `RestoreVm` | 已经是 `Paused`, 若要求了 `resume` 则是 `Running` |
 | `PowerOffVm`, `ShutdownVmm` | 已经是 `Stopping` (没有机器时 VMM 直接退出); 停机是否完成以进程退出为准, 有无故障看退出码 |
 
 - **重复请求可以安全重试**: `Paused` 时的 `PauseVm` 与 `Running` 时的 `ResumeVm` 立即成功.
@@ -288,8 +289,8 @@ pub struct GracefulShutdown {
 | 暂停的静止条件 | vCPU 与 Worker 已实现; 内存 retire 还没有使用者, 尚未接入 | `lifecycle/pausing.rs`, `devices/custody.rs` |
 | 暂停的时间锚点与停表 | 已实现: guest 的 TSC, kvmclock 与 deadline 定时器看不到暂停的时间, `CLOCK_REALTIME` 因此落后宿主一个暂停时长 | `kvm/clock.rs`, `machine/run.rs` |
 | `PauseVm` 的超时, 中止与抢占 | 已实现 | `pause_waiters.rs`, `lifecycle/vmm.rs` |
-| `StartVm`, `PauseVm`, `ResumeVm`, `PowerOffVm`, `ShutdownVmm` | 已实现 | `lifecycle/vmm.rs` `Vmm::on_request` |
-| `BuildVm` (构建但不运行), `HandoverState` | 有 API, 目前答复 `unsupported` | - |
+| `BuildVm`, `StartVm`, `PauseVm`, `ResumeVm`, `PowerOffVm`, `ShutdownVmm` | 已实现 | `lifecycle/vmm.rs` `Vmm::on_request` |
+| `HandoverState` | 有 API, 目前答复 `unsupported` | - |
 | `ExitFacts`, `AllExited`, 停机超时 | 已实现, 执行体是 vCPU 与设备 Worker; Worker 退出前刷盘, 后端在 `vmm-main` 手里时也交给它刷 | `lifecycle/{facts,stopping}.rs` |
 | 设备故障隔离 | 已实现: Worker 在停机之前 panic 只损失该设备, 暂停也照常完成; 线程创建失败则启动失败 | `lifecycle/vmm.rs`, `devices/virtio.rs` |
 | guest 复位后退出 | 已实现; 还没有 `RebootPolicy` 配置项 | `lifecycle/facts.rs` |

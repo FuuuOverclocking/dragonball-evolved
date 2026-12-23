@@ -23,7 +23,7 @@ use proptest::prelude::*;
 use crate::lifecycle::facts::{
     Executor, ExitFacts, FaultFact, GuestExitEvent, HostSignal, HostStopTrigger, StopCause,
 };
-use crate::lifecycle::running::{Running, Spawned};
+use crate::lifecycle::running::Spawned;
 use crate::lifecycle::step::{Effect, Next, Step};
 use crate::lifecycle::stopping::STOPPING_TIMEOUT;
 use crate::lifecycle::testing::{
@@ -277,6 +277,7 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
         (|| request(SetSerial(serial())), edit),
         (|| request(AddVirtioConsole(virtio_console())), edit),
         (|| request(SetConsole(console())), edit),
+        (|| request(BuildVm), edit),
         (|| request(StartVm), edit),
         (|| request(restore(false)), edit),
         (|| request(PauseVm), machine(Ok(()), Ok(()), Ok(()), Ok(()))),
@@ -293,7 +294,6 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
             machine(Ok(()), Err(Busy), Ok(()), Err(Busy)),
         ),
         (|| request(ShutdownVmm), [Ok(()); 7]),
-        (|| request(BuildVm), [Err(Unsupported); 7]),
         (|| request(HandoverState {}), [Err(Unsupported); 7]),
     ];
     let now = Instant::now();
@@ -413,7 +413,7 @@ fn running_with_worker(now: Instant) -> (Vmm, Executor) {
     let worker = Executor::Worker(FunctionPath::on_root_bus(DevFn::from_raw(8)));
     let mut machine = spawned(1);
     machine.executors.insert(worker);
-    let step = Running::start(now, machine);
+    let step = machine.into_live().unwrap().run();
     (execute(step, now, Ok(spawned(1))).0.state(), worker)
 }
 
@@ -536,6 +536,24 @@ fn a_restored_vm_is_paused_or_runs() {
     assert_eq!(outcome, Outcome::Continue(pausing(2)));
 
     let (outcome, done) = restored(importing(true), Ok(spawned(2)));
+    assert_eq!(done, [Done::RunAll, Done::Answered(Ok(()))]);
+    assert_eq!(outcome, Outcome::Continue(running(2)));
+}
+
+/// Whether the machine is new or restored makes no difference.
+#[test]
+fn a_built_vm_is_paused_until_it_is_resumed() {
+    let now = Instant::now();
+    let epoch = ParkEpoch::default().next();
+    let (build, _answer) = request(BuildVm);
+    let step = Vmm::default().on_input(now, Input::Request(build));
+    let (outcome, done) = execute(step, now, Ok(spawned(2)));
+    assert_eq!(done, [Done::ParkAll(epoch), Done::AwaitsPause]);
+    assert_eq!(outcome, Outcome::Continue(pausing(2)));
+
+    let (start, _answer) = request(StartVm);
+    let step = Vmm::default().on_input(now, Input::Request(start));
+    let (outcome, done) = execute(step, now, Ok(spawned(2)));
     assert_eq!(done, [Done::RunAll, Done::Answered(Ok(()))]);
     assert_eq!(outcome, Outcome::Continue(running(2)));
 }

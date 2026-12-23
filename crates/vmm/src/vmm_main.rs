@@ -35,7 +35,7 @@ use crate::machine::{
 use crate::pause_waiters::PauseWaiters;
 use crate::process_ctx::UpdateLoggerFn;
 use crate::snapshot::{LoadError, Loaded};
-use crate::vcpu::{ParkEpoch, RunTarget};
+use crate::vcpu::RunTarget;
 use crate::vmm_server::VmmServer;
 
 /// How long an exiting VMM waits for the guest's last console output to be read.
@@ -221,7 +221,7 @@ impl Shell {
                 Next::Launch(launch) => {
                     let built = self
                         .launch(launch.draft())
-                        .inspect_err(|error| warn_unlimited!("Failed to start the VM: {error}"));
+                        .inspect_err(|error| warn_unlimited!("The VM was not built: {error}"));
                     launch.finish(Instant::now(), built)
                 }
             };
@@ -308,7 +308,7 @@ impl Shell {
             .expect("machine effects are decided only while there is a machine")
     }
 
-    /// Builds the machine `draft` describes and starts its threads.
+    /// Builds the machine `draft` describes and starts its threads, but does not let it run yet.
     fn launch(&mut self, draft: &MachineSpecDraft) -> ApiResult<Spawned> {
         let host = HostCapabilities::probe();
         let spec = MachineSpec::from_draft(draft, &host)?;
@@ -320,7 +320,7 @@ impl Shell {
             machine::build_machine(&self.kvm_ctx, &host, &spec, consoles).map_err(|error| {
                 ApiError::new(error.api_kind(), format_args!("build the VM: {error}"))
             })?;
-        self.start(machine, threads, RunTarget::default())
+        self.start(machine, threads)
     }
 
     /// Builds the machine that was saved and starts its threads, but does not let it run yet.
@@ -328,21 +328,16 @@ impl Shell {
         let loaded = loaded?;
         let (consoles, threads) = open_consoles(&loaded.machine.spec)?;
         let machine = machine::restore_machine(&self.kvm_ctx, *loaded, consoles)?;
-        // No round of parking has this epoch.
-        self.start(machine, threads, RunTarget::Park(ParkEpoch::default()))
+        self.start(machine, threads)
     }
 
-    /// Starts the threads of `machine` with `target`. Those in `consoles` write out what it prints.
-    fn start(
-        &mut self,
-        machine: Machine,
-        consoles: Vec<ConsoleThread>,
-        target: RunTarget,
-    ) -> ApiResult<Spawned> {
+    /// Starts the threads of `machine`, which stand still for now. Those in `consoles` write out what
+    /// it prints.
+    fn start(&mut self, machine: Machine, consoles: Vec<ConsoleThread>) -> ApiResult<Spawned> {
         let kick =
             KickSignal::install().map_err(|error| ApiError::new(ApiErrorKind::Internal, error))?;
         info_unlimited!(
-            "Starting the VM with {} vCPUs and {} MiB of memory",
+            "Built a VM with {} vCPUs and {} MiB of memory",
             machine.vcpus.len(),
             machine
                 .memory
@@ -360,7 +355,7 @@ impl Shell {
         } else {
             None
         };
-        let (machine, spawned) = RunningMachine::start(machine, kick, target);
+        let (machine, spawned) = RunningMachine::start(machine, kick);
         self.machine = Some(machine);
         self.console_output = ConsoleOutput {
             threads: consoles,
@@ -414,13 +409,10 @@ mod tests {
     use crate::devices::serial::testing::CaptureConsole;
     use crate::host::HostCapabilities;
     use crate::kvm::{KickSignal, KvmContext};
-    use crate::lifecycle::{
-        self, ExitFacts, GuestExitEvent, HostSignal, HostStopTrigger, Running, testing,
-    };
+    use crate::lifecycle::{self, ExitFacts, GuestExitEvent, HostSignal, HostStopTrigger, testing};
     use crate::machine::{self, Consoles, MachineSpec, MachineSpecDraft, RunningMachine};
     use crate::pause_waiters::{PAUSE_TIMEOUT, PauseWaiters};
     use crate::root_disk;
-    use crate::vcpu::RunTarget;
 
     const GUEST_MEMORY_MIB: u32 = 256;
 
@@ -472,7 +464,7 @@ mod tests {
             .unwrap();
         let start = Instant::now();
         let facts = rt.block_on(async {
-            let (machine, spawned) = RunningMachine::start(machine, signal, RunTarget::default());
+            let (machine, spawned) = RunningMachine::start(machine, signal);
             let mut shell = Shell {
                 id: String::new(),
                 version: String::new(),
@@ -489,7 +481,7 @@ mod tests {
                 requests: None,
                 signals: Some(signals),
             };
-            let started = shell.execute(Running::start(start, spawned));
+            let started = shell.execute(spawned.into_live().unwrap().run());
             let ControlFlow::Continue(vmm) = started else {
                 panic!("the machine did not start: {started:?}");
             };

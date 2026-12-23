@@ -219,17 +219,18 @@ impl Vmm {
                 | VmmOp::SetSerial(..)
                 | VmmOp::AddVirtioConsole(..)
                 | VmmOp::SetConsole(..)),
-            ) => vmm.not_now(request, "the VM can only be configured before it starts"),
+            ) => vmm.not_now(request, "the VM can only be configured before it is built"),
 
-            (Self::Configuring(state), VmmOp::StartVm(_, reply)) => state.start(reply),
+            (Self::Configuring(state), VmmOp::BuildVm(_, reply)) => state.build(false, reply),
+            (Self::Configuring(state), VmmOp::StartVm(_, reply)) => state.build(true, reply),
             (
                 vmm @ (Self::Running(_)
                 | Self::Pausing(_)
                 | Self::Paused(_)
                 | Self::Saving(_)
                 | Self::Stopping(_)),
-                request @ VmmOp::StartVm(..),
-            ) => vmm.not_now(request, "the VM has already started"),
+                request @ (VmmOp::BuildVm(..) | VmmOp::StartVm(..)),
+            ) => vmm.not_now(request, "there is a VM already; resume it if it is paused"),
 
             (Self::Configuring(state), VmmOp::RestoreVm(config, reply)) => {
                 state.restore(config, reply)
@@ -252,6 +253,7 @@ impl Vmm {
                 | VmmOp::SetSerial(..)
                 | VmmOp::AddVirtioConsole(..)
                 | VmmOp::SetConsole(..)
+                | VmmOp::BuildVm(..)
                 | VmmOp::StartVm(..)
                 | VmmOp::RestoreVm(..)
                 | VmmOp::PauseVm(..)
@@ -330,11 +332,6 @@ impl Vmm {
                     .then(Effect::Reply(reply, Ok(())))
             }
 
-            (vmm, request @ VmmOp::BuildVm(..)) => vmm.reject(
-                request,
-                ApiErrorKind::Unsupported,
-                "building without starting is not supported yet",
-            ),
             (vmm, request @ VmmOp::HandoverState(..)) => vmm.reject(
                 request,
                 ApiErrorKind::Unsupported,

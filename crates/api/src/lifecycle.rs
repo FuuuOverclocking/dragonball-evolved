@@ -1,12 +1,17 @@
-/// Builds the VM from the current configuration without running any vCPU.
+/// Builds the VM from the current configuration and leaves it paused, before its first instruction.
+/// `ResumeVm` lets it boot.
+///
+/// Answered once the VM is paused. If the VM cannot be built, the request fails and the
+/// configuration stays editable. If not every vCPU can be started, it fails with `internal` and the
+/// VMM shuts down.
 #[api_macros::api_type]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildVm;
 
-/// Builds the VM from the current configuration (if not yet), then boots it.
+/// Builds the VM from the current configuration and lets it boot: `BuildVm` and `ResumeVm` in one.
 ///
-/// Answered once the VM runs. If the VM cannot be built, the request fails and the configuration
-/// stays editable. If not every vCPU can be started, it fails with `internal` and the VMM shuts down.
+/// Answered once the VM runs. Fails like `BuildVm`. A VM that has been built is paused like any
+/// other, so only `ResumeVm` applies to it.
 #[api_macros::api_type]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartVm;

@@ -50,8 +50,6 @@ pub(crate) use self::facts::HostStopTrigger;
 pub(crate) use self::facts::{
     Executor, ExitFacts, FaultFact, GuestExitEvent, StopCause, derive_exit_code,
 };
-#[cfg(test)]
-pub(crate) use self::running::Running;
 pub(crate) use self::running::Spawned;
 pub(crate) use self::step::{Effect, Next, Step};
 pub(crate) use self::stopping::AllExited;

@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use api::{ApiError, ApiErrorKind, ApiResult, ReplyToken};
+
 use crate::lifecycle::facts::{Executor, ExitFacts, FaultFact, StopCause};
 use crate::lifecycle::pausing::Pausing;
 use crate::lifecycle::step::{Effect, Step};
@@ -45,7 +47,8 @@ impl Live {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Running(Live);
 
-/// What launching a machine produced.
+/// What starting the executors of a new machine produced. They stand still until they are told to
+/// run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Spawned {
     pub executors: BTreeSet<Executor>,
@@ -54,6 +57,31 @@ pub(crate) struct Spawned {
 }
 
 impl Spawned {
+    /// Has the new machine run if `resume` says so, or else pause, and answers `reply` once it does.
+    ///
+    /// It makes no difference whether the machine has ever run, or in which process. If some of the
+    /// executors are missing, it stops at once.
+    pub(crate) fn begin(
+        self,
+        now: Instant,
+        resume: bool,
+        reply: ReplyToken<ApiResult<()>>,
+    ) -> Step {
+        match self.into_live() {
+            Ok(live) if resume => live.run().then(Effect::Reply(reply, Ok(()))),
+            // Like any other pause, this one takes until every executor says that it stands still.
+            Ok(live) => Pausing::enter(live).then(Effect::AwaitPause(reply)),
+            Err((live, faults)) => {
+                let error = ApiError::new(
+                    ApiErrorKind::Internal,
+                    format_args!("the VM stopped before it ran: {faults:?}"),
+                );
+                live.stop(now, faults)
+                    .then(Effect::Reply(reply, Err(error)))
+            }
+        }
+    }
+
     /// Returns the executors of a machine that started without faults, or else also the faults,
     /// because of which it has to stop.
     pub(crate) fn into_live(self) -> Result<Live, (Live, ExitFacts)> {
@@ -71,14 +99,6 @@ impl Spawned {
 }
 
 impl Running {
-    /// Tracks a freshly spawned machine; any spawn fault stops it at once.
-    pub(crate) fn start(now: Instant, spawned: Spawned) -> Step {
-        match spawned.into_live() {
-            Ok(live) => Step::to(Vmm::Running(Self(live))),
-            Err((live, faults)) => live.stop(now, faults),
-        }
-    }
-
     pub(crate) fn into_live(self) -> Live {
         self.0
     }

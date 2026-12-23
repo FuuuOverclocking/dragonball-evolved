@@ -1,4 +1,4 @@
-//! No VM yet: configuration edits, and launching the machine they describe.
+//! No VM yet: configuration edits, and building the machine they describe.
 
 use std::time::Instant;
 
@@ -7,8 +7,8 @@ use api::{ApiError, ApiErrorKind, ApiResult, ReplyToken};
 
 use crate::lifecycle::facts::ExitFacts;
 use crate::lifecycle::importing::Importing;
-use crate::lifecycle::running::{Running, Spawned};
-use crate::lifecycle::step::{Effect, Next, Step};
+use crate::lifecycle::running::Spawned;
+use crate::lifecycle::step::{Effect, Step};
 use crate::lifecycle::vmm::Vmm;
 use crate::machine::MachineSpecDraft;
 
@@ -24,7 +24,7 @@ impl Configuring {
         &self.draft
     }
 
-    /// Records an edit. The draft is checked only when the VM starts, so edits can arrive in any
+    /// Records an edit. The draft is checked only when the VM is built, so edits can arrive in any
     /// order.
     pub(crate) fn edit(
         mut self,
@@ -35,10 +35,12 @@ impl Configuring {
         Step::to(Vmm::Configuring(self)).then(Effect::Reply(reply, Ok(())))
     }
 
-    /// Hands the draft to the shell to build.
-    pub(crate) fn start(self, reply: ReplyToken<ApiResult<()>>) -> Step {
+    /// Hands the draft to the shell to build. The VM is then to run if `resume` says so, and paused
+    /// otherwise.
+    pub(crate) fn build(self, resume: bool, reply: ReplyToken<ApiResult<()>>) -> Step {
         Step::launch(Launch {
             draft: self.draft,
+            resume,
             reply,
         })
     }
@@ -64,20 +66,13 @@ impl Configuring {
     }
 }
 
-/// Says that a machine stopped because of `facts` before it ran.
-pub(super) fn failed_start(facts: &ExitFacts) -> ApiError {
-    ApiError::new(
-        ApiErrorKind::Internal,
-        format_args!("the VM stopped while starting: {facts:?}"),
-    )
-}
-
-/// A `StartVm` whose machine the shell is building.
+/// A `BuildVm` or `StartVm` whose machine the shell is building.
 ///
 /// This is not a state of the VMM: the build is synchronous, so no input can reach a launch, and
 /// the only way on is [`Self::finish`]. Inputs that arrive meanwhile are delayed, not lost.
 pub(crate) struct Launch {
     draft: MachineSpecDraft,
+    resume: bool,
     reply: ReplyToken<ApiResult<()>>,
 }
 
@@ -87,26 +82,20 @@ impl Launch {
         &self.draft
     }
 
-    /// Takes the result of the build and answers `StartVm`, which succeeds only if the VM runs.
-    /// After a failed build the draft stays editable.
+    /// Takes the result of the build and answers the request. After a failed build the draft stays
+    /// editable.
     pub(crate) fn finish(self, now: Instant, built: ApiResult<Spawned>) -> Step {
-        let Self { draft, reply } = self;
-        let (step, result) = match built {
-            Err(error) => (
-                Step::to(Vmm::Configuring(Configuring { draft })),
-                Err(error),
-            ),
-            Ok(spawned) => {
-                let step = Running::start(now, spawned);
-                let stopped = match &step.next {
-                    Next::Exit(facts) => Some(facts),
-                    Next::Continue(Vmm::Stopping(state)) => Some(state.facts()),
-                    Next::Continue(_) | Next::Launch(_) => None,
-                };
-                let result = stopped.map_or(Ok(()), |facts| Err(failed_start(facts)));
-                (step, result)
+        let Self {
+            draft,
+            resume,
+            reply,
+        } = self;
+        match built {
+            Ok(spawned) => spawned.begin(now, resume, reply),
+            Err(error) => {
+                let vmm = Vmm::Configuring(Configuring { draft });
+                Step::to(vmm).then(Effect::Reply(reply, Err(error)))
             }
-        };
-        step.then(Effect::Reply(reply, result))
+        }
     }
 }

@@ -24,7 +24,9 @@ use crate::lifecycle::{AllExited, Executor, FaultFact, MachineInput, Spawned, St
 use crate::machine::slow_exit_stats::SlowExitStats;
 use crate::machine::{DeviceSpec, Machine, dispatch};
 use crate::snapshot::{CpuidTable, MachineState, SaveError, Snapshot};
-use crate::vcpu::{self, REPORTS_PER_VCPU, RunTarget, RunTargetWriter, SlowReply, VcpuReport};
+use crate::vcpu::{
+    self, ParkEpoch, REPORTS_PER_VCPU, RunTarget, RunTargetWriter, SlowReply, VcpuReport,
+};
 use crate::worker::{REPORTS_PER_WORKER, WorkerReport};
 
 struct VcpuHandle {
@@ -110,13 +112,11 @@ async fn next_report<T>(source: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
 }
 
 impl RunningMachine {
-    /// Spawns one thread per vCPU and per worker of `machine`, which follow `target` from the start.
-    /// A machine whose clocks are stopped must not run before [`Self::run_all`].
-    pub(crate) fn start(
-        machine: Machine,
-        signal: KickSignal,
-        target: RunTarget,
-    ) -> (Self, Spawned) {
+    /// Spawns one thread per vCPU and per worker of `machine`. They stand still until
+    /// [`Self::run_all`], like those of a paused machine.
+    pub(crate) fn start(machine: Machine, signal: KickSignal) -> (Self, Spawned) {
+        // No round of parking has this epoch, so nobody mistakes the reports for theirs.
+        let target = RunTarget::Park(ParkEpoch::default());
         let Machine {
             vcpus,
             workers: unspawned,
@@ -434,7 +434,10 @@ mod tests {
         let mut running: BTreeSet<_> = (0..VCPUS).map(VcpuId::new).collect();
         while !running.is_empty() {
             let report = machine.vcpu_reports.as_mut().unwrap().recv().await.unwrap();
-            if let VcpuReport::Parked { vcpu, epoch: at } = &report {
+            // One that was fast enough also reports that it stood still from the start.
+            if let VcpuReport::Parked { vcpu, epoch: at } = &report
+                && *at != ParkEpoch::default()
+            {
                 assert_eq!(*at, epoch);
                 assert!(running.remove(vcpu), "{vcpu:?} parked twice");
             }
@@ -467,11 +470,7 @@ mod tests {
         let host = HostCapabilities::probe();
         let spec = MachineSpec::from_draft(&draft, &host).unwrap();
         let machine = machine::build_machine(&ctx, &host, &spec, Consoles::default()).unwrap();
-        let (mut machine, _) = RunningMachine::start(
-            machine,
-            KickSignal::install().unwrap(),
-            RunTarget::default(),
-        );
+        let (mut machine, _) = RunningMachine::start(machine, KickSignal::install().unwrap());
 
         let scenario = async {
             let first = ParkEpoch::default().next();

@@ -24,7 +24,7 @@ use primitive::{DevFn, FunctionPath, VcpuId};
 
 use crate::devices::custody::{self, Demand, Holder, Move};
 use crate::lifecycle::facts::{Executor, ExitFacts};
-use crate::lifecycle::running::{Running, Spawned};
+use crate::lifecycle::running::Spawned;
 use crate::lifecycle::step::Next;
 use crate::lifecycle::testing::{self, RESET, vcpu};
 use crate::lifecycle::tests::{Done, Outcome, feed, request, save};
@@ -317,7 +317,7 @@ impl World {
         let mut spawned: Spawned = testing::spawned(vcpus as u32);
         spawned.executors.insert(worker());
         let now = Instant::now();
-        let Next::Continue(vmm) = Running::start(now, spawned).next else {
+        let Next::Continue(vmm) = spawned.into_live().unwrap().run().next else {
             panic!("the machine started without faults");
         };
         let device = Device {
@@ -334,6 +334,16 @@ impl World {
             device: Some(device),
             ..Self::new(vcpus, budget)
         }
+    }
+
+    /// The first `count` vCPUs were fast enough to report that they stand still, as all do until a
+    /// new machine is told to run, which it just was.
+    fn with_held(mut self, count: usize) -> Self {
+        let epoch = ParkEpoch::default();
+        for cpu in 0..count {
+            self = self.report(cpu, Report::Parked(epoch), Cpu::Parked(epoch));
+        }
+        self
     }
 
     /// What has to happen sooner or later for as long as it can.
@@ -789,12 +799,15 @@ impl World {
     }
 }
 
-/// Takes every action in every state that can be reached from `start`.
+/// Takes every action in every state that can be reached from `start`, in which the VM has just been
+/// told to run for the first time.
 fn explore(start: World) {
     let saves = start.budget.saves > 0;
     let mut seen = HashSet::new();
     let mut reached = BTreeSet::new();
-    let mut queue = VecDeque::from([(start, Vec::new())]);
+    let mut queue: VecDeque<_> = (0..=start.cpus.len())
+        .map(|held| (start.clone().with_held(held), Vec::new()))
+        .collect();
     while let Some((world, trace)) = queue.pop_front() {
         let _show = ShowOnPanic(&trace);
         let due = world.due();

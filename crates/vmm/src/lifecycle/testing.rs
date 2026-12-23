@@ -6,7 +6,7 @@ use primitive::VcpuId;
 
 use crate::lifecycle::facts::{Executor, ExitFacts, GuestExitEvent, StopCause};
 use crate::lifecycle::importing::Importing;
-use crate::lifecycle::running::{Running, Spawned};
+use crate::lifecycle::running::Spawned;
 use crate::lifecycle::step::{Next, Step};
 use crate::lifecycle::vmm::Vmm;
 use crate::vcpu::ParkEpoch;
@@ -32,7 +32,8 @@ fn next(step: Step) -> Vmm {
 }
 
 pub(crate) fn running(vcpus: u32) -> Vmm {
-    next(Running::start(Instant::now(), spawned(vcpus)))
+    let live = spawned(vcpus).into_live().expect("there are no faults");
+    next(live.run())
 }
 
 /// In the first round of parking, of which no vCPU has reported yet.

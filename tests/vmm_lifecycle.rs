@@ -336,6 +336,45 @@ fn api_starts_and_powers_off_a_vm() {
     assert!(!sock.exists());
 }
 
+/// A VM that has never run is paused like any other. That it can be saved makes for a VM that is
+/// ready to boot.
+#[test]
+fn a_built_vm_boots_once_it_is_resumed_here_or_elsewhere() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    const BOOTED: &str = "smp: Brought up 1 node, 2 CPUs";
+    let test = "a_built_vm_boots_once_it_is_resumed_here_or_elsewhere";
+    let vmm = Vmm::spawn(test, |dir| {
+        format!(
+            "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nlogger.target = \"stderr\"\n\n\
+             [machine]\ncpus = 2\nconsole = \"serial,stdio\"\n",
+            dir.join("api.sock").display()
+        )
+    });
+    let sock = vmm.dir.join("api.sock");
+    vmm.wait_until("the API socket", || sock.exists());
+    let boot = json!({ "kernel": kernel, "cmdline": IDLE_CMDLINE });
+    assert_eq!(api(&sock, "PUT", "/v1/boot", Some(boot)).0, 200);
+
+    let (status, error) = api(&sock, "POST", "/v1/build-vm", None);
+    assert_eq!(status, 200, "{error}");
+    assert_eq!(state(&sock), "paused");
+    for operation in ["/v1/build-vm", "/v1/start-vm"] {
+        let (status, error) = api(&sock, "POST", operation, None);
+        assert_eq!((status, &error["kind"]), (409, &json!("invalid_state")));
+    }
+    let snapshot = vmm.dir.join("snapshot");
+    assert_eq!(save(&sock, &snapshot).0, 200);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(vmm.console(), "");
+
+    assert_eq!(api(&sock, "POST", "/v1/resume-vm", None).0, 200);
+    vmm.wait_for_console(BOOTED);
+    let restored = spawn_restored(&format!("{test}-restored"), &snapshot, "resume = true");
+    restored.wait_for_console(BOOTED);
+}
+
 #[test]
 fn linux_enumerates_the_pci_bus() {
     let Some(kernel) = guest_kernel() else {
