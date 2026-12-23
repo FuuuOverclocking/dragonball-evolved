@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(target_arch = "x86_64")]
@@ -6,12 +7,17 @@ use kvm_bindings::{Msrs, kvm_fpu, kvm_lapic_state, kvm_mp_state, kvm_regs, kvm_r
 use kvm_ioctls::VcpuFd;
 use primitive::{Gpa, PioPort, VcpuId};
 
+use crate::kvm::clock::VcpuClock;
 use crate::kvm::error::{KvmError, KvmOp, kvm_op};
+use crate::kvm::state::StateLayout;
 
 /// Exclusive owner of a KVM vCPU file descriptor (`Send` to the dedicated vCPU thread).
 pub(crate) struct KvmVcpu {
     id: VcpuId,
     fd: VcpuFd,
+    pub(super) clock: VcpuClock,
+    /// What there is to save.
+    pub(super) layout: Arc<StateLayout>,
 }
 
 /// Owned or borrowed vCPU exit reason returned by [`KvmVcpu::run`].
@@ -59,8 +65,13 @@ pub(crate) enum VcpuExit<'a> {
 }
 
 impl KvmVcpu {
-    pub(crate) fn new(id: VcpuId, fd: VcpuFd) -> Self {
-        Self { id, fd }
+    pub(super) fn new(id: VcpuId, fd: VcpuFd, layout: Arc<StateLayout>) -> Self {
+        Self {
+            id,
+            fd,
+            clock: VcpuClock::default(),
+            layout,
+        }
     }
 
     pub(crate) fn id(&self) -> VcpuId {
@@ -179,9 +190,9 @@ impl KvmVcpu {
         self.fd.set_cpuid2(cpuid).map_err(kvm_op(KvmOp::SetCpuid2))
     }
 
-    #[cfg(test)]
-    pub(super) fn tsc_khz(&self) -> Result<u32, kvm_ioctls::Error> {
-        self.fd.get_tsc_khz()
+    /// Returns how fast the TSC of the guest counts.
+    pub(super) fn tsc_khz(&self) -> Result<u32, KvmError> {
+        self.fd.get_tsc_khz().map_err(kvm_op(KvmOp::GetTscKhz))
     }
 
     pub(crate) fn msrs(&self, msrs: &mut Msrs) -> Result<usize, KvmError> {

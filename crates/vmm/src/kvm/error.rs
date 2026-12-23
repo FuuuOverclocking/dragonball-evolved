@@ -34,6 +34,10 @@ pub(crate) enum KvmOp {
     SetUserMemoryRegion,
     /// KVM_ENABLE_CAP
     EnableCap,
+    /// KVM_GET_IRQCHIP
+    GetIrqchip,
+    /// KVM_SET_IRQCHIP
+    SetIrqchip,
     /// KVM_GET_PIT2
     GetPit2,
     /// KVM_SET_PIT2
@@ -54,6 +58,28 @@ pub(crate) enum KvmOp {
     GetSregs,
     /// KVM_SET_SREGS
     SetSregs,
+    /// KVM_GET_XSAVE2
+    GetXsave,
+    /// KVM_SET_XSAVE
+    SetXsave,
+    /// KVM_GET_XCRS
+    GetXcrs,
+    /// KVM_SET_XCRS
+    SetXcrs,
+    /// KVM_GET_DEBUGREGS
+    GetDebugRegs,
+    /// KVM_SET_DEBUGREGS
+    SetDebugRegs,
+    /// KVM_GET_VCPU_EVENTS
+    GetVcpuEvents,
+    /// KVM_SET_VCPU_EVENTS
+    SetVcpuEvents,
+    /// KVM_GET_ONE_REG (shadow stack pointer)
+    GetSsp,
+    /// KVM_SET_ONE_REG (shadow stack pointer)
+    SetSsp,
+    /// KVM_GET_TSC_KHZ
+    GetTscKhz,
     /// KVM_GET_FPU
     GetFpu,
     /// KVM_SET_FPU

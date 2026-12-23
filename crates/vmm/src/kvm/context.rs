@@ -1,19 +1,24 @@
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use kvm_bindings::KVM_API_VERSION;
 #[cfg(target_arch = "x86_64")]
-use kvm_bindings::{CpuId, KVM_CAP_VCPU_ATTRIBUTES, KVM_MAX_CPUID_ENTRIES};
+use kvm_bindings::{CpuId, KVM_CAP_VCPU_ATTRIBUTES, KVM_CAP_XSAVE2, KVM_MAX_CPUID_ENTRIES};
 use kvm_ioctls::Kvm;
 
 use crate::kvm::capability::REQUIRED_CAPS;
+use crate::kvm::state;
 
 pub struct KvmContext {
     pub fd: Kvm,
     #[cfg(target_arch = "x86_64")]
     supported_cpuid: CpuId,
+    /// The MSRs that make up the state of a vCPU.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) state_msrs: Arc<[u32]>,
 }
 
 impl KvmContext {
@@ -39,22 +44,36 @@ impl KvmContext {
             "missing required KVM capabilities: {missing:?}"
         );
 
-        // Has the TSC offset of a vCPU, since Linux 5.16. `Cap` lacks it.
+        // `Cap` lacks these. The first one has the TSC offset of a vCPU, since Linux 5.16, and the
+        // second one all of its extended state, since Linux 5.17.
         #[cfg(target_arch = "x86_64")]
-        ensure!(
-            fd.check_extension_raw(KVM_CAP_VCPU_ATTRIBUTES.into()) > 0,
-            "missing required KVM capability: vCPU attributes"
-        );
+        for (cap, name) in [
+            (KVM_CAP_VCPU_ATTRIBUTES, "vCPU attributes"),
+            (KVM_CAP_XSAVE2, "KVM_GET_XSAVE2"),
+        ] {
+            ensure!(
+                fd.check_extension_raw(cap.into()) > 0,
+                "missing required KVM capability: {name}"
+            );
+        }
 
         #[cfg(target_arch = "x86_64")]
         let supported_cpuid = fd
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .context("query KVM supported CPUID")?;
+        #[cfg(target_arch = "x86_64")]
+        let state_msrs = state::state_msrs(
+            fd.get_msr_index_list()
+                .context("query the MSRs KVM supports")?
+                .as_slice(),
+        );
 
         Ok(Self {
             fd,
             #[cfg(target_arch = "x86_64")]
             supported_cpuid,
+            #[cfg(target_arch = "x86_64")]
+            state_msrs,
         })
     }
 

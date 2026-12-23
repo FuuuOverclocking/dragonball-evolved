@@ -10,6 +10,9 @@
 //!   and sets it again once its TSC is right. A deadline that passed in between, before the clock
 //!   was frozen, then interrupts at once.
 //!
+//! A machine restored from a snapshot goes on the same way: it looks as if it had been frozen just
+//! now, with the clocks at what they were.
+//!
 //! A local APIC timer that counts down instead of waiting for a deadline is left alone, so it may
 //! fire early by the length of the pause. Stopping it takes writing the whole local APIC, which
 //! would lose an interrupt that arrives meanwhile. Linux uses such a timer only if told not to use
@@ -30,7 +33,8 @@ use crate::kvm::error::{KvmError, KvmOp, kvm_op};
 use crate::kvm::vcpu::KvmVcpu;
 use crate::kvm::vm::KvmVm;
 
-const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
+pub(super) const MSR_IA32_TSC: u32 = 0x10;
+pub(super) const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
 
 /// Mode of a PIT channel that does not count. KVM itself uses it for a PIT nobody has programmed.
 const PIT_MODE_STOPPED: u8 = 0xff;
@@ -50,13 +54,60 @@ pub(crate) struct PausedCycles(u64);
 pub(crate) struct FrozenClock {
     kvmclock: u64,
     host_tsc: u64,
-    /// The PIT before it was stopped, if it was running.
-    pit: Option<kvm_pit_state2>,
+    /// The PIT before it was stopped.
+    pit: kvm_pit_state2,
 }
 
-/// The TSC deadline of a parked vCPU, or 0 if there is none.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TscDeadline(u64);
+/// When the TSCs of a VM stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrozenTsc {
+    host: u64,
+    /// What every TSC leaves out by then, or will once its vCPU runs again.
+    paused: PausedCycles,
+}
+
+/// What a vCPU does about its clock by itself.
+#[derive(Debug, Default)]
+pub(super) struct VcpuClock {
+    /// What the TSC leaves out.
+    left_out: PausedCycles,
+    /// `Some` while the clock is stopped: the TSC deadline that was taken back, or 0.
+    stopped: Option<u64>,
+}
+
+impl VcpuClock {
+    /// Returns the deadline that was taken back, or 0 if there is none.
+    pub(super) fn deadline(&self) -> u64 {
+        self.stopped.unwrap_or(0)
+    }
+}
+
+impl FrozenClock {
+    /// Has clocks that show `kvmclock` stop now, with a PIT that was in the state `pit`.
+    pub(super) fn at_present(kvmclock: u64, pit: kvm_pit_state2) -> Self {
+        Self {
+            kvmclock,
+            host_tsc: host_tsc(),
+            pit,
+        }
+    }
+
+    /// Returns when the TSCs stopped, given what all pauses before this one add up to.
+    pub(crate) fn tsc(&self, paused: PausedCycles) -> FrozenTsc {
+        FrozenTsc {
+            host: self.host_tsc,
+            paused,
+        }
+    }
+
+    pub(super) fn kvmclock(&self) -> u64 {
+        self.kvmclock
+    }
+
+    pub(super) fn pit(&self) -> &kvm_pit_state2 {
+        &self.pit
+    }
+}
 
 fn host_tsc() -> u64 {
     // SAFETY: Every x86-64 CPU has a TSC, and Linux lets processes read it.
@@ -69,18 +120,13 @@ impl KvmVm {
     /// For when all vCPUs have parked.
     pub(crate) fn freeze_clock(&self) -> Result<FrozenClock, KvmError> {
         let pit = self.pit()?;
-        let running = pit.channels[0].mode != PIT_MODE_STOPPED;
-        if running {
+        if pit.channels[0].mode != PIT_MODE_STOPPED {
             let mut stopped = pit;
             stopped.channels[0].mode = PIT_MODE_STOPPED;
             self.set_pit(&stopped)?;
         }
         let clock = self.clock()?;
-        Ok(FrozenClock {
-            kvmclock: clock.clock,
-            host_tsc: host_tsc(),
-            pit: running.then_some(pit),
-        })
+        Ok(FrozenClock::at_present(clock.clock, pit))
     }
 
     /// Has the clocks go on from when they were frozen. Returns `paused` with this pause added,
@@ -96,45 +142,64 @@ impl KvmVm {
             ..Default::default()
         })?;
         let cycles = host_tsc().wrapping_sub(frozen.host_tsc);
-        if let Some(pit) = &frozen.pit {
-            self.set_pit(pit)?;
-        }
+        self.set_pit(&frozen.pit)?;
         Ok(PausedCycles(paused.0.wrapping_add(cycles)))
     }
 }
 
 impl KvmVcpu {
-    /// Has the TSC, which leaves out `before`, leave out `after` instead.
-    pub(crate) fn leave_out_cycles(
-        &self,
-        before: PausedCycles,
-        after: PausedCycles,
-    ) -> Result<(), KvmError> {
-        if before == after {
+    /// Takes back the TSC deadline, including one that has passed but not interrupted the vCPU yet.
+    /// Changes nothing if the clock is stopped already.
+    pub(crate) fn stop_clock(&mut self) -> Result<(), KvmError> {
+        if self.clock.stopped.is_some() {
             return Ok(());
         }
-        let offset = self.tsc_offset()?;
-        self.set_tsc_offset(offset.wrapping_sub(after.0.wrapping_sub(before.0)))
-    }
-
-    /// Takes back the TSC deadline, including one that has passed but not interrupted the vCPU yet.
-    pub(crate) fn take_tsc_deadline(&self) -> Result<TscDeadline, KvmError> {
         let mut msrs = deadline_msr(0);
         if self.msrs(&mut msrs)? != 1 {
             return Err(kvm_op(KvmOp::GetMsrs)(kvm_ioctls::Error::new(libc::EINVAL)));
         }
-        let deadline = TscDeadline(msrs.as_slice()[0].data);
-        if deadline.0 != 0 {
+        let deadline = msrs.as_slice()[0].data;
+        if deadline != 0 {
             self.write_tsc_deadline(0)?;
         }
-        Ok(deadline)
+        self.clock.stopped = Some(deadline);
+        Ok(())
     }
 
-    /// Sets a deadline that was taken back. The TSC must be right by now.
-    pub(crate) fn restore_tsc_deadline(&self, deadline: TscDeadline) -> Result<(), KvmError> {
-        if deadline.0 != 0 {
-            self.write_tsc_deadline(deadline.0)?;
+    /// Has the TSC leave out `paused`, and the clock go on if it is stopped.
+    pub(crate) fn start_clock(&mut self, paused: PausedCycles) -> Result<(), KvmError> {
+        if paused != self.clock.left_out {
+            let more = paused.0.wrapping_sub(self.clock.left_out.0);
+            self.set_tsc_offset(self.tsc_offset()?.wrapping_sub(more))?;
+            self.clock.left_out = paused;
         }
+        if let Some(deadline) = self.clock.stopped.take()
+            && deadline != 0
+        {
+            self.write_tsc_deadline(deadline)?;
+        }
+        Ok(())
+    }
+
+    /// Returns what the guest would have read from the TSC at `frozen`.
+    pub(super) fn frozen_tsc(&self, frozen: FrozenTsc) -> Result<u64, KvmError> {
+        let more = frozen.paused.0.wrapping_sub(self.clock.left_out.0);
+        let host = frozen.host.wrapping_sub(more);
+        Ok(host.wrapping_add(self.tsc_offset()?))
+    }
+
+    /// Has the TSC of a new vCPU show `tsc` at `frozen`, with the clock stopped since.
+    pub(super) fn restore_clock(
+        &mut self,
+        tsc: u64,
+        deadline: u64,
+        frozen: FrozenTsc,
+    ) -> Result<(), KvmError> {
+        self.set_tsc_offset(tsc.wrapping_sub(frozen.host))?;
+        self.clock = VcpuClock {
+            left_out: frozen.paused,
+            stopped: Some(deadline),
+        };
         Ok(())
     }
 
@@ -194,10 +259,9 @@ mod tests {
     use kvm_bindings::{Msrs, kvm_msr_entry};
     use primitive::VcpuId;
 
-    use super::{MSR_IA32_TSC_DEADLINE, PIT_MODE_STOPPED, PausedCycles, TscDeadline};
+    use super::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE, PIT_MODE_STOPPED, PausedCycles};
     use crate::kvm::{self, KvmContext, KvmVcpu, KvmVm};
 
-    const MSR_IA32_TSC: u32 = 0x10;
     const PAUSE: Duration = Duration::from_millis(200);
 
     /// Leaves room for a busy host, and still tells whether a clock has seen a pause.
@@ -224,15 +288,14 @@ mod tests {
     fn no_clock_sees_a_pause() {
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         let vm = KvmVm::create(&ctx).unwrap().create_irqchip().unwrap();
-        let vcpus = [0, 1].map(|id| vm.create_vcpu(VcpuId::new(id)).unwrap());
+        let mut vcpus = [0, 1].map(|id| vm.create_vcpu(VcpuId::new(id)).unwrap());
         let mut pit = vm.pit().unwrap();
         pit.channels[0].mode = PIT_MODE_PERIODIC;
         vm.set_pit(&pit).unwrap();
 
         let mut paused = PausedCycles::default();
         // Only the first vCPU takes note of the first pause.
-        for awake in [&vcpus[..1], &vcpus] {
-            let before = paused;
+        for awake in [1, 2] {
             let kvmclock = vm.clock().unwrap().clock;
             let tsc = read_msr(&vcpus[0], MSR_IA32_TSC);
 
@@ -240,11 +303,8 @@ mod tests {
             assert_eq!(vm.pit().unwrap().channels[0].mode, PIT_MODE_STOPPED);
             thread::sleep(PAUSE);
             paused = vm.thaw_clock(&frozen, paused).unwrap();
-            vcpus[0].leave_out_cycles(before, paused).unwrap();
-            if awake.len() == 2 {
-                vcpus[1]
-                    .leave_out_cycles(PausedCycles::default(), paused)
-                    .unwrap();
+            for vcpu in &mut vcpus[..awake] {
+                vcpu.start_clock(paused).unwrap();
             }
 
             assert_eq!(vm.pit().unwrap().channels[0].mode, PIT_MODE_PERIODIC);
@@ -267,7 +327,7 @@ mod tests {
         const APIC_TIMER: usize = 0x320;
         const TIMER_MODE_DEADLINE: i8 = 0b100;
 
-        let (_vm, _page, vcpu) = kvm::setup_real_mode_vcpu(&[0xf4]);
+        let (_vm, _page, mut vcpu) = kvm::setup_real_mode_vcpu(&[0xf4]);
         let ctx = KvmContext::from_dev_path("/dev/kvm").unwrap();
         vcpu.set_cpuid2(ctx.supported_cpuid()).unwrap();
         let mut lapic = vcpu.lapic().unwrap();
@@ -276,11 +336,17 @@ mod tests {
         lapic.regs[APIC_TIMER + 2] = TIMER_MODE_DEADLINE;
         vcpu.set_lapic(&lapic).unwrap();
 
-        assert_eq!(vcpu.take_tsc_deadline().unwrap().0, 0);
         let deadline = read_msr(&vcpu, MSR_IA32_TSC) + cycles(&vcpu, Duration::from_secs(3600));
-        vcpu.restore_tsc_deadline(TscDeadline(deadline)).unwrap();
-        assert_eq!(read_msr(&vcpu, MSR_IA32_TSC_DEADLINE), deadline);
-        assert_eq!(vcpu.take_tsc_deadline().unwrap().0, deadline);
-        assert_eq!(read_msr(&vcpu, MSR_IA32_TSC_DEADLINE), 0);
+        vcpu.write_tsc_deadline(deadline).unwrap();
+        // The second time, there is nothing left to take back, and nothing to forget.
+        for _ in 0..2 {
+            vcpu.stop_clock().unwrap();
+            assert_eq!(vcpu.clock.deadline(), deadline);
+            assert_eq!(read_msr(&vcpu, MSR_IA32_TSC_DEADLINE), 0);
+        }
+        for _ in 0..2 {
+            vcpu.start_clock(PausedCycles::default()).unwrap();
+            assert_eq!(read_msr(&vcpu, MSR_IA32_TSC_DEADLINE), deadline);
+        }
     }
 }

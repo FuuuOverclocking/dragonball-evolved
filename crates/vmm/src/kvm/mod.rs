@@ -12,6 +12,7 @@ mod context;
 mod convergence_tests;
 mod error;
 mod kick;
+mod state;
 mod vcpu;
 mod vm;
 

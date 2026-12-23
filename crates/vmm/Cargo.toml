@@ -19,12 +19,15 @@ oneshot.workspace = true
 pci.workspace = true
 primitive.workspace = true
 rustix.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 virtio.workspace = true
 vm-memory.workspace = true
 vm-superio.workspace = true
 vmm-sys-util.workspace = true
+zerocopy.workspace = true
 
 [dev-dependencies]
 arc-swap.workspace = true

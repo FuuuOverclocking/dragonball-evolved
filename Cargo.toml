@@ -28,7 +28,7 @@ iced-x86 = { version = "1.22.0", default-features = false, features = [
     "std",
     "code_asm",
 ] }
-kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
+kvm-bindings = { version = "0.14.2", features = ["fam-wrappers", "serde"] }
 kvm-ioctls = "0.25.1"
 libc = "0.2.191"
 linux-loader = { version = "0.14.0", default-features = false, features = [
@@ -69,6 +69,7 @@ vm-memory = { version = "0.18.0", features = [
 ] }
 vm-superio = "0.8.2"
 vmm-sys-util = "0.15.0"
+zerocopy = "0.8.63"
 
 [workspace.lints.rust]
 redundant_imports = "warn"

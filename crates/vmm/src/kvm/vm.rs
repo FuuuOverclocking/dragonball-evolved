@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use kvm_bindings::{
-    KVM_CAP_DISABLE_QUIRKS2, KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_IRQCHIP_IOAPIC,
+    KVM_CAP_DISABLE_QUIRKS2, KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_X86_TRIPLE_FAULT_EVENT,
+    KVM_CAP_XSAVE2, KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_IRQCHIP_IOAPIC,
     KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
     KVM_PIT_SPEAKER_DUMMY, KVM_X86_QUIRK_SLOT_ZAP_ALL, KvmIrqRouting, kvm_clock_data,
-    kvm_enable_cap, kvm_irq_routing_entry, kvm_pit_config, kvm_pit_state2,
+    kvm_enable_cap, kvm_irq_routing_entry, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
     kvm_userspace_memory_region,
 };
 use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
@@ -16,6 +18,7 @@ use vmm_sys_util::eventfd::EventFd;
 use crate::arch::x86_64::layout::{KVM_IDENTITY_MAP_START, KVM_TSS_START};
 use crate::kvm::context::KvmContext;
 use crate::kvm::error::{KvmError, KvmOp, kvm_op};
+use crate::kvm::state::StateLayout;
 use crate::kvm::vcpu::KvmVcpu;
 
 /// Pins of the in-kernel IOAPIC, which GSIs `0..IOAPIC_PINS` are wired to.
@@ -56,6 +59,7 @@ pub(crate) struct IrqchipReady;
 /// Exclusive owner of a KVM VM file descriptor.
 pub(crate) struct KvmVm<S = IrqchipReady> {
     fd: VmFd,
+    layout: Arc<StateLayout>,
     _state: PhantomData<S>,
 }
 
@@ -75,8 +79,26 @@ impl KvmVm<NoIrqchip> {
         let tss_addr = usize::try_from(KVM_TSS_START.raw()).expect("TSS address fits in usize");
         fd.set_tss_address(tss_addr)
             .map_err(kvm_op(KvmOp::SetTssAddr))?;
+        // These have KVM tell apart what is pending in a vCPU, so that reading its state does not
+        // change it, and nothing of it is lost.
+        for cap in [KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_X86_TRIPLE_FAULT_EVENT] {
+            if fd.check_extension_raw(cap.into()) > 0 {
+                let enable = kvm_enable_cap {
+                    cap,
+                    args: [1, 0, 0, 0],
+                    ..Default::default()
+                };
+                fd.enable_cap(&enable).map_err(kvm_op(KvmOp::EnableCap))?;
+            }
+        }
+        let layout = StateLayout {
+            msrs: Arc::clone(&ctx.state_msrs),
+            xsave_size: usize::try_from(fd.check_extension_raw(KVM_CAP_XSAVE2.into()))
+                .unwrap_or_default(),
+        };
         Ok(Self {
             fd,
+            layout: Arc::new(layout),
             _state: PhantomData,
         })
     }
@@ -110,6 +132,7 @@ impl KvmVm<NoIrqchip> {
             .map_err(kvm_op(KvmOp::CreatePit2))?;
         Ok(KvmVm {
             fd: self.fd,
+            layout: self.layout,
             _state: PhantomData,
         })
     }
@@ -153,7 +176,23 @@ impl KvmVm<IrqchipReady> {
             .fd
             .create_vcpu(u64::from(id.raw()))
             .map_err(kvm_op(KvmOp::CreateVcpu))?;
-        Ok(KvmVcpu::new(id, fd))
+        Ok(KvmVcpu::new(id, fd, Arc::clone(&self.layout)))
+    }
+
+    /// Returns the state of the PIC or IOAPIC called `chip_id`.
+    pub(super) fn irqchip(&self, chip_id: u32) -> Result<kvm_irqchip, KvmError> {
+        let mut chip = kvm_irqchip {
+            chip_id,
+            ..Default::default()
+        };
+        self.fd
+            .get_irqchip(&mut chip)
+            .map_err(kvm_op(KvmOp::GetIrqchip))?;
+        Ok(chip)
+    }
+
+    pub(super) fn set_irqchip(&self, chip: &kvm_irqchip) -> Result<(), KvmError> {
+        self.fd.set_irqchip(chip).map_err(kvm_op(KvmOp::SetIrqchip))
     }
 
     pub(super) fn pit(&self) -> Result<kvm_pit_state2, KvmError> {

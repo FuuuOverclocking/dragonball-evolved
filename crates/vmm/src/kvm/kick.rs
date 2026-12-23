@@ -112,6 +112,10 @@ impl BoundVcpu {
     pub(crate) fn vcpu(&self) -> &KvmVcpu {
         &self.vcpu
     }
+
+    pub(crate) fn vcpu_mut(&mut self) -> &mut KvmVcpu {
+        &mut self.vcpu
+    }
 }
 
 impl Drop for BoundVcpu {

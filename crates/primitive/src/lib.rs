@@ -14,6 +14,7 @@
 //!   reconstruct the identical ledger from recorded entries in any order.
 
 mod address;
+mod blob;
 mod gpa;
 mod id;
 mod id_ledger;
@@ -25,6 +26,7 @@ mod range;
 mod range_ledger;
 
 pub use crate::address::Address;
+pub use crate::blob::Blob;
 pub use crate::gpa::Gpa;
 pub use crate::id::{BackingId, MemslotId, RegionId, VcpuId};
 pub use crate::id_ledger::{Id, IdLedger, IdLedgerError};
