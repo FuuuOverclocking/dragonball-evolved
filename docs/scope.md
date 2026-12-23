@@ -106,7 +106,7 @@ spec: 1.4, 支持 packed ring
 - precopy, postcopy
 - dirty log, dirty ring
 - vfio 设备迁移 (v2)
-- VMGenID
+- VMGenID, vmclock
 
 ## 8. 安全 / 可观测 / 管理
 
