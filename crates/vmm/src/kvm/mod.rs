@@ -2,6 +2,8 @@
 //!
 //! Only modules inside `kvm/` may `use kvm_ioctls`. Other `vmm` modules may construct
 //! `kvm_bindings` register structs, but must submit them through [`KvmVm`] or [`KvmVcpu`].
+//!
+//! Every ioctl has to be allowed in `threads`, for the threads that use it.
 
 mod capability;
 mod clock;

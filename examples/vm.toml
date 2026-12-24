@@ -5,6 +5,9 @@ extends = "./base-vm.toml"
 id = "fuu-vm"
 api_sock = "/tmp/fuu-vm/api.sock"
 kvm_dev = "/dev/my_kvm"
+## What happens to a thread of the VMM that uses a system call it has no need for: the VMM ends
+## ("enforce", the default), the kernel only logs it ("log"), or nobody notices ("off").
+# seccomp = "log"
 
 [machine]
 cpus = 2

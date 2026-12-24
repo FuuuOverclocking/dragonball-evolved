@@ -159,7 +159,7 @@ loop {
 
 - **理由**:
   1. 让 "`Paused` 期间无设备在活动" 成为编译期所有权事实而非标志位约定, 快照导出零锁、零竞态;
-  2. 避免 `Resume` 重建线程与 `io_uring` 的延迟, 且 `vmm-main` 进入 `Owned` 安装窄 seccomp 后无需保留 `clone` / `io_uring_setup` 权限 (`docs/drafts/lifecycle-survey.md` Q2/Q8).
+  2. 避免 `Resume` 重建线程与 `io_uring` 的延迟, 且 `vmm-main` 进入 `Owned` 安装窄 seccomp 后无需保留 `clone` / `io_uring_setup` 权限 (`docs/drafts/lifecycle-survey.md` Q2/Q8). 后半条已不成立: seccomp 定案后 `vmm-main` 保留 `clone` (`docs/drafts/seccomp.md` Q1).
 - **依据**: `docs/drafts/lifecycle-survey.md` Q2 (crosvm `BlockAsync` 正例与 Firecracker `pause_vm` 不停 Worker 的反例 B7)、`crates/memory/src/lease.rs:254-285`、`crates/memory/src/qsbr.rs:243-310`.
 
 ### 3.1 核心原则: `Core` 是权限包
@@ -236,7 +236,7 @@ loop {
 
 ### 3.7 代价与边界
 
-- **运行期热插设备需要新 Worker**: 因 `vmm-main` 进入 `Owned` 安装窄 seccomp 后不再保留 `clone` / `io_uring_setup`, 未来支持运行期热插设备时, 新建 Worker 线程交给独立的单线程 spawner (`docs/drafts/lifecycle-survey.md` Q8); 基线不包含热插, 暂不需要.
+- **运行期热插设备需要新 Worker**: 因 `vmm-main` 进入 `Owned` 安装窄 seccomp 后不再保留 `clone` / `io_uring_setup`, 未来支持运行期热插设备时, 新建 Worker 线程交给独立的单线程 spawner (`docs/drafts/lifecycle-survey.md` Q8); 基线不包含热插, 暂不需要. (2026-12-23: seccomp 定案后 `vmm-main` 保留 `clone`, 不再需要 spawner, 见 `docs/drafts/seccomp.md` Q1.)
 - **多设备共享 Worker**: 设备数量较少时每设备/队列组常驻一个线程与 ring 开销可忽略; 未来设备数量很多时, 可让多个设备共享一个 Worker 线程, 每个设备的 `Core` 仍独立按值借还, 上述协议保持不变.
 
 ---

@@ -9,7 +9,7 @@ disallowed-macros = [
     { path = "log::log", reason = "use the level-specific logger macros" },
 ]
 
-# The `threads` crate lists all threads of the process. Tests may create others,
+# The `threads` crate lists all threads of the process and confines them. Tests may create others,
 # and say so at the top of the crate.
 disallowed-methods = [
     { path = "std::thread::spawn", reason = "add the thread to `threads`" },

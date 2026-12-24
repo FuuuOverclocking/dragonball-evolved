@@ -29,7 +29,7 @@ pub fn start(api_sock: impl AsRef<Path>, vmm_client: VmmClient) -> Result<ApiSer
 
         match res {
             Ok(_) => info_unlimited!("API server shutdown gracefully"),
-            Err(e) => error_unlimited!("API server shutdown with error: {:?}", e),
+            Err(e) => error_unlimited!("API server shutdown with error: {e:#}"),
         }
     };
 

@@ -1,11 +1,12 @@
 use std::os::fd::RawFd;
 
 use anyhow::{Context, Result};
-use api::config::Config;
+use api::config::{Config, SeccompMode};
 use logger_backend::FlushGuard;
 use rustix::event::{self, EventfdFlags};
 use rustix::io::Errno;
 use rustix::process::{self, Resource};
+use threads::Mode;
 
 use crate::signals::ShutdownSignals;
 
@@ -20,6 +21,16 @@ pub fn init(cfg: &Config) -> Result<(FlushGuard, ShutdownSignals)> {
     // thread, the log thread included, or the kernel stops taking the shortcut
     // described below.
     expand_fdtable().context("pre-expand fd table")?;
+
+    limit_malloc_arenas();
+
+    // Before the first thread, because those that exist already are not confined.
+    let mode = match cfg.dragonball.seccomp {
+        SeccompMode::Enforce => Mode::Enforce,
+        SeccompMode::Log => Mode::Log,
+        SeccompMode::Off => Mode::Off,
+    };
+    threads::init(mode).context("prepare the threads of the process")?;
 
     // Install the handlers of the signals that shut the VMM down and block
     // them, so that every thread spawned from now on inherits the mask. This
@@ -42,6 +53,21 @@ pub fn init(cfg: &Config) -> Result<(FlushGuard, ShutdownSignals)> {
     logger_backend::install_panic_hook();
 
     Ok((flush_guard, shutdown_signals))
+}
+
+/// Sets how many arenas `malloc` may use to what it would choose by itself.
+///
+/// Otherwise it looks up the number of CPUs once it has created eight, on whatever thread that
+/// happens, and most threads are not allowed to open files.
+fn limit_malloc_arenas() {
+    // SAFETY: This only reads a system parameter.
+    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1);
+    let arenas = cpus
+        .saturating_mul(8)
+        .try_into()
+        .unwrap_or(libc::c_int::MAX);
+    // SAFETY: This changes a number in the allocator, which takes its lock for that.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, arenas) };
 }
 
 // This is a best-effort solution to the latency induced by the RCU

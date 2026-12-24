@@ -4,5 +4,15 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 
+[dependencies]
+kvm-bindings.workspace = true
+libc.workspace = true
+seccomp.workspace = true
+vmm-sys-util.workspace = true
+
+[dev-dependencies]
+logger-backend.workspace = true
+seccompiler.workspace = true
+
 [lints]
 workspace = true

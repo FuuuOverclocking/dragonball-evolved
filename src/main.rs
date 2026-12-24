@@ -17,7 +17,7 @@ async fn main() -> Result<ExitCode> {
         cmds::run_subcommand(cmd).await?;
         return Ok(ExitCode::SUCCESS);
     }
-    // Setup process environment, including signal handling, logging, etc.
+    // Setup process environment, including signal handling, logging, seccomp, etc.
     let (_flush_guard, shutdown_signals) = init::init(&cfg).context("init vmm environment")?;
 
     info_unlimited!("Dragonball starting, version = {VERSION_LONG}, config = {cfg:?}");
@@ -41,6 +41,8 @@ async fn start(mut cfg: api::config::Config, shutdown_signals: ShutdownSignals) 
             let srv = api_server::start(sock, vmm_client.clone()).context("start api server")?;
             api_server = Some(srv);
         }
+        // Last, because all threads created after this are confined in the same way.
+        threads::MAIN.confine().context("confine the main thread")?;
         anyhow::Ok(())
     };
     if let Err(e) = setup.await {

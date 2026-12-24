@@ -55,4 +55,4 @@ crates/vmm/src/
 | B. 每个任务一个 `std` 线程, 用 oneshot 回传结果 | 线程名可控; 进程退出时直接回收 | 要自己处理 panic 与结果回传; seccomp 问题同 A |
 | C. 启动时创建的专用 spawner 线程 | 线程在安装 seccomp 之前创建, 两者兼容 | 代码最多; 任务串行 |
 
-**采用 B** (2026-12-22, 随快照实现, `crates/vmm/src/task.rs`): A 依赖以后要替换的 tokio 运行时; B 的 panic 与结果回传由 oneshot 一并解决, 发送端被丢弃就说明任务 panic 了. 丢弃 `Task` 只置取消标志, 不等待线程. 安装 seccomp 时再考虑换成 C. 读取内核镜像也可以改为这样的任务, 与 KVM 初始化同时进行.
+**采用 B** (2026-12-22, 随快照实现, `crates/vmm/src/task.rs`): A 依赖以后要替换的 tokio 运行时; B 的 panic 与结果回传由 oneshot 一并解决, 发送端被丢弃就说明任务 panic 了. 丢弃 `Task` 只置取消标志, 不等待线程. seccomp 也不需要 C: `vmm-main` 的规则允许创建线程 (`docs/drafts/seccomp.md` Q1). 读取内核镜像也可以改为这样的任务, 与 KVM 初始化同时进行.

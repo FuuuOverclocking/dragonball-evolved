@@ -1,6 +1,6 @@
-# seccomp (草案)
+# seccomp
 
-> 状态: 方案待确认 (2026-12-23), 未实现. §2 的四项需要用户决定.
+> 状态: 已实现 (2026-12-23), §2 的四项均采用推荐方案. 实现: `crates/seccomp` (机制), `crates/threads` (线程与规则).
 >
 > 前置: `docs/drafts/signals.md` S4 (SIGSYS), `docs/drafts/threading.md` §5 (后台任务的线程).
 
@@ -14,7 +14,7 @@
 - **按角色细分是纵深防御**: 被攻破的 Worker 或 vCPU 不能直接打开文件或创建线程, 要多绕一步. 值得做, 但不值得为它引入复杂的机制.
 - seccomp 看不到指针指向的内容, 所以不能限制路径. 限制能打开哪些文件要靠 landlock 或 mount namespace.
 
-## 2. 需要决定的问题
+## 2. 决定
 
 ### Q1. 过滤器如何随线程继承
 
@@ -47,7 +47,7 @@
 seccomp = "enforce"     # 默认; "log": 放行并记入内核日志, 用来找缺漏; "off": 调试用
 ```
 
-- crash log 要补上系统调用号 (`si_syscall`), 每个角色都要放行 crash log 自己用到的系统调用.
+- crash log 记录系统调用号 (`si_syscall`), 每个角色都放行 crash log 自己用到的系统调用.
 - 若 crash log 自己违规, 内核会改用默认动作终止进程, 不会死循环.
 
 ### Q3. 按哪些角色划分
@@ -67,9 +67,9 @@ seccomp = "enforce"     # 默认; "log": 放行并记入内核日志, 用来找�
 | `signals` | 12 | `read`, `rt_sigreturn` |
 | `main` | 装上之后约 20 | `clone` (退出时 tokio 创建的线程沿用它的规则), `unlink` |
 
-推荐就按这张表划分, 并让 vCPU, 两种 Worker 与 `console` 不能打开任何文件. 这需要先去掉两处隐藏的 `openat`:
+就按这张表划分. vCPU, 两种 Worker, `console`, `api-server` 与 `signals` 不能打开任何文件. 为此去掉了两处隐藏的 `openat`:
 
-- **panic 时的回溯**: 现在由出错线程解析符号, 会读 `/proc/self/maps`, 可执行文件与 libc. 若不处理, Worker 的 panic 会从局部故障变成整个 VMM 被 SIGSYS 终止. 改为出错线程只记录地址, 交给 `logger` 线程解析.
+- **panic 时的回溯**: 解析符号要读 `/proc/self/maps`, 可执行文件与 libc. 若由出错线程来做, Worker 的 panic 会从局部故障变成整个 VMM 被 SIGSYS 终止. 所以出错线程只记录地址, 由 `logger` 线程解析 (`logger_backend::install_panic_hook`).
 - **glibc 的 `malloc`**: 第 9 个 arena 出现时读一次 `/sys/devices/system/cpu/online`, 落在哪个线程不确定. 启动时用 `mallopt(M_ARENA_MAX)` 设好上限就不再读 (已实测), 上限取与默认相同的 8 倍核数.
 
 ### Q4. 用什么生成 BPF
@@ -81,9 +81,13 @@ seccomp = "enforce"     # 默认; "log": 放行并记入内核日志, 用来找�
 
 ## 3. 实现要点
 
-- **位置**: `crates/seccomp` 只有机制 (规则类型, 编译, 安装, 三种模式), 不含 KVM 的内容. 规则表是纯数据, 放在创建线程的地方: `vmm` 管自己的线程, 根包管 `main`, `api-server`, `signals`; `logger` 的也由根包提供. 这与 `docs/crates.md` 目前的描述 (角色在 `seccomp` crate 里) 不同, 确认后一并修改.
-- **先编译后安装**: 所有过滤器在启动时编译好, 失败就不启动. `vmm-main` 装不上时启动失败; 其他线程装不上按线程创建失败或 panic 的既有路径处理, 绝不在没有过滤器的情况下继续.
-- **包含关系用测试保证**: 单元测试检查 `vmm-main` 的规则包含它创建的每个角色的规则. 否则子线程会被继承来的过滤器拦下.
+- **一张表**: `crates/threads` 列出进程的全部线程及各自的规则, 是查找 "有哪些线程" 的地方. 新增线程要在那里登记, 否则 clippy 报错. 例外是 tokio 运行阻塞任务的线程: `main` 用它们等待其他线程结束, 沿用 `main` 的过滤器.
+- **过滤器是全局的, 不作为参数传递**: 过滤器只会收走权限, 不给予任何权限, 所以不需要用持有的值来表达. 逐层传递要改动从 `main` 到每个 `spawn` 之间的函数签名, 却换不来约束. `threads::init` 在创建第一个线程之前编译全部过滤器, 失败就不启动; 此后不再变化.
+- **没有调用 `threads::init` 的进程不受限**: 单元测试因此不用改. 产品漏掉这一步, 由核对 `/proc` 的端到端测试发现.
+- **装不上就终止进程**: 与违规时一致, 绝不在没有自己的过滤器的情况下继续. 此时线程要做的事还没有开始, 不能走它自己的故障路径. panic hook 先记下原因. `main` 装不上时, 启动失败.
+- **KVM ioctl 的编号**: `vmm` 新用一个 ioctl 时, 要在 `threads` 里登记.
+- **包含关系由构造保证**: `vmm-main` 的规则就是它自己需要的与它创建的每个角色的规则的并集, 不会漏掉谁. 否则子线程会被继承来的过滤器拦下.
+- **`tgkill` 只许发给本进程**: 规则里写着进程号, 所以只能由要被限制的进程自己编译.
 - `clone` 与 `clone3` 都要放行: glibc 先试 `clone3`. 它的标志在指针后面, 无法检查, 所以能创建线程的角色也能 `fork`; 由于并集里没有 `execve`, 危害有限.
 
 ### 3.1 实测看不到, 但必须放行的
@@ -95,14 +99,12 @@ seccomp = "enforce"     # 默认; "log": 放行并记入内核日志, 用来找�
 
 ### 3.2 测试
 
-- 现有的真实 guest 测试默认就在 `enforce` 下运行, 覆盖正常路径.
-- 每个角色: 在子进程中装上过滤器, 发起一个不许的系统调用, 检查以 SIGSYS 终止, 并且 crash log 有线程名与系统调用号.
-- 每个角色在过滤器下 panic, 检查 Worker 的 panic 仍是局部故障, 且回溯完整.
-- 规则表只对当前 glibc 实测过. 换 libc 或升级依赖后, 先在 `log` 模式下跑一遍全部测试.
+- 真实 guest 的测试默认就在 `enforce` 下运行, 覆盖正常路径. 其中一项从 `/proc` 检查三种模式下每个线程的过滤器个数.
+- 每个线程 (`crates/threads/tests/confined.rs`, 遍历整张表): 在子进程中按产品里的创建关系启动它, 然后
+  - 执行程序, 以及打开文件 (不许打开文件的角色): 以 SIGSYS 终止, crash log 有线程名与系统调用号;
+  - panic: 只有这个线程结束, 且日志有带函数名的回溯.
+- 装不上过滤器 (让内核对 `seccomp` 返回 `ENOMEM`): 进程以 SIGABRT 终止, 日志有原因.
+- 规则表只对当前 glibc (2.43, x86-64) 实测过. 换 libc 或升级依赖后, 用 `seccomp = "log"` 运行, 从内核日志中找缺漏.
+- 本机的容器不提供 `clone3`, 所以测试只走到 `clone`; `clone3` 是按 glibc 的已知行为放行的, 没有实测.
 
-## 4. 实现顺序
-
-1. 去掉隐藏的 `openat` (回溯与 `malloc`), crash log 记录系统调用号. 不依赖 seccomp, 可以单独提交.
-2. `crates/seccomp`, 配置项, 以及 vCPU 与 Worker 的规则.
-3. `vmm-main`, `snapshot`, `console`.
-4. `main`, `api-server`, `signals`, `logger`.
+`/proc` 中可能还有名为 `kvm-nx-lpage-recovery` 的线程, 它属于 KVM, 只在内核中运行.

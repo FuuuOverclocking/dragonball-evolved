@@ -973,6 +973,14 @@ dependencies = [
 [[package]]
 name = "threads"
 version = "0.1.0"
+dependencies = [
+ "kvm-bindings",
+ "libc",
+ "logger-backend",
+ "seccomp",
+ "seccompiler",
+ "vmm-sys-util",
+]
 
 [[package]]
 name = "tokio"

@@ -85,7 +85,7 @@
   - `ShutdownSignals::listen` 在 `vmm::start` 返回 `SignalForwarder` 之后创建 `signals` 线程. 之间到达的信号处于挂起状态, 线程解除屏蔽后立即投递, 不会丢.
   - `signals` 线程读取失败时 (写端从不关闭, 实际不可达), 把三个信号恢复为默认动作, 然后停在 `park` 中而不退出. 它是唯一能接收这些信号的线程, 留着它, 下一个信号就会按默认动作终止进程, 进程不会对停机信号失聪.
   - rustix 的 sigaction 与 sigprocmask 只在实验性的 `rustix::runtime` 中提供, 因此这部分沿用 libc, 与 crash log 的取舍一致.
-- D 解决不了的: 同步信号 (SIGSEGV、SIGBUS、seccomp 的 SIGSYS) 只能在出错线程处理; 用 `tgkill` 定向发给已屏蔽线程的信号会一直挂在那个线程上; 将来 seccomp 需要为 `signals` 线程单列一个很窄的角色.
+- D 解决不了的: 同步信号 (SIGSEGV、SIGBUS、seccomp 的 SIGSYS) 只能在出错线程处理; 用 `tgkill` 定向发给已屏蔽线程的信号会一直挂在那个线程上; seccomp 为 `signals` 线程单列了一个很窄的角色.
 - 调试提示: gdb 默认会在 vCPU kick 信号上停住, 需要 `handle SIG34 nostop noprint pass` (编号取决于 libc 的 `SIGRTMIN`).
 
 ### S2 SIGXFSZ (已决: 忽略)
@@ -104,7 +104,7 @@
 
 - 选项: `SECCOMP_RET_KILL_PROCESS` (简单, 但没有现场); `SECCOMP_RET_TRAP` 产生 SIGSYS, 由 crash handler 记录 `si_syscall` 后 re-raise (Firecracker 和 Cloud Hypervisor 都支持).
 - 若选 TRAP, crash handler 需要补充打印 `si_syscall`/`si_arch`. 各线程角色的规则都要放行 `rt_sigreturn`; crash 路径需要 `write`/`nanosleep`/`rt_sigaction`/`tgkill`; `vmm-main` 需要 `tgkill` (kick).
-- 触发时机: Step 3 seccomp.
+- 决定 (2026-12-23): `TRAP`, crash log 打印系统调用号后以 SIGSYS 终止. 已随 seccomp 实现 (`docs/drafts/seccomp.md` Q2).
 
 ### S5 SIGBUS 分类
 

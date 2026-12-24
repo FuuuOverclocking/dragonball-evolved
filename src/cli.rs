@@ -260,13 +260,12 @@ mod tests {
         let mut config = Config {
             dragonball: ProcessConfig {
                 id: Some("from-file".into()),
-                api_sock: None,
-                kvm_dev: None,
                 logger: LoggerConfig {
                     level: Some(LevelFilter::Warn),
                     show_tid: Some(true),
                     ..Default::default()
                 },
+                ..Default::default()
             },
             ..Default::default()
         };

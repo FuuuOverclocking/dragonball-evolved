@@ -17,27 +17,28 @@
 
 | Crate | 状态 | 职责 | 工作区依赖 | 关键外部依赖 |
 | :--- | :--- | :--- | :--- | :--- |
-| `dragonball-evolved` | 已有 | 根包: 命令行, API server, 进程装配 | `api`, `hyper-uds`, `logger`, `logger-backend`, `vmm`, `seccomp` | `tokio`, `clap` |
+| `dragonball-evolved` | 已有 | 根包: 命令行, API server, 进程装配 | `api`, `hyper-uds`, `logger`, `logger-backend`, `vmm`, `threads` | `tokio`, `clap` |
 | `api` | 已有 | 控制面契约 (DTO, `VmmRequest`), 默认无 feature | `api-macros` | 可选 `serde`, `schemars`, `oneshot` |
 | `api-schema` | 已有 | JSON Schema / OpenAPI 导出 | `api` | `schemars` |
 | `hyper-uds` | 已有 | UDS 上的 HTTP 传输 | - | `tokio`, `http` |
 | `logger` | 已有 | 限流日志门面 | - | `log` |
-| `logger-backend` | 已有 | 日志后端与 crash handler | `api` (无 feature) | `rustix`, `libc` |
+| `logger-backend` | 已有 | 日志后端与 crash handler | `api` (无 feature), `threads` | `rustix`, `libc` |
 | `primitive` | 已有 | 强类型硬件坐标/ID (`Gpa`, `PioPort`, `Gsi`, `MsiMessage`, `Bdf`, `MemslotId`, `VcpuId`, `DeviceId` 等) 与可重放的不可变区间/ID 账本 | - | `serde`, `thiserror` |
 | `acpi` | 规划, 暂留在 `vmm::arch::x86_64::acpi`, 有第二个使用者时再拆 | 由纯拓扑描述生成 RSDP, XSDT, FACP, MADT, MCFG 与 DSDT AML 字节 | `primitive` | `acpi_tables` (仅 `aml`), `thiserror` |
 | `pci` | 已有 (ECAM, 配置空间, BAR, MSI-X, 总线 0) | 配置空间, BAR 编址与有效地址投影, ECAM 解码, MSI-X 表/PBA 纯状态机 (后续被 virtio-pci, vfio-pci 共用) | `primitive` | `serde`, `thiserror` |
 | `memory` | 已有 | 纯数据 `MemoryPlan` 及其 diff; 宿主 `mmap` 后备与无锁 guest 内存视图 | `primitive`, `api` (可选, 无 feature) | `rustix`, `vm-memory` |
 | `virtio` | 已有 (传输层, 队列, `blk`, `console`) | Virtio 1.4 队列与特性协商, virtio-pci 现代传输层, 基线设备 `blk` / `console` (控制态与 Worker 分离) | `primitive`, `pci`, `memory`, `logger`, `api` (可选, 无 feature) | `virtio-queue`, `libc`, `rustix`, `vmm-sys-util` (仅 `EventFd`) |
-| `seccomp` | 规划 | 按线程角色 (vmm-main, vCPU, 设备 Worker, API server) 编译并安装 BPF 规则 | - | `rustix` / `libc` |
-| `vmm` | 已有骨架 | 生命周期状态机 (`docs/lifecycle.md`), 纯决策层, KVM `Owner`, x86_64 引导与传统设备 (`ttyS0`, ACPI PM), 宿主字符端点, vCPU 线程, 快照编排 | `api` (`request`), `primitive`, `acpi`, `pci`, `memory`, `virtio`, `seccomp`, `logger` | `kvm-ioctls`, `kvm-bindings`, `linux-loader`, `vm-superio`, `tokio` |
+| `seccomp` | 已有 | 描述, 编译并安装线程的 BPF 规则 (`docs/drafts/seccomp.md`) | - | `seccompiler`, `libc` |
+| `threads` | 已有 | 进程的全部线程: 名字, seccomp 规则与创建方法 | `seccomp` | `kvm-bindings` (仅结构体大小), `libc` |
+| `vmm` | 已有骨架 | 生命周期状态机 (`docs/lifecycle.md`), 纯决策层, KVM `Owner`, x86_64 引导与传统设备 (`ttyS0`, ACPI PM), 宿主字符端点, vCPU 线程, 快照编排 | `api` (`request`), `primitive`, `acpi`, `pci`, `memory`, `virtio`, `threads`, `logger` | `kvm-ioctls`, `kvm-bindings`, `linux-loader`, `vm-superio`, `tokio` |
 
 ## 3. 依赖规则
 
 1. `api` 是工作区的叶子 crate, 不依赖工作区内其他 crate (自身的 `api-macros` 除外).
-2. 只有根包 `dragonball-evolved` 可以依赖 `logger-backend`; 其他 crate 只依赖 `logger`.
-3. 只有 `vmm` 可以依赖 `kvm-ioctls` / `kvm-bindings`.
+2. 只有根包 `dragonball-evolved` 可以依赖 `logger-backend`; 其他 crate 只依赖 `logger`. `threads` 的测试也用它, 只作为 dev-dependency.
+3. 只有 `vmm` 可以依赖 `kvm-ioctls` / `kvm-bindings`. 唯一的例外是 `threads` 依赖 `kvm-bindings`: ioctl 编号含有结构体大小, 它的规则表要用.
 4. `api` 按层隔离:
-   - `primitive`, `acpi`, `pci`, `seccomp` 不依赖 `api`.
+   - `primitive`, `acpi`, `pci`, `seccomp`, `threads` 不依赖 `api`.
    - `memory`, `virtio`, `logger-backend` 可以依赖不开 feature 的 `api`, 仅用于在边界入口把外部 DTO 转换为领域配置 (先例: `logger_backend::Config::from_api`); `api` 类型不得进入领域内部状态机或快照结构.
    - 只有根包与 `vmm` 启用 `request` feature 并消费 `VmmRequest`.
 5. `primitive` 不依赖任何 OS 接口 (`rustix`, `libc`, `tokio`, `kvm-*`).
@@ -45,21 +46,24 @@
    - `api` DTO -> 领域配置: 写在领域 crate 内 (`from_api` 或 `TryFrom<api::...>`), 不在 `vmm` 写中间胶水.
    - 领域类型 -> `kvm_bindings` 结构: 写在 `vmm::kvm` 的私有转换函数中 (如 `to_kvm_memory_region`), 不写跨两个外部类型的 `From` impl.
 7. rust-vmm 等外部 crate (如 `vm-memory`, `acpi_tables`) 优先直接使用上游版本. 上游妨碍正确性或设计时, clone 到本地, 用 `[patch.crates-io]` 换成修改版, 不为迁就它而扭曲自己的设计.
+8. 产品代码只能通过 `threads` 创建线程, 由 `clippy.toml` 的 `disallowed-methods` 检查. 测试不受限制.
 
 ## 4. 依赖图
 
-只画工作区内部依赖, 虚线为可选的无 feature `api` 依赖.
+只画工作区内部依赖, 不含 dev-dependency; 虚线为可选的无 feature `api` 依赖.
 
 ```mermaid
 flowchart TD
     root["dragonball-evolved"] --> hyper_uds["hyper-uds"]
     root --> logger_backend["logger-backend"]
-    root --> seccomp
+    root --> threads
     root --> vmm
     root --> api
     root --> logger
     api_schema["api-schema"] --> api
     logger_backend --> api
+    logger_backend --> threads
+    threads --> seccomp
     api --> api_macros["api-macros"]
 
     vmm --> api
@@ -68,7 +72,7 @@ flowchart TD
     vmm --> pci
     vmm --> memory
     vmm --> primitive
-    vmm --> seccomp
+    vmm --> threads
     vmm --> logger
 
     virtio --> pci
@@ -95,7 +99,8 @@ crates/
 ├── acpi/             # ACPI 表与 AML 构建
 ├── pci/              # (已有) 配置空间, BAR, ECAM, MSI-X
 ├── memory/           # (已有) MemoryPlan, 宿主映射, guest 内存视图
-├── seccomp/          # BPF 编译与线程级安装
+├── seccomp/          # (已有) BPF 编译与线程级安装
+├── threads/          # (已有) 全部线程的清单, 规则与创建
 ├── virtio/           # (已有) 队列, virtio-pci 传输, blk, console
 └── vmm/
     └── src/
@@ -121,4 +126,4 @@ crates/
 - `cargo tree -e normal -p primitive`: 不出现 `rustix`, `libc`, `tokio`, `kvm-*`, `api`.
 - `cargo tree -e normal -p acpi -p pci -p seccomp`: 不出现 `api`, `kvm-*`.
 - `cargo tree -e features -i api`: 除根包, `api-schema` 与 `vmm` 外, 其他依赖者不启用任何 `api` feature.
-- `cargo tree -e normal -i logger-backend`: 依赖者只有根包.
+- `cargo tree -e normal --workspace -i logger-backend`: 依赖者只有根包.

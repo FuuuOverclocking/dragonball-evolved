@@ -55,8 +55,24 @@ pub struct ProcessConfig {
     /// Specify the path to the KVM device.
     pub kvm_dev: Option<PathBuf>,
 
+    /// What happens to a thread of the VMM that uses a system call it has no need for.
+    pub seccomp: SeccompMode,
+
     /// Initial logger configuration. Omitted fields use the process defaults.
     pub logger: LoggerConfig,
+}
+
+#[api_type]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SeccompMode {
+    /// The VMM writes a crash log and ends, because the guest may have taken over the thread.
+    #[default]
+    Enforce,
+    /// The kernel logs the system call and carries it out. For finding out what a thread needs.
+    Log,
+    /// Threads may use all system calls. For debugging.
+    Off,
 }
 
 #[cfg(all(test, feature = "serde"))]

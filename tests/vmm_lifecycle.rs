@@ -2,6 +2,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -1196,6 +1197,81 @@ fn a_vm_that_fails_to_start_exits_with_an_error() {
         "log:\n{}",
         vmm.log()
     );
+}
+
+/// Returns how many seccomp filters each thread of the VMM has installed or inherited in it.
+fn filters(vmm: &Vmm) -> BTreeMap<String, u32> {
+    let count = |status: &str| -> u32 {
+        let count = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Seccomp_filters:"));
+        count.unwrap().trim().parse().unwrap()
+    };
+    // Those of this process, which the VMM has too.
+    let inherited = count(&fs::read_to_string("/proc/self/status").unwrap());
+    let tasks = fs::read_dir(format!("/proc/{}/task", vmm.child.id())).unwrap();
+    tasks
+        .map(|task| {
+            let status = fs::read_to_string(task.unwrap().path().join("status")).unwrap();
+            let name = status.lines().next().unwrap().strip_prefix("Name:\t");
+            (name.unwrap().to_owned(), count(&status) - inherited)
+        })
+        // Belongs to KVM and never leaves the kernel.
+        .filter(|(name, _)| name != "kvm-nx-lpage-re")
+        .collect()
+}
+
+#[test]
+fn every_thread_is_confined_unless_told_otherwise() {
+    let Some(kernel) = guest_kernel() else {
+        return;
+    };
+    // `vmm-main` hands its filter down.
+    let expected = [
+        ("api-server", 1),
+        ("console", 2),
+        ("console-02.0", 2),
+        // The main thread.
+        ("dragonball-evol", 1),
+        ("disk-01.0", 2),
+        ("logger", 1),
+        ("signals", 1),
+        ("vcpu-0", 2),
+        ("vmm-main", 1),
+    ];
+    let expected = expected.map(|(name, count)| (name.to_owned(), count));
+    for mode in ["enforce", "log", "off"] {
+        let test = format!("every_thread_is_confined_{mode}");
+        let vmm = Vmm::spawn(&test, |dir| {
+            let disk = dir.join("disk.img");
+            fs::write(&disk, [0; 4096]).unwrap();
+            format!(
+                "[dragonball]\nkvm_dev = \"/dev/kvm\"\napi_sock = \"{}\"\nseccomp = \"{mode}\"\n\n\
+                 [machine]\nconsole = \"virtio,stdio\"\n\n\
+                 [machine.boot]\nkernel = \"{}\"\ncmdline = \"console=hvc0 panic=0\"\n\n\
+                 [[machine.disks]]\nid = \"disk\"\npath = \"{}\"\n",
+                dir.join("api.sock").display(),
+                kernel.display(),
+                disk.display()
+            )
+        });
+        vmm.wait_for_console("Unable to mount root fs");
+        let is_off = mode == "off";
+        let expected = expected
+            .clone()
+            .map(|(name, count)| (name, if is_off { 0 } else { count }));
+        // The main thread waits for the VMM on another one, which inherits its filter.
+        let expected: BTreeMap<_, _> = expected
+            .into_iter()
+            .chain([("tokio-rt-worker".to_owned(), u32::from(!is_off))])
+            .collect();
+        // The main thread confines itself last.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while filters(&vmm) != expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(filters(&vmm), expected, "{mode}");
+    }
 }
 
 #[test]
