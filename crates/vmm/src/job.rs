@@ -35,7 +35,7 @@ impl Work {
     /// Starts to write `snapshot` to `dir`, if there is one.
     pub(crate) fn save(dir: PathBuf, snapshot: Result<Snapshot, SaveError>) -> Self {
         let task = snapshot.and_then(|snapshot| {
-            Task::spawn("snapshot", move |cancel| {
+            Task::spawn(&threads::SNAPSHOT, move |cancel| {
                 snapshot::save(&dir, &snapshot, cancel)
             })
             .map_err(SaveError::io("spawn a thread"))
@@ -45,7 +45,7 @@ impl Work {
 
     /// Starts to read what `config` describes.
     pub(crate) fn load(config: RestoreVm) -> Self {
-        let task = Task::spawn("snapshot", move |cancel| {
+        let task = Task::spawn(&threads::SNAPSHOT, move |cancel| {
             snapshot::load(&config, cancel).map(Box::new)
         });
         let task = task.map_err(LoadError::io("spawn a thread"));

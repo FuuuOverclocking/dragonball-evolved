@@ -15,6 +15,7 @@ logger-backend = { path = "crates/logger-backend" }
 memory = { path = "crates/memory" }
 pci = { path = "crates/pci" }
 primitive = { path = "crates/primitive" }
+threads = { path = "crates/threads" }
 virtio = { path = "crates/virtio" }
 vmm = { path = "crates/vmm" }
 
@@ -92,6 +93,7 @@ names.workspace = true
 oneshot.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
+threads.workspace = true
 tokio.workspace = true
 toml.workspace = true
 vmm.workspace = true

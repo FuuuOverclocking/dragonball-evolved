@@ -4,6 +4,8 @@
 //! `init` installs a process-global logger exactly once and the target is this process's stderr,
 //! so this is one test in a binary of its own.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::io::{self, Read as _};
 use std::path::PathBuf;
 use std::sync::mpsc;

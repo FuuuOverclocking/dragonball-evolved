@@ -33,8 +33,7 @@ pub fn start(api_sock: impl AsRef<Path>, vmm_client: VmmClient) -> Result<ApiSer
         }
     };
 
-    let join_handle = thread::Builder::new()
-        .name("api-server".into())
+    let join_handle = threads::API_SERVER
         .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()

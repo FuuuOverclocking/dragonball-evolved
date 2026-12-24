@@ -3,9 +3,11 @@
 //! Each task has a thread of its own. There is at most one at a time, and none in most VMMs, so a
 //! pool would only add a queue to reason about.
 
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{io, thread};
+
+use threads::Thread;
 
 /// The work was called off, and nobody is interested in it anymore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -48,9 +50,9 @@ impl<T> Task<T> {
         }
     }
 
-    /// Starts `work` on a new thread called `name`.
+    /// Starts `work` on a new `thread`.
     pub(crate) fn spawn(
-        name: &str,
+        thread: &'static Thread,
         work: impl FnOnce(&CancelFlag) -> T + Send + 'static,
     ) -> io::Result<Self>
     where
@@ -59,7 +61,7 @@ impl<T> Task<T> {
         let (sender, receiver) = oneshot::channel();
         let cancel = CancelFlag::default();
         let flag = cancel.clone();
-        thread::Builder::new().name(name.into()).spawn(move || {
+        thread.spawn(move || {
             // Nobody listens if the task was called off just now.
             let _ = sender.send(work(&flag));
         })?;
@@ -87,23 +89,26 @@ impl<T> Drop for Task<T> {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
+    use std::thread;
     use std::time::Duration;
+
+    use threads::SNAPSHOT;
 
     use super::*;
 
     #[tokio::test]
     async fn a_task_yields_its_result_unless_it_panics() {
-        let mut task = Task::spawn("test", |_| 7).unwrap();
+        let mut task = Task::spawn(&SNAPSHOT, |_| 7).unwrap();
         assert_eq!(task.finished().await, Some(7));
         assert_eq!(Task::ready(7).finished().await, Some(7));
-        let mut task = Task::<()>::spawn("test", |_| panic!("on purpose")).unwrap();
+        let mut task = Task::<()>::spawn(&SNAPSHOT, |_| panic!("on purpose")).unwrap();
         assert_eq!(task.finished().await, None);
     }
 
     #[test]
     fn dropping_a_task_calls_it_off() {
         let (sender, stopped) = mpsc::channel();
-        let task = Task::spawn("test", move |cancel| {
+        let task = Task::spawn(&SNAPSHOT, move |cancel| {
             while cancel.check().is_ok() {
                 thread::yield_now();
             }

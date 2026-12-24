@@ -12,6 +12,7 @@ log.workspace = true
 oneshot.workspace = true
 rustix.workspace = true
 thiserror.workspace = true
+threads.workspace = true
 
 [dev-dependencies]
 libc.workspace = true

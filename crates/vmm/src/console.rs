@@ -9,10 +9,10 @@
 //! VMM shares with the shell and any other process on the same terminal.
 
 use std::io::{self, Write};
+use std::mem;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use std::{mem, thread};
 
 use logger::{error, warn};
 
@@ -115,12 +115,10 @@ pub(crate) fn spawn(
     let shared = Arc::new(Shared::default());
     let writer = ConsoleWriter(shared.clone());
     let (ended_tx, ended) = mpsc::channel();
-    thread::Builder::new()
-        .name("console".into())
-        .spawn(move || {
-            let _ended_tx = ended_tx;
-            run(&shared, out);
-        })?;
+    threads::CONSOLE.spawn(move || {
+        let _ended_tx = ended_tx;
+        run(&shared, out);
+    })?;
     Ok((writer, ConsoleThread { ended }))
 }
 

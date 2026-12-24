@@ -10,6 +10,8 @@
 //! cannot wait for a thread or take a lock, so it is written straight to a
 //! reserved descriptor from the signal handler.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod buf;
 mod crash;
 mod entry;
@@ -17,6 +19,7 @@ mod panic;
 mod time;
 mod writer;
 
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -27,7 +30,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use std::{fmt, thread};
 
 use log::{LevelFilter, Log, Metadata, Record};
 
@@ -303,8 +305,7 @@ pub fn init(mut config: Config) -> Result<FlushGuard, Error> {
         sender,
         records: records.clone(),
     };
-    thread::Builder::new()
-        .name("logger".into())
+    threads::LOGGER
         .spawn(move || writer::run(receiver, &records, settings))
         .map_err(Error::Spawn)?;
     QUEUE.set(queue).map_err(|_| Error::AlreadyInitialised)?;

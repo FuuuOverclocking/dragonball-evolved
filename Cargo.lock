@@ -286,6 +286,7 @@ dependencies = [
  "oneshot",
  "rustix",
  "serde_json",
+ "threads",
  "tokio",
  "toml",
  "vmm",
@@ -498,6 +499,7 @@ dependencies = [
  "oneshot",
  "rustix",
  "thiserror",
+ "threads",
 ]
 
 [[package]]
@@ -951,6 +953,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "threads"
+version = "0.1.0"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1128,6 +1134,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "threads",
  "tokio",
  "virtio",
  "vm-memory",

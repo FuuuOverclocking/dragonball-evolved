@@ -38,6 +38,8 @@
 //!   `LeasesDrained` can only be observed after `GracePeriodPassed` (matching
 //!   `QSBRLeaseOrderedObs` in `docs/specs/q5/`).
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod adapter;
 mod backing;
 mod dirty;

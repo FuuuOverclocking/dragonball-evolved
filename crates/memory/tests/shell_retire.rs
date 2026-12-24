@@ -2,6 +2,8 @@
 //! (`HostMemory`, `QsbrDomain`, `ViewCell`, `ViewGuard`, `GuestWriteLease`, `DirtyBitmap`,
 //! `observe_leases_drained`) driven by the pure `retire::{begin, step}` state machine.
 
+#![allow(clippy::disallowed_methods)]
+
 use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

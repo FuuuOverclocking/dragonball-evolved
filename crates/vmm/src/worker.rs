@@ -165,16 +165,18 @@ impl Worker {
         self,
         reports: reports::Sender<WorkerReport>,
     ) -> io::Result<JoinHandle<()>> {
-        thread::Builder::new()
-            .name(format!("{}-{}", self.kind, self.device))
-            .spawn(move || {
-                // Dropped last, when nothing here refers to guest memory anymore.
-                let _exited = ExitedGuard {
-                    device: self.device,
-                    reports: reports.clone(),
-                };
-                self.run(&reports);
-            })
+        let thread = match self.kind {
+            DeviceKind::Block => &threads::DISK_WORKER,
+            DeviceKind::Console => &threads::CONSOLE_WORKER,
+        };
+        thread.spawn_instance(self.device, move || {
+            // Dropped last, when nothing here refers to guest memory anymore.
+            let _exited = ExitedGuard {
+                device: self.device,
+                reports: reports.clone(),
+            };
+            self.run(&reports);
+        })
     }
 
     fn run(self, reports: &reports::Sender<WorkerReport>) {

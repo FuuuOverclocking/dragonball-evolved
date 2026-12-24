@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod arch;
 mod console;
 mod devices;
@@ -30,7 +32,6 @@ mod vmm_server;
 mod worker;
 
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use anyhow::{Context, Result};
 
@@ -42,8 +43,7 @@ pub use crate::vmm_server::{HostSignals, SendError, SignalForwarder, VmmClient, 
 pub fn start(ctx: ProcessContext) -> Result<VmmClient> {
     let (server, tx) = vmm_server::channels();
 
-    let thread_handle = thread::Builder::new()
-        .name("vmm-main".into())
+    let thread_handle = threads::VMM_MAIN
         .spawn(move || vmm_main::run(server, ctx))
         .context("spawn vmm-main thread")?;
 

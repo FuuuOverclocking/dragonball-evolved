@@ -1,5 +1,7 @@
 //! End-to-end lifecycle tests that run the `dragonball-evolved` binary against `/dev/kvm`.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;

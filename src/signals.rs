@@ -89,8 +89,7 @@ impl ShutdownSignals {
     /// delivered right away.
     pub fn listen(self) -> Result<HostSignals> {
         let (forwarder, signals) = vmm::signal_channel();
-        thread::Builder::new()
-            .name("signals".into())
+        threads::SIGNALS
             .spawn(move || self.run(&forwarder))
             .context("spawn signals thread")?;
         Ok(signals)

@@ -80,9 +80,9 @@ pub(crate) fn spawn_vcpu(
     reports: mpsc::Sender<VcpuReport>,
 ) -> io::Result<JoinHandle<()>> {
     let id = vcpu.id();
-    thread::Builder::new()
-        .name(format!("vcpu-{}", id.raw()))
-        .spawn(move || run_vcpu_thread(vcpu, signal, target, reports))
+    threads::VCPU.spawn_instance(id.raw(), move || {
+        run_vcpu_thread(vcpu, signal, target, reports)
+    })
 }
 
 /// Has `vmm-main` handle `access`, and adds the time until its answer to `waits`.
