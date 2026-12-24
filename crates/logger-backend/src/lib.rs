@@ -13,6 +13,7 @@
 mod buf;
 mod crash;
 mod entry;
+mod panic;
 mod time;
 mod writer;
 
@@ -31,6 +32,7 @@ use std::{fmt, thread};
 use log::{LevelFilter, Log, Metadata, Record};
 
 use crate::entry::Entry;
+pub use crate::panic::install_panic_hook;
 use crate::writer::{Msg, Settings, Sink, Update};
 
 /// How many records may wait in the queue. Deep enough to absorb a burst, shallow
@@ -74,7 +76,7 @@ impl Queue {
     /// Fails if `msg` is a record and the queue is full, or if the writer thread
     /// is gone.
     fn send(&self, msg: Msg) -> Result<(), SendError<Msg>> {
-        if matches!(msg, Msg::Entry(_)) {
+        if matches!(msg, Msg::Entry(_) | Msg::Backtrace(..)) {
             let has_room = |queued| (queued < QUEUE_DEPTH).then_some(queued + 1);
             if self
                 .records
@@ -466,6 +468,20 @@ fn open(path: &Path) -> Result<File, Error> {
         })
 }
 
+/// Queues the record that `msg` returns, given how many were lost before it.
+fn enqueue(msg: impl FnOnce(u64) -> Msg) {
+    let Some(queue) = QUEUE.get() else {
+        return;
+    };
+
+    // Claim the outstanding count so it rides out with this record.
+    let dropped = DROPPED.swap(0, Ordering::Relaxed);
+    if queue.send(msg(dropped)).is_err() {
+        // Hand back what this record claimed, and count itself.
+        DROPPED.fetch_add(dropped + 1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 struct Frontend;
 
@@ -475,16 +491,7 @@ impl Log for Frontend {
     }
 
     fn log(&self, record: &Record<'_>) {
-        let Some(queue) = QUEUE.get() else {
-            return;
-        };
-
-        // Claim the outstanding count so it rides out with this record.
-        let dropped = DROPPED.swap(0, Ordering::Relaxed);
-        if queue.send(Msg::Entry(Entry::new(record, dropped))).is_err() {
-            // Hand back what this record claimed, and count itself.
-            DROPPED.fetch_add(dropped + 1, Ordering::Relaxed);
-        }
+        enqueue(|dropped| Msg::Entry(Entry::new(record, dropped)));
     }
 
     fn flush(&self) {

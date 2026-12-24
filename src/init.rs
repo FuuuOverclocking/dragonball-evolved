@@ -1,10 +1,7 @@
-use std::backtrace::Backtrace;
 use std::os::fd::RawFd;
-use std::panic;
 
 use anyhow::{Context, Result};
 use api::config::Config;
-use logger::error_unlimited;
 use logger_backend::FlushGuard;
 use rustix::event::{self, EventfdFlags};
 use rustix::io::Errno;
@@ -42,23 +39,9 @@ pub fn init(cfg: &Config) -> Result<(FlushGuard, ShutdownSignals)> {
         logger_backend::Config::from_api(cfg.dragonball.logger.clone(), cfg.dragonball.id.clone());
     let flush_guard = logger_backend::init(logger_config).context("setup logger")?;
 
-    // Setup panic hook.
-    setup_panic_hook();
+    logger_backend::install_panic_hook();
 
     Ok((flush_guard, shutdown_signals))
-}
-
-fn setup_panic_hook() {
-    panic::set_hook(Box::new(move |info| {
-        error_unlimited!("Panic occurred: {info}");
-
-        let bt = Backtrace::force_capture();
-        error_unlimited!("{bt}");
-
-        // A panic can be the last thing this process does, and the records are
-        // still sitting in the writer thread's queue.
-        logger_backend::flush();
-    }));
 }
 
 // This is a best-effort solution to the latency induced by the RCU

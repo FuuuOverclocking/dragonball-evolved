@@ -4,6 +4,7 @@
 //! arrive on the same queue, so a change applies to exactly the records queued
 //! after it and no lock is needed on either side.
 
+use std::backtrace::Backtrace;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as MapEntry;
 use std::fmt::Write as _;
@@ -138,6 +139,8 @@ impl Settings {
 #[derive(Debug)]
 pub enum Msg {
     Entry(Entry),
+    /// A record whose message is the backtrace.
+    Backtrace(Entry, Backtrace),
     Update(Update),
     Flush(oneshot::Sender<()>),
 }
@@ -166,7 +169,18 @@ pub fn run(rx: Receiver<Msg>, records: &AtomicUsize, mut settings: Settings) {
         match msg {
             Msg::Entry(entry) => {
                 records.fetch_sub(1, Ordering::Relaxed);
-                write_entry(&entry, &mut settings, &mut names, &mut line);
+                write_entry(
+                    &entry,
+                    entry.message(),
+                    &mut settings,
+                    &mut names,
+                    &mut line,
+                );
+            }
+            Msg::Backtrace(entry, backtrace) => {
+                records.fetch_sub(1, Ordering::Relaxed);
+                let message = backtrace.to_string();
+                write_entry(&entry, &message, &mut settings, &mut names, &mut line);
             }
             Msg::Update(update) => settings.apply(update),
             Msg::Flush(ack) => {
@@ -192,6 +206,7 @@ struct View<'a> {
 
 fn write_entry(
     entry: &Entry,
+    message: &str,
     settings: &mut Settings,
     names: &mut ThreadNames,
     line: &mut Vec<u8>,
@@ -203,7 +218,7 @@ fn write_entry(
         target: entry.target(),
         file: entry.file(),
         line: entry.line,
-        message: entry.message(),
+        message,
     };
 
     if entry.dropped > 0 {
@@ -668,6 +683,7 @@ mod tests {
 
         write_entry(
             &entry,
+            entry.message(),
             &mut settings,
             &mut ThreadNames::default(),
             &mut Vec::new(),
