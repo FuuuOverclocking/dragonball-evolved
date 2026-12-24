@@ -152,14 +152,14 @@ impl BlockBackend {
         })
     }
 
-    /// Decides what I/O a request takes, if any.
+    /// Decides what a request takes. What takes no I/O is done right here.
     fn plan(
         &self,
         view: &ViewGuard<'_>,
         header: [u8; HEADER_SIZE],
         input: &[(Gpa, usize)],
         output: &[(Gpa, usize)],
-    ) -> Result<Option<Work>, Status> {
+    ) -> Result<Work, Status> {
         let [t0, t1, t2, t3, _, _, _, _, sector @ ..] = header;
         let sector = u64::from_le_bytes(sector);
         let io_error = |_: AccessError| Status::IoError;
@@ -181,11 +181,13 @@ impl BlockBackend {
                     view.write(addr, part).map_err(io_error)?;
                     id = rest;
                 }
-                return Ok(None);
+                Work::Done {
+                    written: ID_SIZE - id.len(),
+                }
             }
             _ => return Err(Status::Unsupported),
         };
-        Ok(Some(work))
+        Ok(work)
     }
 
     /// Returns where in the file a request for `data` at `sector` starts.
@@ -197,19 +199,19 @@ impl BlockBackend {
         byte_offset(sector, len, self.sectors).ok_or(Status::IoError)
     }
 
-    /// Does the I/O of a request.
-    fn perform(&mut self, work: Work) -> io::Result<()> {
+    /// Does the I/O of a request, if it takes any. Returns how much data it has written to guest
+    /// memory.
+    fn perform(&mut self, work: Work) -> io::Result<usize> {
         match work {
-            Work::Read { offset, memory } => {
-                file_io::read_file(&self.file, offset, memory)?;
-            }
+            Work::Read { offset, memory } => file_io::read_file(&self.file, offset, memory),
             Work::Write { offset, memory } => {
                 self.unflushed = true;
                 file_io::write_file(&self.file, offset, &memory)?;
+                Ok(0)
             }
-            Work::Flush => self.flush()?,
+            Work::Flush => self.flush().map(|()| 0),
+            Work::Done { written } => Ok(written),
         }
-        Ok(())
     }
 }
 
@@ -221,7 +223,7 @@ pub struct BlockCore {
     memory: Arc<ViewCell>,
 }
 
-/// I/O to do for a request while the thread is not an online QSBR reader.
+/// What is left to do for a request while the thread is not an online QSBR reader.
 enum Work {
     Read {
         offset: u64,
@@ -232,6 +234,10 @@ enum Work {
         memory: GuestReadLease,
     },
     Flush,
+    /// Nothing, after so many bytes were written to guest memory.
+    Done {
+        written: usize,
+    },
 }
 
 /// A request taken from the queue.
@@ -240,8 +246,8 @@ struct Request {
     /// Bytes the device may write before the status byte.
     data_len: usize,
     status_addr: Gpa,
-    /// The I/O to do, if any, unless the request has failed already.
-    work: Result<Option<Work>, Status>,
+    /// What to do, unless the request has failed already.
+    work: Result<Work, Status>,
 }
 
 impl BlockCore {
@@ -298,20 +304,18 @@ impl BlockCore {
             Err(error) => return (reader, Err(error)),
         };
 
-        let status = match request.work {
-            Ok(None) => Status::Ok,
-            Ok(Some(work)) => match self.backend.perform(work) {
-                Ok(()) => Status::Ok,
-                Err(_) => Status::IoError,
-            },
-            Err(status) => status,
+        let done = request.work.and_then(|work| {
+            let done = self.backend.perform(work);
+            done.map_err(|_| Status::IoError)
+        });
+        // After a failure, nobody knows how much of the data was written.
+        let (status, data_written) = match done {
+            Ok(written) => (Status::Ok, written),
+            Err(status) => (status, 0),
         };
-        // The status comes last, so nothing counts as written if the data before it is not.
-        let written = match status {
-            Status::Ok => request.data_len + 1,
-            Status::IoError | Status::Unsupported if request.data_len == 0 => 1,
-            Status::IoError | Status::Unsupported => 0,
-        };
+        // What is reported starts with the data, so the status only counts if there is no gap.
+        let gap = data_written < request.data_len;
+        let written = data_written + usize::from(!gap);
 
         let mut online = reader.online();
         let view = online.view(&self.memory);
@@ -559,6 +563,20 @@ mod tests {
         let mut disk = Fixture::new("id", false);
         assert_eq!(disk.request(TYPE_GET_ID, 0, Some((20, WRITE))), (0, 21));
         assert_eq!(disk.read(DATA), *b"disk-0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    }
+
+    #[test]
+    fn only_bytes_that_were_written_are_reported() {
+        let mut disk = Fixture::new("written", false);
+        let buffer = Some((512, WRITE));
+        assert_eq!(disk.request(TYPE_GET_ID, 0, buffer), (0, 20));
+        assert_eq!(disk.request(TYPE_GET_ID, 0, Some((7, WRITE))), (0, 8));
+        assert_eq!(disk.request(TYPE_FLUSH, 0, buffer), (0, 0));
+        assert_eq!(disk.request(TYPE_IN, 1, buffer), (0, 513));
+        // Without data, the status is all there is to write.
+        let (failed, unsupported) = (Status::IoError as u8, Status::Unsupported as u8);
+        assert_eq!(disk.request(TYPE_IN, 8, buffer), (failed, 0));
+        assert_eq!(disk.request(99, 0, None), (unsupported, 1));
     }
 
     #[test]
