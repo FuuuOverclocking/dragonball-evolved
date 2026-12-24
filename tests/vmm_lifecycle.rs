@@ -911,6 +911,13 @@ fn a_broken_snapshot_is_refused() {
     refuse(&state, "another CPU");
     let state = change(&|state| state["machine"]["devices"]["serial"] = Value::Null);
     refuse(&state, "other devices");
+    let state = change(&|state| {
+        // RAM comes first. Move it to the end of the address space.
+        let range = &mut state["machine"]["memory"]["gpa_ledger"][0][0];
+        let len = range["last"].as_u64().unwrap();
+        *range = json!({ "start": u64::MAX - len, "last": u64::MAX });
+    });
+    refuse(&state, "the memory of the snapshot is not that of a VM");
 
     let memory = fs::OpenOptions::new()
         .write(true)

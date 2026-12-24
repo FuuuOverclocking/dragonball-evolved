@@ -18,7 +18,9 @@ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::arch::x86_64::acpi::{self, AcpiError, PciHostWindows};
 use crate::arch::x86_64::cpu;
-use crate::arch::x86_64::layout::{PCI_ECAM_START, PCI_MMIO32_SIZE, PCI_MMIO32_START};
+use crate::arch::x86_64::layout::{
+    AMD_HT_HOLE_START, PCI_ECAM_START, PCI_MMIO32_SIZE, PCI_MMIO32_START,
+};
 use crate::arch::x86_64::memory::{LayoutError, plan_guest_ram};
 use crate::arch::x86_64::pvh::{self, BootError};
 use crate::devices::Devices;
@@ -94,13 +96,12 @@ impl BuildError {
 }
 
 /// Returns the GPA just past the highest region of `map`, which the host reservation must reach.
+/// Returns `None` if it has none, or one where no VM can have RAM.
 ///
 /// RAM above the 32-bit MMIO hole is relocated past 4 GiB, so this can exceed the RAM size.
-pub(crate) fn gpa_limit(map: &MemoryMap) -> u64 {
-    map.regions()
-        .map(|(range, _)| range.last().raw() + 1)
-        .max()
-        .unwrap_or(0)
+pub(crate) fn gpa_limit(map: &MemoryMap) -> Option<u64> {
+    let last = map.regions().map(|(range, _)| range.last()).max()?;
+    (last < AMD_HT_HOLE_START).then(|| last.raw() + 1)
 }
 
 /// Places the PCI host bridge, with bus 0 and one bus for each root port.
@@ -138,8 +139,9 @@ pub(crate) fn build_machine(
     let tables = acpi::build_acpi_tables(spec.vcpu_count(), &pci)?;
     let disks = open_disks(spec.devices())?;
 
+    let limit = gpa_limit(&map).expect("RAM is planned to end where it can");
     // Declare `host_mem` before `vm` so an early error return still drops `vm` before `host_mem`.
-    let mut host_mem = HostMemory::new(gpa_limit(&map))?;
+    let mut host_mem = HostMemory::new(limit)?;
     host_mem.realize(&map)?;
     // SAFETY: `host_mem` outlives `vm`, both on early return and inside `Machine`, and no RAM region
     // is unmapped at runtime.
@@ -354,7 +356,7 @@ mod tests {
     fn host_memory_reaches_ram_relocated_above_4_gib() {
         let size = 4 << 30;
         let map = plan_guest_ram(size, HostCapabilities::probe().page_size).unwrap();
-        let limit = gpa_limit(&map);
+        let limit = gpa_limit(&map).unwrap();
         assert!(
             limit > size,
             "limit {limit:#x} should cover RAM relocated past 4 GiB"

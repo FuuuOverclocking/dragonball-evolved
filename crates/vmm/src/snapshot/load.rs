@@ -171,6 +171,8 @@ fn read_memory(
         pending_retires: 0,
     })?;
 
+    let gpa_limit = machine::gpa_limit(map).ok_or(LoadError::MemoryMap)?;
+
     let file =
         File::open(config.dir.join(MEMORY_FILE)).map_err(LoadError::io("open the memory file"))?;
     let actual = file.metadata().map(|metadata| metadata.len());
@@ -180,7 +182,7 @@ fn read_memory(
         return Err(LoadError::MemorySize { actual, expected });
     }
 
-    let mut host_mem = HostMemory::new(machine::gpa_limit(map))?;
+    let mut host_mem = HostMemory::new(gpa_limit)?;
     host_mem.realize(map)?;
     let memory = host_mem
         .backing(GUEST_RAM_BACKING)
@@ -194,4 +196,62 @@ fn read_memory(
         },
     )?;
     Ok(host_mem)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, process};
+
+    use memory::{BackingKind, BackingSpec, MemoryAccess, RegionKind, RegionRecord};
+    use primitive::{GpaRange, RegionId};
+
+    use super::*;
+    use crate::arch::x86_64::layout::AMD_HT_HOLE_START;
+
+    /// Reads a snapshot whose RAM is the last `size` bytes up to `last`.
+    fn read_ram(size: u64, last: u64) -> Result<HostMemory, LoadError> {
+        let backing = BackingSpec {
+            size,
+            page_size: memory::host_page_size(),
+            kind: BackingKind::SealedMemfd,
+        };
+        let ram = RegionRecord {
+            id: RegionId::new(0),
+            kind: RegionKind::Ram,
+            backing: GUEST_RAM_BACKING,
+            backing_offset: 0,
+            access: MemoryAccess::ReadWrite,
+        };
+        let range = GpaRange::new((last - (size - 1)).into(), last.into()).unwrap();
+        let map = MemoryMap::new().add_backing(GUEST_RAM_BACKING, backing);
+        let map = map.unwrap().add_region(range, ram).unwrap();
+
+        let dir = env::temp_dir().join(format!("dbe-load-{}-{last:x}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = File::create(dir.join(MEMORY_FILE)).unwrap();
+        file.set_len(size).unwrap();
+        let config = RestoreVm {
+            dir: dir.clone(),
+            resume: false,
+            disks: vec![],
+            serial: None,
+            virtio_consoles: vec![],
+        };
+        let result = read_memory(&config, &map, &CancelFlag::default());
+        fs::remove_dir_all(&dir).unwrap();
+        result
+    }
+
+    #[test]
+    fn ram_where_no_vm_has_it_is_refused() {
+        let size = 16 * memory::host_page_size().get();
+        assert!(read_ram(size, size - 1).is_ok());
+        for last in [u64::MAX, AMD_HT_HOLE_START.raw() + size - 1] {
+            let result = read_ram(size, last).map(|_| ());
+            assert!(
+                matches!(result, Err(LoadError::MemoryMap)),
+                "{last:#x}: {result:?}"
+            );
+        }
+    }
 }
