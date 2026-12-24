@@ -6,7 +6,8 @@ pub mod console;
 pub mod disk;
 pub mod instance_info;
 pub mod lifecycle;
-pub mod live_upgrade;
+// Not implemented yet.
+// pub mod live_upgrade;
 pub mod logger;
 pub mod machine;
 pub mod snapshot;
@@ -97,9 +98,10 @@ define_schema! {
             config: ".restore";
             route: POST /v1/restore-vm;
         }
-        live_upgrade::HandoverState -> ApiResult<live_upgrade::LiveUpgradeState> {
-            route: POST /v1/live-upgrade/handover-state;
-            fd_in: resp;
-        }
+        // Not implemented yet.
+        // live_upgrade::HandoverState -> ApiResult<live_upgrade::LiveUpgradeState> {
+        //     route: POST /v1/live-upgrade/handover-state;
+        //     fd_in: resp;
+        // }
     }
 }

@@ -344,12 +344,6 @@ impl Vmm {
                 vmm.stop(now, ExitFacts::from(cause))
                     .then(Effect::Reply(reply, Ok(())))
             }
-
-            (vmm, request @ VmmOp::HandoverState(..)) => vmm.reject(
-                request,
-                ApiErrorKind::Unsupported,
-                "live upgrade is not supported yet",
-            ),
         }
     }
 

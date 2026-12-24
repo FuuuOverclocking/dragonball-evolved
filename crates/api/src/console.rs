@@ -46,8 +46,9 @@ pub enum EndpointConfig {
     Null {},
     /// Appends output to a file, which is created if it does not exist. Has no input.
     File { path: PathBuf },
-    /// The VMM listens on this Unix socket and serves one client at a time.
-    Unix { path: PathBuf },
+    // Not implemented yet.
+    // /// The VMM listens on this Unix socket and serves one client at a time.
+    // Unix { path: PathBuf },
 }
 
 /// Adds one console in short form, instead of by [`SetSerial`] or [`AddVirtioConsole`].
@@ -58,7 +59,7 @@ pub struct SetConsole(pub ConsoleConfig);
 
 /// Short form of one console: `<device>,<endpoint>`, for example `serial,stdio` or
 /// `virtio,file=/run/vm/console.log`. The device is `serial` or `virtio`, and the endpoint is
-/// `stdio`, `null`, `file=<path>` or `unix=<path>`.
+/// `stdio`, `null` or `file=<path>`.
 ///
 /// It stands for the `serial` section, or for the first of the `virtio_consoles`, with the ID
 /// `console`. The kernel command line is not adapted to it.
@@ -67,7 +68,7 @@ pub struct SetConsole(pub ConsoleConfig);
 #[serde(try_from = "String")]
 #[schemars(
     with = "String",
-    extend("pattern" = r"^(serial|virtio),(stdio|null|(file|unix)=[\s\S]+)$")
+    extend("pattern" = r"^(serial|virtio),(stdio|null|file=[\s\S]+)$")
 )]
 pub struct ConsoleConfig {
     pub device: ConsoleDevice,
@@ -97,12 +98,8 @@ impl TryFrom<String> for ConsoleConfig {
             None if endpoint == "stdio" => EndpointConfig::Stdio {},
             None if endpoint == "null" => EndpointConfig::Null {},
             Some(("file", path)) if !path.is_empty() => EndpointConfig::File { path: path.into() },
-            Some(("unix", path)) if !path.is_empty() => EndpointConfig::Unix { path: path.into() },
-            _ => {
-                return Err(
-                    "expected `stdio`, `null`, `file=<path>` or `unix=<path>` after the comma",
-                );
-            }
+            // Some(("unix", path)) if !path.is_empty() => EndpointConfig::Unix { path: path.into() },
+            _ => return Err("expected `stdio`, `null` or `file=<path>` after the comma"),
         };
         Ok(Self { device, endpoint })
     }
@@ -123,7 +120,7 @@ impl serde::Serialize for ConsoleConfig {
                 return serializer.collect_str(&format_args!("{device},null"));
             }
             EndpointConfig::File { path } => ("file", path),
-            EndpointConfig::Unix { path } => ("unix", path),
+            // EndpointConfig::Unix { path } => ("unix", path),
         };
         let path = path
             .to_str()
@@ -155,13 +152,13 @@ mod tests {
             (
                 "virtio,file=/a,b=c",
                 ConsoleDevice::Virtio,
-                EndpointConfig::File { path: path.clone() },
+                EndpointConfig::File { path },
             ),
-            (
-                "serial,unix=/a,b=c",
-                ConsoleDevice::Serial,
-                EndpointConfig::Unix { path },
-            ),
+            // (
+            //     "serial,unix=/a,b=c",
+            //     ConsoleDevice::Serial,
+            //     EndpointConfig::Unix { path },
+            // ),
         ] {
             let config = ConsoleConfig { device, endpoint };
             assert_eq!(parse(value), Ok(config.clone()));
@@ -205,10 +202,10 @@ mod tests {
                 json!({ "type": "file", "path": "/a" }),
                 EndpointConfig::File { path: "/a".into() },
             ),
-            (
-                json!({ "type": "unix", "path": "/a" }),
-                EndpointConfig::Unix { path: "/a".into() },
-            ),
+            // (
+            //     json!({ "type": "unix", "path": "/a" }),
+            //     EndpointConfig::Unix { path: "/a".into() },
+            // ),
         ] {
             assert_eq!(serde_json::to_value(&endpoint).unwrap(), value);
             assert_eq!(parse(value).unwrap(), endpoint);

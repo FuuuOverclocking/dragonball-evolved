@@ -110,14 +110,12 @@ pub(crate) struct VirtioConsole {
     pub endpoint: Endpoint,
 }
 
-impl TryFrom<&VirtioConsoleConfig> for VirtioConsole {
-    type Error = SpecError;
-
-    fn try_from(config: &VirtioConsoleConfig) -> Result<Self, SpecError> {
-        Ok(Self {
+impl From<&VirtioConsoleConfig> for VirtioConsole {
+    fn from(config: &VirtioConsoleConfig) -> Self {
+        Self {
             id: config.id.clone(),
-            endpoint: Endpoint::try_from(&config.endpoint)?,
-        })
+            endpoint: Endpoint::from(&config.endpoint),
+        }
     }
 }
 
@@ -130,17 +128,12 @@ pub(crate) enum Endpoint {
     File(PathBuf),
 }
 
-impl TryFrom<&EndpointConfig> for Endpoint {
-    type Error = SpecError;
-
-    fn try_from(config: &EndpointConfig) -> Result<Self, SpecError> {
+impl From<&EndpointConfig> for Endpoint {
+    fn from(config: &EndpointConfig) -> Self {
         match config {
-            EndpointConfig::Stdio {} => Ok(Self::Stdio),
-            EndpointConfig::Null {} => Ok(Self::Null),
-            EndpointConfig::File { path } => Ok(Self::File(path.clone())),
-            EndpointConfig::Unix { .. } => {
-                Err(SpecError::Unsupported("a console on a Unix socket"))
-            }
+            EndpointConfig::Stdio {} => Self::Stdio,
+            EndpointConfig::Null {} => Self::Null,
+            EndpointConfig::File { path } => Self::File(path.clone()),
         }
     }
 }
@@ -150,8 +143,6 @@ impl TryFrom<&EndpointConfig> for Endpoint {
 pub(crate) enum SpecError {
     #[error("boot source is not configured")]
     MissingBoot,
-    #[error("{0} is not supported yet")]
-    Unsupported(&'static str),
     #[error("cpus must be in 1..={max}, got {cpus}")]
     Cpus { cpus: u32, max: u8 },
     #[error("memory_mib {mib}: {source}")]
@@ -180,7 +171,6 @@ impl From<SpecError> for ApiError {
     fn from(error: SpecError) -> Self {
         let kind = match error {
             SpecError::MissingBoot => ApiErrorKind::InvalidState,
-            SpecError::Unsupported(_) => ApiErrorKind::Unsupported,
             SpecError::Cpus { .. }
             | SpecError::Memory { .. }
             | SpecError::TooManyVirtioDevices(_)
@@ -224,11 +214,8 @@ impl MachineSpec {
             devices: DeviceSpec {
                 disks: draft.disks.iter().map(Disk::from).collect(),
                 disk_placement: Placement::RootBus,
-                serial: serial.map(TryInto::try_into).transpose()?,
-                virtio_consoles: virtio_consoles
-                    .iter()
-                    .map(VirtioConsole::try_from)
-                    .collect::<Result<_, _>>()?,
+                serial: serial.map(Endpoint::from),
+                virtio_consoles: virtio_consoles.iter().map(VirtioConsole::from).collect(),
             },
         };
         spec.check(host)?;
@@ -348,7 +335,7 @@ impl DeviceSpec {
         }
         if let Some(config) = &config.serial {
             let serial = self.serial.as_mut().ok_or(SpecError::NoSerial)?;
-            *serial = Endpoint::try_from(&config.endpoint)?;
+            *serial = Endpoint::from(&config.endpoint);
         }
         let mut seen = BTreeSet::new();
         for config in &config.virtio_consoles {
@@ -359,7 +346,7 @@ impl DeviceSpec {
             let console = consoles.find(|console| console.id == config.id);
             let console =
                 console.ok_or_else(|| SpecError::NoSuchVirtioConsole(config.id.clone()))?;
-            *console = VirtioConsole::try_from(config)?;
+            *console = VirtioConsole::from(config);
         }
         self.check()?;
         Ok(self)
@@ -497,19 +484,6 @@ mod tests {
             Err(SpecError::Memory { .. })
         ));
         assert_eq!(spec(&draft).unwrap().mem_size(), 512 * MIB);
-    }
-
-    #[test]
-    fn what_no_device_model_serves_is_unsupported() {
-        let unix = MachineSpecDraft {
-            serial: Some(SerialConfig {
-                endpoint: EndpointConfig::Unix {
-                    path: "/run/console.sock".into(),
-                },
-            }),
-            ..bootable()
-        };
-        assert!(matches!(spec(&unix), Err(SpecError::Unsupported(_))));
     }
 
     #[test]

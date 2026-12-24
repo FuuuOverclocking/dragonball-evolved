@@ -14,7 +14,6 @@ use api::instance_info::{GetInstanceInfo, InstanceInfo, VmState};
 use api::lifecycle::{
     BuildVm, PauseVm, PowerOffVm, PressPowerButton, ResumeVm, ShutdownVmm, StartVm,
 };
-use api::live_upgrade::HandoverState;
 use api::logger::{LoggerConfig, UpdateLogger};
 use api::machine::{SetCpus, SetMemoryMib};
 use api::snapshot::{RestoreVm, SaveSnapshot};
@@ -241,7 +240,7 @@ fn signal(signal: HostSignal) -> StopCause {
 
 #[test]
 fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
-    use ApiErrorKind::{Busy, InvalidState, ShuttingDown, Unsupported};
+    use ApiErrorKind::{Busy, InvalidState, ShuttingDown};
     type Case = (fn() -> (VmmRequest, Answer), [Result<(), ApiErrorKind>; 7]);
 
     // Columns: configuring, importing, running, pausing, paused, saving, stopping.
@@ -266,7 +265,7 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
             Err(ShuttingDown),
         ]
     };
-    let table: [Case; 19] = [
+    let table: [Case; 18] = [
         (|| request(GetInstanceInfo), [Ok(()); 7]),
         (
             || request(UpdateLogger(LoggerConfig::default())),
@@ -305,7 +304,6 @@ fn every_request_in_every_state_is_admitted_or_refused_as_specified() {
             machine(Ok(()), Err(Busy), Ok(()), Err(Busy)),
         ),
         (|| request(ShutdownVmm), [Ok(()); 7]),
-        (|| request(HandoverState {}), [Err(Unsupported); 7]),
     ];
     let now = Instant::now();
     let states = [
