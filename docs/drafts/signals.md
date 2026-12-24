@@ -63,7 +63,7 @@
 
 - 问题: 进程级信号可能落到任意线程.
   - 落在 vCPU 上: `KVM_RUN` 返回 `EINTR`, 产生一次多余的 `Interrupted`. 无害, 但让 "`Interrupted` 只来自 kick" 不成立, 并且干扰将来的退出统计.
-  - 落在 Worker 上 (Step 3): `io_uring_enter`/`epoll_wait` 可能返回 `EINTR`. Worker 必须处理, 否则变成局部故障.
+  - 落在 Worker 上: `poll` 与以后的 `io_uring_enter` 可能返回 `EINTR`. Worker 必须处理, 否则变成局部故障.
   - tokio 的 self-pipe 拿不到 `siginfo`, 无法像 QEMU 那样记录发送者 pid/uid.
 - 选项:
   - **A 不屏蔽**, 靠 handler 容错 (原状).
@@ -92,7 +92,7 @@
 
 - 默认动作是 core dump. 日志文件或磁盘镜像写超 `RLIMIT_FSIZE` 时, 整个 VMM 直接死亡.
 - 选项: 忽略, 让 `write` 返回 `EFBIG`, 由设备或日志按局部故障处理 (符合 "局部故障就地隔离"); 或像 Firecracker 那样当作致命信号, 用专用退出码退出 (适合由 jailer 用 rlimit 作为策略开关的部署).
-- 决定: 忽略, 已在 `src/init.rs` 实现. Step 3 的块设备后端需要把 `EFBIG` 当作局部故障处理.
+- 决定: 忽略, 已在 `src/init.rs` 实现. 块设备写入得到 `EFBIG` 时, 只有该请求失败 (`virtio.md` §2).
 
 ### S3 SIGXCPU (已决: 保持默认)
 

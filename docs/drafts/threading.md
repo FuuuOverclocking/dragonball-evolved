@@ -1,6 +1,6 @@
 # 线程模型: 快慢路径与单线程控制面 (草案)
 
-> 状态: 草案. 拆分自原 `docs/drafts/crates.md` (Gemini 辅助调研, 参考 Linux KVM ABI 与 QEMU, Cloud Hypervisor, Firecracker 源码), 结论未经原型验证.
+> 状态: 草案. 拆分自原 `docs/drafts/crates.md` (Gemini 辅助调研, 参考 Linux KVM ABI 与 QEMU, Cloud Hypervisor, Firecracker 源码), 三条原则已实现 (2026-12-22).
 >
 > 相关: `pci.md`, `virtio.md`, `memory.md`, `snapshot.md`, `console.md`.
 
@@ -13,9 +13,9 @@
 ### 2.1 快慢路径物理分离
 
 - **快路径 (零锁, 绕开 `vmm-main`)**: guest RAM 走 KVM EPT/NPT; virtio 门铃走 `KVM_IOEVENTFD` (`len=0`, `KVM_FAST_MMIO_BUS`) 直达独立设备 Worker; Worker 无锁读取不可变 `GuestMemorySnapshot`, 完成后无锁直写裸 `EventFd` (`KVM_IRQFD`) 注入内核 LAPIC.
-- **慢路径 (单线程独占 `&mut Machine`)**: PCI ECAM, virtio BAR 控制寄存器, MSI-X Table/PBA, ACPI PM1, `ttyS0` PIO 等低频 `KVM_EXIT_IO/MMIO`, 由 vCPU 线程通过通道提交 `VcpuSlowExit` 给 `vmm-main` 本地事件循环顺序处理并回传结果.
+- **慢路径 (单线程独占 `&mut Machine`)**: PCI ECAM, virtio BAR 控制寄存器, MSI-X Table/PBA, ACPI PM1, `ttyS0` PIO 等 `KVM_EXIT_IO/MMIO`, 由 vCPU 线程通过通道提交 `SlowExit` 给 `vmm-main` 本地事件循环顺序处理并回传结果.
 - `Machine` 整个控制面状态树归 `vmm-main` 单线程独占, 消除 `Arc<Mutex<dyn BusDevice>>`, `Arc<Mutex<MsixConfig>>`, `Arc<Mutex<PciBus>>` 与 `Arc<Mutex<MemoryManager>>`.
-- 慢路径通过具体枚举分发 (`PciEcam`, `PciBar`, `AcpiPm`, `Serial`), 不使用 trait object 总线.
+- 慢路径由具体类型分发 (`machine/dispatch.rs`), 不使用 trait object 总线.
 
 ### 2.2 协议/设备层向上返回纯效果 (Effect) 与 Diff
 
@@ -36,14 +36,7 @@
 
 ## 4. 模块落点
 
-```text
-crates/vmm/src/
-├── lib.rs              # start() 与单线程本地事件循环 vmm_main
-├── machine/            # Machine 组装 (vmm-main 单线程独占)
-│   ├── machine.rs      # Machine, QuiescedMachine, 跨切面事务协调方法
-│   └── dispatch.rs     # VcpuSlowExit 具体枚举分发 (PciEcam, PciBar, AcpiPm, Serial)
-└── vcpu/               # vCPU 线程生命周期, 慢路径转发, immediate_exit 收敛协议
-```
+见 `docs/crates.md` §5.
 
 ## 5. 后台任务的执行方式
 

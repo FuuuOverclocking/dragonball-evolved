@@ -23,14 +23,14 @@
 | `hyper-uds` | 已有 | UDS 上的 HTTP 传输 | - | `tokio`, `http` |
 | `logger` | 已有 | 限流日志门面 | - | `log` |
 | `logger-backend` | 已有 | 日志后端与 crash handler | `api` (无 feature), `threads` | `rustix`, `libc` |
-| `primitive` | 已有 | 强类型硬件坐标/ID (`Gpa`, `PioPort`, `Gsi`, `MsiMessage`, `Bdf`, `MemslotId`, `VcpuId`, `DeviceId` 等) 与可重放的不可变区间/ID 账本 | - | `serde`, `thiserror` |
+| `primitive` | 已有 | 强类型硬件坐标/ID (`Gpa`, `PioPort`, `Gsi`, `MsiMessage`, `Bdf`, `FunctionPath`, `MemslotId`, `VcpuId` 等) 与可重放的不可变区间/ID 账本 | - | `serde`, `thiserror` |
 | `acpi` | 规划, 暂留在 `vmm::arch::x86_64::acpi`, 有第二个使用者时再拆 | 由纯拓扑描述生成 RSDP, XSDT, FACP, MADT, MCFG 与 DSDT AML 字节 | `primitive` | `acpi_tables` (仅 `aml`), `thiserror` |
 | `pci` | 已有 (ECAM, 配置空间, BAR, MSI-X, 总线 0) | 配置空间, BAR 编址与有效地址投影, ECAM 解码, MSI-X 表/PBA 纯状态机 (后续被 virtio-pci, vfio-pci 共用) | `primitive` | `serde`, `thiserror` |
-| `memory` | 已有 | 纯数据 `MemoryPlan` 及其 diff; 宿主 `mmap` 后备与无锁 guest 内存视图 | `primitive`, `api` (可选, 无 feature) | `rustix`, `vm-memory` |
-| `virtio` | 已有 (传输层, 队列, `blk`, `console`) | Virtio 1.4 队列与特性协商, virtio-pci 现代传输层, 基线设备 `blk` / `console` (控制态与 Worker 分离) | `primitive`, `pci`, `memory`, `logger`, `api` (可选, 无 feature) | `virtio-queue`, `libc`, `rustix`, `vmm-sys-util` (仅 `EventFd`) |
+| `memory` | 已有 | 纯数据 `MemoryPlan` 及其 diff; 宿主 `mmap` 后备与无锁 guest 内存视图 | `primitive` | `rustix`, `vm-memory` |
+| `virtio` | 已有 (传输层, 队列, `blk`, `console`) | Virtio 1.4 队列与特性协商, virtio-pci 现代传输层, 基线设备 `blk` / `console` (控制态与 Worker 分离) | `primitive`, `pci`, `memory` | `virtio-queue`, `libc`, `rustix`, `vmm-sys-util` (仅 `EventFd`) |
 | `seccomp` | 已有 | 描述, 编译并安装线程的 BPF 规则 (`docs/drafts/seccomp.md`) | - | `seccompiler`, `libc` |
 | `threads` | 已有 | 进程的全部线程: 名字, seccomp 规则与创建方法 | `seccomp` | `kvm-bindings` (仅结构体大小), `libc` |
-| `vmm` | 已有骨架 | 生命周期状态机 (`docs/lifecycle.md`), 纯决策层, KVM `Owner`, x86_64 引导与传统设备 (`ttyS0`, ACPI PM), 宿主字符端点, vCPU 线程, 快照编排 | `api` (`request`), `primitive`, `acpi`, `pci`, `memory`, `virtio`, `threads`, `logger` | `kvm-ioctls`, `kvm-bindings`, `linux-loader`, `vm-superio`, `tokio` |
+| `vmm` | 已有 | 生命周期状态机 (`docs/lifecycle.md`), 纯决策层, KVM `Owner`, x86_64 引导与传统设备 (`ttyS0`, 电源键与 S5), 宿主字符端点, vCPU 线程, 快照编排 | `api` (`request`), `primitive`, `pci`, `memory`, `virtio`, `threads`, `logger` | `kvm-ioctls`, `kvm-bindings`, `linux-loader`, `vm-superio`, `acpi_tables`, `tokio` |
 
 ## 3. 依赖规则
 
@@ -39,7 +39,7 @@
 3. 只有 `vmm` 可以依赖 `kvm-ioctls` / `kvm-bindings`. 唯一的例外是 `threads` 依赖 `kvm-bindings`: ioctl 编号含有结构体大小, 它的规则表要用.
 4. `api` 按层隔离:
    - `primitive`, `acpi`, `pci`, `seccomp`, `threads` 不依赖 `api`.
-   - `memory`, `virtio`, `logger-backend` 可以依赖不开 feature 的 `api`, 仅用于在边界入口把外部 DTO 转换为领域配置 (先例: `logger_backend::Config::from_api`); `api` 类型不得进入领域内部状态机或快照结构.
+   - `memory`, `virtio`, `logger-backend` 可以依赖不开 feature 的 `api`, 仅用于在边界入口把外部 DTO 转换为领域配置. 目前只有 `logger-backend` 需要 (`logger_backend::Config::from_api`); `api` 类型不得进入领域内部状态机或快照结构.
    - 只有根包与 `vmm` 启用 `request` feature 并消费 `VmmRequest`.
 5. `primitive` 不依赖任何 OS 接口 (`rustix`, `libc`, `tokio`, `kvm-*`).
 6. 类型转换的位置 (同时规避孤儿规则):
@@ -50,7 +50,7 @@
 
 ## 4. 依赖图
 
-只画工作区内部依赖, 不含 dev-dependency; 虚线为可选的无 feature `api` 依赖.
+只画工作区内部依赖, 不含 dev-dependency.
 
 ```mermaid
 flowchart TD
@@ -67,7 +67,6 @@ flowchart TD
     api --> api_macros["api-macros"]
 
     vmm --> api
-    vmm --> acpi
     vmm --> virtio
     vmm --> pci
     vmm --> memory
@@ -78,42 +77,41 @@ flowchart TD
     virtio --> pci
     virtio --> memory
     virtio --> primitive
-    virtio --> logger
-    virtio -.-> api
-    memory -.-> api
     memory --> primitive
     pci --> primitive
-    acpi --> primitive
 ```
 
 ## 5. 目录结构
 
 ```text
 crates/
-├── api/              # (已有) 控制面契约, 含 api-macros
-├── api-schema/       # (已有)
-├── hyper-uds/        # (已有)
-├── logger/           # (已有)
-├── logger-backend/   # (已有)
+├── api/              # 控制面契约, 含 api-macros
+├── api-schema/
+├── hyper-uds/
+├── logger/
+├── logger-backend/
+├── memory/           # MemoryPlan, 宿主映射, guest 内存视图
+├── pci/              # 配置空间, BAR, ECAM, MSI-X, 根端口
 ├── primitive/        # 强类型坐标/ID, 账本
-├── acpi/             # ACPI 表与 AML 构建
-├── pci/              # (已有) 配置空间, BAR, ECAM, MSI-X
-├── memory/           # (已有) MemoryPlan, 宿主映射, guest 内存视图
-├── seccomp/          # (已有) BPF 编译与线程级安装
-├── threads/          # (已有) 全部线程的清单, 规则与创建
-├── virtio/           # (已有) 队列, virtio-pci 传输, blk, console
+├── seccomp/          # BPF 编译与线程级安装
+├── threads/          # 全部线程的清单, 规则与创建
+├── virtio/           # 队列, virtio-pci 传输, blk, console
 └── vmm/
     └── src/
-        ├── lib.rs        # start() 与 vmm-main 事件循环
-        ├── process_ctx.rs, vmm_server.rs  # (已有)
-        ├── decision/     # 纯函数决策层: VmSpec 校验, MachinePlan 推导与重放, 路由视图 diff, ExitFacts
-        ├── state/        # Vmm / Guest typestate 与证明令牌 (取代占位 lifecycle.rs)
-        ├── kvm/          # 唯一的 KVM Owner 封装 (由 kvm_context.rs 迁入)
-        ├── machine/      # Machine 组装与慢路径 exit 分发
-        ├── vcpu/         # vCPU 线程生命周期
-        ├── endpoint.rs   # (已有) 宿主字符端点 (stdio / file, unix 未实现)
-        ├── arch/x86_64/  # 地址布局, CPUID, PVH 引导, ACPI PM, 16550 串口
-        └── snapshot/     # 快照导出与有序恢复
+        ├── lib.rs                # start()
+        ├── vmm_main.rs           # vmm-main 的事件循环与外壳
+        ├── vmm_server.rs         # 请求与信号的通道
+        ├── lifecycle/            # 纯函数决策层: 每个状态一个类型, 转移返回 Step
+        ├── pause_waiters.rs, job.rs, task.rs  # 等待答复的请求与后台任务
+        ├── kvm/                  # 唯一的 KVM Owner 封装, 含时钟与 kick
+        ├── machine/              # MachineSpec, 建机, 恢复, 运行, 慢路径退出分发
+        ├── vcpu/                 # vCPU 线程与 RunTarget
+        ├── devices/              # vmm-main 一侧的设备: PCI, virtio, 串口, 电源
+        ├── worker.rs             # 设备 Worker 线程
+        ├── endpoint.rs, console.rs  # 宿主字符端点 (stdio, null, file) 与写线程
+        ├── arch/x86_64/          # 地址布局, CPUID, PVH 引导, ACPI 表
+        ├── snapshot/             # 快照文件的读写
+        └── memlab/               # 仅测试: 内存协议的 KVM 实验
 ```
 
 模块命名遵循 `.references/rustguide.md`: 叶子模块按主类型或职责命名, 非叶子模块只做模块声明与重导出. 各 crate 内部的模块细分见对应领域草案.

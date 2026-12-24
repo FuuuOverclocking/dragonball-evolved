@@ -82,3 +82,10 @@ Linux 不处理 `DEVICE_NEEDS_RESET`, 所以后两种情况下 guest 会看到 I
 - vCPU 的 MMIO 路径不创建线程, 不 `join`, 也不等待 Worker. Cloud Hypervisor 中 `Barrier` 与 `Vm::pause` 的死锁因此不可能出现.
 - `vmm-main` 只在上一次启用的后端已归还之后, 才会再次启用设备.
 - 暂停与复位可以任意重叠, 它们向 Worker 要回 `Core` 用同一个命令 (`docs/specs/lifecycle/README.md` §2 "Worker 部分").
+
+实测 (2026-12-22): guest 用 `O_DIRECT` 写入并读回校验 4000 轮 (每轮 64 KiB), 期间反复暂停与恢复, 其中一半在暂停途中就被中止. 连续运行 35 次, 共 4575 次暂停, 数据无一出错. 磁盘忙时暂停, 间隔 100 ms 比较全部 guest 内存与磁盘镜像, 没有变化.
+
+## 4. 基线的取舍 (2026-12-21)
+
+- **块设备用同步 I/O**: Worker 直接调用 `preadv` / `pwritev` / `fdatasync`. 它是独立线程, 阻塞它不影响 `vmm-main`. 代价是每个磁盘同一时刻只处理一个请求, 队列深度大时吞吐明显较低. 以后加入 `io_uring`, 由每个磁盘的配置项 `io_engine` 选择; 只有一种实现时不加这个配置项. 设备逻辑只接收内存租约 (`memory.md` §7.3), 所以更换引擎不影响它.
+- **基线不做**: legacy 与 transitional 接口, 间接描述符, packed ring, 多队列, vIOMMU, discard, 自适应轮询.

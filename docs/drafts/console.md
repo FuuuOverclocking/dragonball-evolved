@@ -24,13 +24,14 @@ endpoint = { type = "stdio" }
 | `stdio` | VMM 的 stdout | VMM 的 stdin (仅 virtio-console; 串口暂无输入) |
 | `null` | 丢弃 | 无 |
 | `file` | 追加到普通文件, 不存在则创建 | 无 |
-| `unix` | 尚未实现, 启动时答复 `unsupported` | 同左 |
 
 - **短写法**: `machine.console = "<设备>,<端点>"`, 例如 `"serial,stdio"`, `"virtio,file=/run/vm/console.log"`. 它只是另一种写法: `serial,...` 等于 `serial` 小节, `virtio,...` 等于排在最前面的一个 virtio-console, ID 是 `console`. 可以与完整写法同时使用, 但串口描述两次会报错, 不会悄悄覆盖.
 - **不推导内核参数**. 用哪个控制台, 从哪个磁盘启动, 都由 `cmdline` 说明; 不写 `cmdline` 时固定为 `reboot=k panic=1`. TUI / GUI 与配置生成器负责替用户填写.
 - 跨字段的约束只有: 最多一个设备使用 `stdio`; virtio-console 最多 8 个 (Linux 的 `HVC_ALLOC_TTY_ADAPTERS`); 磁盘与 virtio-console 合计最多 31 个 (总线 0 的设备号).
 - 没有命名端点, 也不实现 QEMU 的 `mux`, 避免劫持 `Ctrl-a` 与写阻塞.
 - API 与配置一一对应: `SetSerial`, `AddVirtioConsole`, `SetConsole`.
+
+`unix` 端点 (VMM 监听一个 Unix socket) 尚未实现, API 中的定义已注释掉.
 
 以后可以加而不影响现有写法的字段: `on_full = "drop" | "block"` (数据通道, §2.1); 一个 virtio-console 设备带多个端口的 `ports` (需要 `F_MULTIPORT`).
 
@@ -46,6 +47,7 @@ crates/virtio/src/console.rs   # ConsoleBackend (宿主一侧), ConsoleCore (加
 
 - 每个 `stdio` / `file` 端点有自己的 `console` 线程负责写; 每个 virtio-console 有自己的 Worker, 负责队列与读输入 (`virtio.md` §2).
 - **终端**: virtio-console 使用 `stdio` 且 stdin 是终端时, 从启动到退出期间终端处于 raw 模式, 按键 (包括 Ctrl-C) 都交给 guest. 要停止 VMM, 就在 guest 内关机, 用 API, 或从别处发信号. VMM 被 `SIGKILL` 或崩溃时来不及还原, 需要 `stty sane`. `serial,stdio` 没有输入, 不改终端设置, Ctrl-C 仍然停止 VMM.
+- 实测 (2026-12-22, debug 构建): 在 `hvc0` 上的 bash 中 `seq 1 200000` 的输出一字不差, 用时约 2.4 s; 作业控制与 Ctrl-C 正常.
 - 尚未提供窗口大小 (`VIRTIO_CONSOLE_F_SIZE`), 所以 guest 中 `stty size` 是 `0 0`.
 
 ### 2.1 输出不阻塞 `vmm-main` (已实现, 2026-12-20)

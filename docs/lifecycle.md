@@ -111,10 +111,12 @@ stateDiagram-v2
 | :--- | :--- | :--- |
 | `vmm-main` | 唯一推进状态的线程; 模拟设备, 应答 vCPU 的慢路径退出 | 整台机器: `KvmVm`, `HostMemory`, 设备, 每个 vCPU 的 `RunTarget` 写端 |
 | `vcpu-N` | 运行 guest, 把慢路径退出与 guest 事件转发给 `vmm-main` | 自己的 vCPU fd, `RunTarget` 读端 |
-| `worker-M` | 驱动设备的异步 I/O | 运行期借入的设备 `Core`, 停靠时交还 |
+| 设备 Worker (`disk-*`, `console-*`) | 驱动一个设备的 I/O | 运行期借入的设备 `Core`, 停靠时交还 |
 | `api-server`, `signals` | 把请求与信号送给 `vmm-main` | 请求与信号的发送端, 以及 API 连接; 不持有机器的任何部分 |
 | `console`, `logger` | 执行可能阻塞的写 | 各自的输出 |
 | `snapshot` | 读写快照文件, 只在保存或恢复期间存在 | 保存: guest 内存的 memfd 与磁盘 fd 的副本, 以及机器状态的数据; 恢复: 正在建立的内存 |
+
+全部线程的清单在 `crates/threads`, 每个线程只能使用各自需要的系统调用 (`docs/drafts/seccomp.md`).
 
 - **`vmm-main` 的主循环从不等待其他执行体或外部进程**. 其他执行体可以等待它, 所以等待关系不会成环 (C1). 主循环结束后的收尾可以等待, 但必须有时限.
 - **`vmm-main` 向 vCPU 下发目标, 而不是命令**. 每个 vCPU 有一个 `RunTarget` 槽 (`Run(paused)`, `Park(epoch)`, `Exit`), vCPU 总是按最新的值行动, 被覆盖的旧目标不需要撤销. `Exit` 是最终值, 写入后不再改变 (C2). `epoch` 标识是哪一轮暂停, 使上一轮迟到的停靠回执不会算进这一轮. `paused` 是 guest 的 TSC 应略去的周期总数.
@@ -293,7 +295,7 @@ pub struct GracefulShutdown {
 | `BuildVm`, `StartVm`, `PauseVm`, `ResumeVm`, `PowerOffVm`, `ShutdownVmm` | 已实现 | `lifecycle/vmm.rs` `Vmm::on_request` |
 | `PressPowerButton` | 已实现: 一个边沿中断, 由 ACPI-GED 转成对电源键设备的通知, 没有需要保存的设备状态 | `devices/power.rs`, `arch/x86_64/acpi.rs` |
 | guest 关机后退出 (S5) | 已实现: ACPI 睡眠控制寄存器 (PIO `0x600`) | `devices/power.rs`, `machine/dispatch.rs` |
-| `HandoverState` | 有 API, 目前答复 `unsupported` | - |
+| `HandoverState` | 未实现, API 中的定义已注释掉 | `crates/api/src/lib.rs` |
 | `ExitFacts`, `AllExited`, 停机超时 | 已实现, 执行体是 vCPU 与设备 Worker; Worker 退出前刷盘, 后端在 `vmm-main` 手里时也交给它刷 | `lifecycle/{facts,stopping}.rs` |
 | 设备故障隔离 | 已实现: Worker 在停机之前 panic 只损失该设备, 暂停也照常完成; 线程创建失败则启动失败 | `lifecycle/vmm.rs`, `devices/virtio.rs` |
 | guest 复位后退出 | 已实现; 还没有 `RebootPolicy` 配置项 | `lifecycle/facts.rs` |
@@ -306,4 +308,3 @@ pub struct GracefulShutdown {
 | 工作 | 时机 | 见 |
 | :--- | :--- | :--- |
 | 实现中加入内存 retire 与 `Revoke` 命令 (规约已包含) | 第一次需要时 | `docs/specs/lifecycle/README.md` §7 |
-| 统计慢路径退出次数与 `vmm-main` 单次处理的最长耗时 | virtio-pci 之前 | `docs/drafts/slow-exit.md` §6 |
