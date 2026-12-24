@@ -38,6 +38,21 @@ const GRACE: Timespec = Timespec {
     tv_nsec: 100_000_000,
 };
 
+/// The code of a SIGSYS that a seccomp filter raised.
+const SYS_SECCOMP: libc::c_int = 1;
+
+/// What `siginfo_t` holds for a SIGSYS with [`SYS_SECCOMP`]. libc has no accessor for it.
+#[repr(C)]
+struct SeccompInfo {
+    signo: libc::c_int,
+    errno: libc::c_int,
+    code: libc::c_int,
+    /// Aligns the union that follows.
+    call_addr: *const libc::c_void,
+    syscall: libc::c_int,
+    arch: libc::c_uint,
+}
+
 /// The descriptor the handler writes to. Retargeting `dup3`s onto this same
 /// number, so the handler never reads anything but this one atomic.
 static CRASH_FD: AtomicI32 = AtomicI32::new(-1);
@@ -148,6 +163,12 @@ extern "C" fn handler(signo: libc::c_int, info: *mut libc::siginfo_t, _context: 
                 line.push_bytes(b", addr=0x");
                 // SAFETY: reading the fault address out of a valid siginfo_t.
                 line.push_hex(unsafe { info.si_addr() } as usize as u64);
+            }
+            if signo == libc::SIGSYS && info.si_code == SYS_SECCOMP {
+                line.push_bytes(b", syscall=");
+                // SAFETY: the kernel fills in these fields for a signal with this code.
+                let number = unsafe { (*ptr::from_ref(info).cast::<SeccompInfo>()).syscall };
+                line.push_u64(u64::from(number.unsigned_abs()));
             }
         }
 
