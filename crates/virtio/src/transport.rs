@@ -196,10 +196,12 @@ impl Transport {
         if saved.device != self.device {
             return Err(TransportMismatchError::Device);
         }
-        let registers = &saved.registers;
-        let valid = registers.queues.len() == self.registers.queues.len()
-            && registers.driver_features & !self.device.features == 0
-            && (saved.phase == Phase::Setup || saved.activation().is_ok());
+        let in_use = saved.phase != Phase::Setup;
+        // Until the device accepts the features, the driver may have written anything there.
+        let accepted = in_use || saved.registers.status & FEATURES_OK != 0;
+        let valid = saved.registers.queues.len() == self.registers.queues.len()
+            && (!accepted || saved.accepts_driver_features())
+            && (!in_use || saved.activation().is_ok());
         valid
             .then_some(saved)
             .ok_or(TransportMismatchError::Registers)
@@ -686,6 +688,32 @@ mod tests {
             registers
         );
         assert_eq!(with(|saved| saved.registers.queues[1].size = 3), registers);
+    }
+
+    #[test]
+    fn registers_can_be_put_back_whatever_the_driver_wrote_to_them() {
+        let refused = [FEATURE_VERSION_1 | 1, FEATURE, u64::MAX];
+        for features in refused {
+            let mut chosen = transport();
+            choose_features(&mut chosen, features);
+            assert_eq!(transport().with_saved(chosen.clone()), Ok(chosen.clone()));
+            // The device refuses them, and the driver may choose again.
+            write(&mut chosen, DEVICE_STATUS, [FEATURES_OK]);
+            assert_eq!(status(&chosen) & FEATURES_OK, 0);
+            assert_eq!(transport().with_saved(chosen.clone()), Ok(chosen));
+        }
+
+        // Nobody can have accepted them, however.
+        let registers = Err(TransportMismatchError::Registers);
+        for features in refused {
+            let mut accepted = transport();
+            choose_features(&mut accepted, features);
+            accepted.registers.status |= FEATURES_OK;
+            assert_eq!(transport().with_saved(accepted.clone()), registers);
+            accepted.registers.status = 0;
+            accepted.phase = Phase::Active;
+            assert_eq!(transport().with_saved(accepted), registers);
+        }
     }
 
     #[test]
