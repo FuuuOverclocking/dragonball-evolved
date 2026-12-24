@@ -708,6 +708,9 @@ fn a_saved_vm_goes_on_in_another_process() {
     vmm.wait_for_console("init: verifying");
     for round in 0..3 {
         thread::sleep(Duration::from_millis(50));
+        // A restored VM may still be about to start.
+        let sock = vmm.dir.join("api.sock");
+        vmm.wait_until("the API socket", || sock.exists());
         let snapshot = pause_and_save(&vmm);
         let console = vmm.console();
         assert!(!console.contains("init: verified"), "too late:\n{console}");
