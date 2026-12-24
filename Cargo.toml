@@ -15,6 +15,7 @@ logger-backend = { path = "crates/logger-backend" }
 memory = { path = "crates/memory" }
 pci = { path = "crates/pci" }
 primitive = { path = "crates/primitive" }
+seccomp = { path = "crates/seccomp" }
 threads = { path = "crates/threads" }
 virtio = { path = "crates/virtio" }
 vmm = { path = "crates/vmm" }
@@ -51,6 +52,7 @@ rustix = { version = "1.1.6", features = [
     "time",
 ] }
 schemars = "1.2.3"
+seccompiler = "0.5.0"
 serde = "1.0.229"
 serde_json = "1.0.154"
 serde_yaml = "0.9.34"

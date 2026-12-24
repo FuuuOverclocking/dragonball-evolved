@@ -1,0 +1,13 @@
+[package]
+name = "seccomp"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+seccompiler.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
