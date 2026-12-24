@@ -20,7 +20,14 @@ const SECTOR_SIZE: u64 = 512;
 const QUEUE_SIZE: u16 = 256;
 /// Descriptors of a request that hold data: all but the ones for its header and its status.
 const MAX_SEGMENTS: u32 = QUEUE_SIZE as u32 - 2;
+/// Bytes in one of these descriptors. Linux needs at least one page, which may have 64 KiB.
+const MAX_SEGMENT_SIZE: u32 = 64 << 10;
+/// Bytes that a request may read or write, almost 16 MiB. The thread that serves the disk does
+/// nothing else in the meantime, and descriptors may share memory, so that neither the queue nor
+/// guest memory is a limit. It also holds for drivers that do not look at the two above.
+const MAX_DATA_LEN: u64 = MAX_SEGMENTS as u64 * MAX_SEGMENT_SIZE as u64;
 
+const FEATURE_SIZE_MAX: u64 = 1 << 1;
 const FEATURE_SEG_MAX: u64 = 1 << 2;
 const FEATURE_READ_ONLY: u64 = 1 << 5;
 const FEATURE_FLUSH: u64 = 1 << 9;
@@ -92,13 +99,14 @@ impl BlockBackend {
 
     /// Describes the device for a [`Transport`](crate::Transport).
     pub fn description(&self) -> DeviceDescription {
-        let mut features = FEATURE_SEG_MAX | FEATURE_FLUSH | FEATURE_EVENT_IDX;
+        let mut features = FEATURE_SIZE_MAX | FEATURE_SEG_MAX | FEATURE_FLUSH | FEATURE_EVENT_IDX;
         if self.read_only {
             features |= FEATURE_READ_ONLY;
         }
         // `struct virtio_blk_config` up to `seg_max`.
         let mut config = vec![0; 16];
         config[0..8].copy_from_slice(&self.sectors.to_le_bytes());
+        config[8..12].copy_from_slice(&MAX_SEGMENT_SIZE.to_le_bytes());
         config[12..16].copy_from_slice(&MAX_SEGMENTS.to_le_bytes());
         DeviceDescription {
             kind: DeviceKind::Block,
@@ -182,7 +190,11 @@ impl BlockBackend {
 
     /// Returns where in the file a request for `data` at `sector` starts.
     fn offset(&self, sector: u64, data: &[(Gpa, usize)]) -> Result<u64, Status> {
-        byte_offset(sector, total_len(data) as u64, self.sectors).ok_or(Status::IoError)
+        let len = total_len(data) as u64;
+        if len > MAX_DATA_LEN {
+            return Err(Status::IoError);
+        }
+        byte_offset(sector, len, self.sectors).ok_or(Status::IoError)
     }
 
     /// Does the I/O of a request.
@@ -512,6 +524,22 @@ mod tests {
         ]);
         assert_eq!(disk.serve().unwrap(), Progress::Served);
         assert_eq!(disk.read(STATUS), [Status::IoError as u8]);
+    }
+
+    #[test]
+    fn a_request_is_limited_even_if_the_disk_is_larger() {
+        let mut disk = Fixture::new("limit", false);
+        let backend = &mut disk.core.backend;
+        assert_eq!(
+            backend.description().config[8..12],
+            MAX_SEGMENT_SIZE.to_le_bytes()
+        );
+        backend.sectors = 1 << 40;
+        // More than fits in guest memory, as if the buffers were all at the same place.
+        let limit = (Gpa::new(DATA), MAX_DATA_LEN as usize);
+        assert_eq!(backend.offset(1, &[limit]), Ok(512));
+        let one_more = (Gpa::new(DATA), 512);
+        assert_eq!(backend.offset(1, &[limit, one_more]), Err(Status::IoError));
     }
 
     #[test]

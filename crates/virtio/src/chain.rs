@@ -3,6 +3,9 @@
 use primitive::Gpa;
 use virtio_queue::desc::split::Descriptor;
 
+/// Most bytes in a chain (Virtio 1.4, 2.7.5.2).
+const MAX_CHAIN_LEN: u64 = 1 << 32;
+
 /// Buffers the driver made available together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Chain {
@@ -19,15 +22,21 @@ pub(crate) struct Buffers {
 }
 
 impl Buffers {
-    /// Returns `None` if the chain is broken. It ends early where a descriptor does not exist or
-    /// where it runs in a circle, which shows in a last descriptor that is not the last.
+    /// Returns `None` if the chain is broken or too long. It ends early where a descriptor does not
+    /// exist or where it runs in a circle, which shows in a last descriptor that is not the last.
     pub(crate) fn collect(chain: impl Iterator<Item = Descriptor>) -> Option<Self> {
         let mut buffers = Self {
             readable: Vec::new(),
             writable: Vec::new(),
         };
         let mut complete = false;
+        let mut total = 0;
         for descriptor in chain {
+            // Cannot overflow, as this ends at the first descriptor that is too much.
+            total += u64::from(descriptor.len());
+            if total > MAX_CHAIN_LEN {
+                return None;
+            }
             complete = !descriptor.has_next();
             let writable = descriptor.is_write_only();
             if !writable && !buffers.writable.is_empty() {
@@ -72,4 +81,30 @@ pub(crate) fn split_at(
         }
     }
     (left == 0).then_some((before, after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NEXT: u16 = 1;
+    const WRITE: u16 = 2;
+
+    #[test]
+    fn a_chain_has_at_most_4_gib() {
+        // All of them at the same address, so that it takes no such amount of memory.
+        let chain = |last| {
+            [
+                Descriptor::new(0, 1 << 31, NEXT, 1),
+                Descriptor::new(0, (1 << 31) - 1, NEXT | WRITE, 2),
+                Descriptor::new(0, last, WRITE, 0),
+            ]
+        };
+        let buffers = Buffers::collect(chain(1).into_iter()).unwrap();
+        assert_eq!(total_len(&buffers.readable), 1 << 31);
+        assert_eq!(total_len(&buffers.writable), 1 << 31);
+        for last in [2, u32::MAX] {
+            assert_eq!(Buffers::collect(chain(last).into_iter()), None);
+        }
+    }
 }
