@@ -767,8 +767,8 @@ fn a_restored_vm_is_the_one_that_was_saved() {
     let sock = saved.dir.join("api.sock");
     let (status, error) = save(&sock, &first);
     assert_eq!((status, &error["kind"]), (400, &json!("invalid_argument")));
-    // Saving once more yields the same, too.
-    let again = saved.dir.join("again");
+    // Saving once more yields the same, too. The path may take a detour.
+    let again = first.join("../again/");
     assert_eq!(save(&sock, &again).0, 200);
     let copy = saved.dir.join("copy.ext4");
     fs::copy(saved.dir.join("root.ext4"), &copy).unwrap();

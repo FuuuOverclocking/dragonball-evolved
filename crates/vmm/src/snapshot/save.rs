@@ -112,8 +112,9 @@ pub(crate) fn save(dir: &Path, snapshot: &Snapshot, cancel: &CancelFlag) -> Resu
         handle
             .sync_all()
             .map_err(SaveError::io("sync the directory"))?;
-        if created && let Some(parent) = dir.canonicalize().ok().as_deref().and_then(Path::parent) {
-            File::open(parent)
+        if created {
+            // Since it is new, it is no link that would lead elsewhere.
+            File::open(dir.join(".."))
                 .and_then(|parent| parent.sync_all())
                 .map_err(SaveError::io("sync the parent directory"))?;
         }
